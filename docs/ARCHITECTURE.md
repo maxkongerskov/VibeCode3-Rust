@@ -240,12 +240,13 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
 1. ~~Anthropic/Gemini/Responses transports; thinking/effort~~ done.
 2. ~~Manual compaction + safe-point resume/turn journal recovery~~ done
    (remaining: full interruption matrix qualification).
-3. Hooks dispatch; MCP stdio/HTTP/SSE + OAuth tasks.
-4. Browser/computer-use tools + policies; execute_code; project_diagnostics tool; git commit/PR;
-   subagents/task; memory search/consolidation.
-5. Full tool semantics alignment (SEARCH/REPLACE whitespace/`...` cascade, hunk ledger/diff cards,
-   read-before-edit edge cases, large output budgets).
-6. Provider compatibility overrides; prompt-cache keys; list-models enrichment parity.
+3. ~~Hooks dispatch~~ done; ~~MCP stdio/HTTP/SSE~~ done (OAuth tasks remain);
+   ~~edit cascade~~ done; ~~execute_code/project_diagnostics/git tools~~ done.
+4. Browser/computer-use tools + policies; subagents/task; memory search/consolidation;
+   tool allowlist gating after `load_skill`.
+5. Hunk ledger/diff cards; remaining read-before-edit edge cases; large output budgets.
+6. MCP OAuth coordinator; cross-turn session-shared pools; provider compatibility
+   overrides; prompt-cache keys; list-models enrichment parity.
 
 **P2 — Workspace/UI parity**
 1. Remote control gateways; automation due scheduler tick; MCP task IPC/events.

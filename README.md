@@ -49,10 +49,21 @@ renderer snapshots.
   conversation/history (`docs/evidence/tauri-rust-vertical-slice.png`).
 - **In-process harness loop**: OpenAI-compatible streaming SSE + non-streaming fallback, tool-call
   delta assembly, reasoning deltas, usage, history trimming at user boundaries, cancellation.
-- **18 built-in tools**: `read_file`, `write_file`, `edit_file`, `apply_patch`,
+- **Aider-style edit cascade** (`edit_file`): exact line-tuple → uniform leading-whitespace
+  re-indent → `...` elision with back-off, ambiguity counting, `replace_all`, partial_ok,
+  and Swift's byte-identical failure diagnostics (nearest-chunk "Did you mean…").
+- **Hook dispatcher**: SessionStart/UserPromptSubmit/PreToolUse/PostToolUse/Stop hooks from
+  `<store>/engine/hooks.json` + `deny_tools.txt`, matcher semantics, 5s timeout fail-open,
+  PreToolUse deny/ask decisions with `updatedInput` rewriting (all Swift quirks preserved).
+- **MCP clients**: stdio JSON-RPC + Streamable HTTP + legacy SSE transports, per-turn pool,
+  `server__tool` namespaced schemas and dispatch, 65,536-byte output budget with head+tail
+  elision, per-tool timeouts (30/120s), server validation (≤50, name rules).
+- **26 built-in tools**: `read_file`, `write_file`, `edit_file`, `apply_patch`,
   `list_directory`, `grep_code`, `glob_files`, `run_shell`, `git_status`, `git_diff`,
+  `git_commit`, `create_pull_request`, `execute_code`, `project_diagnostics`,
   `delete_file`, `move_file`, `create_directory`, `load_skill`, `ask_user`, `create_plan`,
-  `update_todo`, `revise_plan`.
+  `update_todo`, `revise_plan`, `get_task_output`, `wait_tasks`, `kill_task`,
+  `list_background_jobs`.
 - **Permissions and safety**: `plan`/`ask`/`approve`/`auto`/`full` + legacy modes; deny/ask
   rules; workspace write confinement; Ask-mode approval + patch-review events; Always/Never
   grants; fail-closed cancellation; macOS Seatbelt write fence for `run_shell` when sandboxed;
@@ -82,8 +93,9 @@ cargo tauri build      # release binary, VibeCode3.app and DMG
 npm run verify         # native bundle assertions: no sidecar / no libswift
 ```
 
-- `cargo test --workspace`: **27 passing** (16 harness unit + 5 harness integration with a real
-  TCP mock provider + 4 workspace/store/worktree + 2 model probe/catalog).
+- `cargo test --workspace`: **175 passing** (152 harness unit incl. provider wire, journal,
+  compaction, hooks, edit cascade, MCP, extra tools + 9 harness integration with a real TCP
+  mock provider + 12 workspace/store/worktree/automations/attachments + 2 model probe/catalog).
 - `npm run typecheck`: clean.
 - `npm run verify`: PASS — 3 files in `VibeCode3.app` (native Mach-O binary, `Info.plist`,
   `icon.icns`), **no sidecar/Swift artifacts**, no `libswift` linkage.
@@ -99,15 +111,16 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 
 These return explicit errors/defaults in this build — they never pretend to work:
 
-- **Engine**: hooks dispatch, MCP servers/OAuth/tasks, browser tools, computer-use tools,
-  `execute_code`, `project_diagnostics` tool, subagents/`task` tool, git commit/PR tools,
-  provider compatibility overrides, prompt-cache keys per transport, list-models enrichment
-  parity (LM Studio/Ollama native APIs).
-- **Workspace/UI**: remote control gateways, background automation scheduler ticks (run-now and
-  complete work), MCP OAuth/tasks, folder selection in attachment picker (file picker works;
-  dropped folders/paths work), synchronous `putSessionSync` (async fallback is used),
-  PDF/document text extraction (bounded byte preview is returned instead), code signing /
-  notarization / updater.
+- **Engine**: MCP OAuth coordinator/token store/callback server, cross-turn session-shared
+  MCP pools, browser tools, computer-use tools, subagents/`task` tool, memory
+  search/consolidation, provider compatibility overrides, prompt-cache keys per transport,
+  list-models enrichment parity (LM Studio/Ollama native APIs), tool allowlist gating after
+  `load_skill`.
+- **Workspace/UI**: remote control gateways, MCP OAuth/tasks UI, folder selection in the
+  attachment picker (file picker works; dropped folders/paths work), synchronous
+  `putSessionSync` (async fallback is used), PDF text extraction when `pdftotext` is absent
+  (doc/rtf/html extraction via macOS `textutil` works; honest byte preview otherwise),
+  code signing / notarization / updater.
 - **Tests**: the VibeCode2 JS unit/smoke suite has not been ported; current automated coverage is
   Rust unit/integration + TS typecheck + one real bundled-app vertical slice.
 
