@@ -127,32 +127,38 @@ cargo tauri build      # release binary, VibeCode3.app and DMG
 npm run verify         # native bundle assertions: no sidecar / no libswift
 ```
 
-All numbers below were re-computed fresh on this tree at HEAD `09bd30c` (2026-12-31).
+All numbers below were re-computed fresh on the v0.1.0 release tree (2026-12-31).
 
-- `cargo test --workspace`: **552 passing, 0 failed** — 424 harness unit tests (provider
-  wire, journal, compaction incl. prepare-ahead, hooks incl. wrapper peeling, edit cascade,
-  MCP + OAuth, browser, cua, memory, subagents, skill gate, cron suite, plan-mode pair, xcode
-  pair) + 64 harness integration tests (14 session, 12 interruption, 15 safety, 8 invariants,
+- `cargo test --workspace`: **579 passing, 0 failed** — 429 harness unit tests (provider
+  wire, journal incl. poisoning, checkpoints incl. path-shape guards, compaction incl.
+  prepare-ahead, hooks incl. wrapper peeling + re-authorization, edit cascade, MCP + OAuth,
+  browser, cua, memory, subagents, skill gate, cron suite, plan-mode pair, xcode pair) +
+  68 harness integration tests (14 session, 12 interruption, 18 safety, 9 invariants,
   5 subagents, 4 compaction, 2 cua, plus 4 opt-in **live-model** tests that skip without a
-  local server) + 17 workspace (16 unit + 1 env-gated store-seed helper) + 47 src-tauri shell
-  tests (models, remote/ACP, MCP probe, workspace, browser policy). The two custom-main
-  smokes also PASS outside cargo's count: **real-WKWebView** browser smoke and **real-Wry**
-  engine shell smoke (pool eviction + rewind).
+  local server) + 17 workspace (16 unit + 1 env-gated store-seed helper) + 55 src-tauri shell
+  tests (models, remote/ACP, MCP probe, workspace, browser policy, updater, startup probe)
+  + the 10-test `vibe-bench` suite. The two custom-main smokes also PASS outside cargo's
+  count: **real-WKWebView** browser smoke and **real-Wry** engine shell smoke (pool
+  eviction + rewind).
   Known flake: `acp_bridge_enforces_auth_and_returns_the_active_chat_reply` hit its
   server-startup poll timeout once in three full runs under parallel load; it passes in
   isolation (5/5) and in two of three full runs. See RELEASE_NOTES.md.
-- `npm run test:js`: **384 passing in 36 files** — VibeCode2's module suite (transcript,
-  modes, permissions, composer, session/workspace, protocol, design-system) ported to vitest.
-  Honest caveat from the JS audit (`docs/evidence/audit-js.md`): **98 of the 384 (25.5%) are
+- `npm run test:js`: **396 passing in 37 files** — VibeCode2's module suite (transcript,
+  modes, permissions, composer, session/workspace, protocol, design-system) ported to vitest,
+  plus the 12 publish-update manifest contract tests. Honest caveat from the JS audit
+  (`docs/evidence/audit-js.md`): **98 of the 396 (24.7%) are
   dead-path tests** that exercise Node-only twin modules (`@modules/projects`,
   `@modules/engine-bridge`) the shipped webview never loads; 286 prove shipped renderer code.
   23 sidecar/Electron-main/benchmark-only test files were excluded at the port commit, each
   with a one-line reason.
 - `npm run typecheck`: clean. `npm run protocol:check`: current (no drift).
-- `cargo tauri build` + `npm run verify`: PASS — `VibeCode3.app` is **23 MB** (single Mach-O
-  binary + `Info.plist` + `icon.icns`; no Frameworks directory), DMG **8.1 MB**, binary
-  sha256 `bc6c2a7858a710d437e2f4e53ca9be7241eabdb4a342ef2f0e877773ef30f77a`,
-  **no sidecar/Swift artifacts, no `libswift` linkage**. For comparison, VibeCode2's
+- `cargo tauri build` + `npm run verify`: PASS — `VibeCode3.app` is **25 MB** (single Mach-O
+  binary + `Info.plist` + `icon.icns`; no Frameworks directory), DMG **8.9 MB**, binary
+  sha256 `da2182e802868a3b3768aca86feb7820ff1b908c097fdbb3511158f1d21851d9`,
+  **no sidecar/Swift artifacts, no `libswift` linkage**, and the bundle is **Developer-ID
+  signed** (TeamIdentifier `6LZ2DS9JPD`, timestamped; not notarized — `spctl` reports
+  "Unnotarized Developer ID" until Apple notarization credentials are supplied). For
+  comparison, VibeCode2's
   `.app` measures **270 MB** (Electron Framework 250 MB + 18 MB resources incl. the 15 MB
   Swift sidecar) with a **131 MB** DMG (`du`, same machine, same day).
 - Vertical-slice wire + screenshot receipts (captured at `3909988`, same 52-tool catalog):
@@ -188,8 +194,8 @@ body:
 | Process topology | Electron main + renderer + **Swift sidecar** (`vibecode2-headless`) over an NDJSON pipe | **One native Tauri process**; harness compiled in |
 | Agent runtime | Swift AgentCore (sidecar, out-of-process) | Rust `vibe-harness` crate, in-process |
 | WebView | Chromium (Electron Framework, 250 MB installed) | WKWebView via wry (ships with macOS, 0 bytes added) |
-| Installed size | `.app` 270 MB | `.app` **23 MB** |
-| Download | DMG 131 MB | DMG **8.1 MB** |
+| Installed size | `.app` 270 MB | `.app` **25 MB** |
+| Download | DMG 131 MB | DMG **8.9 MB** |
 | Harness tests | sidecar round-trips over the pipe (separate suite) | **in-process**: same test drives the engine loop + store directly; real-TCP SSE mocks, real-WKWebView/Wry smokes |
 | Recovery evidence | TurnJournal JSONL + evidence rows (content digests, pid-liveness, effects-match, input digest) | TurnJournal JSONL + sha256 safe points (core resume rules ported+tested; the evidence rows are not — audit W1) |
 | Store compatibility | native | reads/writes the same files; worktree records accept both `vibecode2/` and `vibecode3/` branch prefixes |

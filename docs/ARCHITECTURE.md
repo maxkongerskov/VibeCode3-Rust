@@ -2,10 +2,10 @@
 
 Status: **feature-complete port through the audit fixes; capability parity with VibeCode2's
 shipped surface, with known limitations inventoried below.** This document is the authority for
-module boundaries and invariants. Receipts were re-verified at HEAD `09bd30c` (2026-12-31):
-`cargo test --workspace` 552 passed / 0 failed · `npm run test:js` 384 passed / 36 files ·
-typecheck + protocol drift checks clean · `cargo tauri build` + `npm run verify` PASS (23 MB
-`.app`, 8.1 MB DMG, no sidecar/Swift artifacts, no `libswift`).
+module boundaries and invariants. Receipts were re-verified on the v0.1.0 release tree
+(2026-12-31): `cargo test --workspace` 579 passed / 0 failed · `npm run test:js` 396 passed /
+37 files · typecheck + protocol drift checks clean · `cargo tauri build` + `npm run verify`
+PASS (25 MB `.app`, 8.9 MB DMG, Developer-ID signed, no sidecar/Swift artifacts, no `libswift`).
 
 ## 1. Principle
 
@@ -361,7 +361,7 @@ that matters (in-process integration over real TCP mocks, or a real-UI smoke).
 
 | Capability | Status | Receipts |
 |---|---|---|
-| Tauri shell, full assistant-first UI | Shipped, tested (renderer suite) | 384-test JS suite; packaged-app v2 receipts |
+| Tauri shell, full assistant-first UI | Shipped, tested (renderer suite) | 396-test JS suite; packaged-app v2 receipts |
 | Engine loop: streaming SSE, tool calls, cancel | Shipped, tested | `session.rs` 14 integration tests; live Ollama qualification |
 | Non-streaming fallback, reasoning aliases, usage | Shipped, tested | `invariants.rs` 8; `backend.rs` units |
 | Provider wire quirks + prompt-cache keys | Shipped, tested | `compatibility.rs` units |
@@ -443,7 +443,7 @@ open with line-cited chains and fix lists in the audit docs.
   restart); loopback server slowloris; phantom automation runs; eviction ignores running jobs
   and stale resolves answer `ok:true`; worktree revert can delete through dependency symlinks;
   `run_git` has no timeout.
-- JS suite: 98/384 tests (25.5%) exercise Node-only twin modules the shipped webview never
+- JS suite: 98/396 tests (24.7%) exercise Node-only twin modules the shipped webview never
   loads; 4 tested-validator policies contradict the shipped Rust validator (key stripping vs
   refusal, `turn.resume` grammar, empty answers, input caps); 6 test-file headers cite
   architectures that don't exist here. Disposition recommended in the audit: port the

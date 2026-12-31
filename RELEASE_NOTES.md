@@ -11,12 +11,13 @@ AgentCore sidecar and the Electron main process are replaced by an in-process Ru
 (`vibe-harness`), a Rust workspace store (`vibe-workspace`), and a generated protocol layer
 (`vibe-protocol`). No sidecar, no NDJSON pipe, no Swift runtime, no Node main process.
 
-- Installed size: **23 MB** `.app` (VibeCode2: 270 MB) · DMG **8.1 MB** (VibeCode2: 131 MB).
+- Installed size: **25 MB** `.app` (VibeCode2: 270 MB) · DMG **8.9 MB** (VibeCode2: 131 MB).
 - Same default store layout under `~/Library/Application Support/VibeCode3`; VibeCode2's live
   store is never opened.
-- Receipts re-verified at release: `cargo test --workspace` **552 passed / 0 failed**;
-  `npm run test:js` **384 passed / 36 files**; typecheck + protocol drift clean;
-  `cargo tauri build` + `npm run verify` PASS (native Mach-O, no sidecar, no `libswift`).
+- Receipts re-verified at release: `cargo test --workspace` **579 passed / 0 failed**;
+  `npm run test:js` **396 passed / 37 files**; typecheck + protocol drift clean;
+  `cargo tauri build` + `npm run verify` PASS (native Mach-O, no sidecar, no `libswift`,
+  Developer-ID signed — not notarized).
 - Every capability claim is mapped to evidence in [`docs/evidence/INDEX.md`](./docs/evidence/INDEX.md);
   three scoped truth-audits were performed before this release and their findings are carried
   below and in [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) §11.
@@ -100,7 +101,7 @@ Each of these returns an explicit error or documented default — nothing preten
 - **Protocol dead surface** (retained for wire compatibility, never emitted): `build.*`,
   `stalled`, `iteration.cap_hit`, `tool.updated`, `hunk.recorded`, `max_turn_requests`, and the
   `hello` command.
-- **JS test suite caveat** — 98 of the 384 vitest tests exercise Node-only twin modules the
+- **JS test suite caveat** — 98 of the 396 vitest tests exercise Node-only twin modules the
   shipped webview never loads (kept as the reference mirror; 286 prove shipped renderer code).
 
 ## Known issues (from the audits)
@@ -157,15 +158,20 @@ F2, F4 (shell audit).
 6. **Keep VibeCode2 installed** while qualifying this port; its live store is never opened by
    VibeCode3, and the reference implementation remains pinned at `5e05bcf`.
 
-## Verification receipts (all re-run at `09bd30c`, 2026-12-31)
+## Verification receipts (re-run on the v0.1.0 release tree, 2026-12-31)
 
 ```text
-cargo test --workspace   552 passed, 0 failed  (18 suites; browser_webview + engine_shell
-                                              custom-main smokes PASS outside the count)
-npm run test:js          384 passed, 36 files  (98 dead-path tests flagged by the JS audit)
+cargo test --workspace   579 passed, 0 failed  (429 harness unit + 68 integration +
+                                              17 workspace + 55 src-tauri + 10 vibe-bench;
+                                              browser_webview + engine_shell custom-main
+                                              smokes PASS outside the count)
+npm run test:js          396 passed, 37 files  (98 dead-path tests flagged by the JS audit)
 npm run typecheck        clean
 npm run protocol:check   no drift
-cargo tauri build        VibeCode3.app (23 MB) + VibeCode3_0.0.1_aarch64.dmg (8.1 MB)
+cargo tauri build        VibeCode3.app (25 MB) + VibeCode3_0.1.0_aarch64.dmg (8.9 MB) +
+                         VibeCode3.app.tar.gz + .sig (minisign updater artifact)
 npm run verify           PASS — native Mach-O; no sidecar/Swift artifacts; no libswift
-binary sha256            bc6c2a7858a710d437e2f4e53ca9be7241eabdb4a342ef2f0e877773ef30f77a
+codesign                 Developer ID Application, TeamIdentifier 6LZ2DS9JPD, timestamped;
+                         strict verify PASS; spctl: "Unnotarized Developer ID" (known gap)
+binary sha256            da2182e802868a3b3768aca86feb7820ff1b908c097fdbb3511158f1d21851d9
 ```
