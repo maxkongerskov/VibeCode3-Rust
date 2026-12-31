@@ -359,7 +359,6 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
 Receipts re-verified at HEAD `09bd30c`. "Tested" = a test drives the shipped path at the tier
 that matters (in-process integration over real TCP mocks, or a real-UI smoke).
 
-<<<<<<< HEAD
 | Capability | Status | Receipts |
 |---|---|---|
 | Tauri shell, full assistant-first UI | Shipped, tested (renderer suite) | 384-test JS suite; packaged-app v2 receipts |
