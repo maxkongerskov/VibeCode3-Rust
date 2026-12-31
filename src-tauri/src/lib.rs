@@ -157,12 +157,17 @@ fn resolve_store_dir(app: &AppHandle) -> PathBuf {
 #[tauri::command]
 async fn vibe_invoke(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    state: tauri::State<'_, Arc<AppState>>,
     method: String,
     args: Option<Vec<Value>>,
 ) -> Result<Value, String> {
     let args = args.unwrap_or_default();
-    let state = state.inner();
+    // The app manages one `Arc<AppState>` (shared with the automation
+    // scheduler); deref to the inner state for the handlers below. Managing
+    // the Arc while the command requested `State<'_, AppState>` made every
+    // invoke reject with "state not managed" and silently killed the whole
+    // IPC surface in the packaged app.
+    let state: &AppState = state.inner();
     match method.as_str() {
         "engine:probe" => Ok(engine::engine_probe(state, &args).await),
         "engine:start" => Ok(engine::engine_start(state, &app, &args).await),
@@ -227,8 +232,8 @@ pub fn run() {
                 {
                     return;
                 }
-                if let Some(state) = window.app_handle().try_state::<AppState>() {
-                    engine::close_all(&state);
+                if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                    engine::close_all(state.inner());
                 }
             }
         })
