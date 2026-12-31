@@ -1433,33 +1433,47 @@ impl HarnessSession {
                 )));
             }
         }
-        if self.has_active_turn() {
+        // W2: a rewind is atomic — the session state lock is held from
+        // before the first file is restored until the conversation swap,
+        // so the restore can never end up half-applied (files restored,
+        // conversation stale) with a success report. The same guard stands
+        // in for `has_active_turn` here: a running turn refuses the
+        // restore under the lock it already holds.
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| EngineError::Internal("session state is unavailable".into()))?;
+        if state.active_turn.is_some() {
             return Err(EngineError::InvalidState(
                 "Cannot restore files while a turn is running.".into(),
             ));
         }
-        let checkpoints = self
-            .state
-            .lock()
-            .map_err(|_| EngineError::Internal("session state is unavailable".into()))?
+        let report = state
             .checkpoints
-            .clone();
-        let report = checkpoints
             .restore(turn_id.as_deref(), rewind)
             .map_err(EngineError::InvalidState)?;
         journal::block_latest_resume(&self.store_dir, &self.id);
-        if let Ok(mut state) = self.state.lock() {
-            state.resumable_turn_id = None;
-        }
+        state.resumable_turn_id = None;
         let mut rewound_messages = None;
         if rewind {
-            if let Some(messages) = report.conversation_before.clone() {
-                if let Ok(mut state) = self.state.lock() {
-                    state.messages = messages.clone();
-                }
-                rewound_messages = PortableHistory::encode(&messages).ok();
-            }
+            // The store refuses a rewind without a conversation snapshot
+            // (W2), so a successful rewind always carries one; encode
+            // before swapping so a failure leaves the session untouched.
+            let messages = report.conversation_before.clone().ok_or_else(|| {
+                EngineError::InvalidState(
+                    "Cannot rewind: the conversation snapshot for that checkpoint is missing."
+                        .into(),
+                )
+            })?;
+            let encoded = PortableHistory::encode(&messages).map_err(|error| {
+                EngineError::Internal(format!(
+                    "the files were restored, but the rewound conversation could not be encoded: {error}"
+                ))
+            })?;
+            state.messages = messages;
+            rewound_messages = Some(encoded);
         }
+        drop(state);
         // A rewind rewrites the conversation; the held summary's prefix
         // fingerprint belongs to the pre-rewind history.
         if rewind {
@@ -1649,7 +1663,17 @@ impl HarnessSession {
             Err(_) => return,
         };
         let initial_messages = resume_messages.clone().unwrap_or(stored_messages);
-        checkpoints.set_conversation_before(&turn_id, &initial_messages);
+        // W2: surface a failed conversation-snapshot save instead of
+        // discovering the missing rewind at restore time — the rewind
+        // itself now refuses atomically, and the user must know why it
+        // will.
+        if !checkpoints.set_conversation_before(&turn_id, &initial_messages) {
+            self.emit(EventMessage::Info {
+                message: format!(
+                    "Checkpoint warning: the conversation snapshot for this turn could not be saved — rewinding to turn {turn_id} will be unavailable."
+                ),
+            });
+        }
         self.emit(EventMessage::TurnStarted {
             turn_id: turn_id.clone(),
         });

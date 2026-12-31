@@ -6,8 +6,10 @@
 //! and checkpoint restore can put the workspace back without trusting the model.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -24,7 +26,15 @@ struct StoredFile {
     existed: bool,
     is_directory: bool,
     skipped: bool,
+    /// Why the pre-state was not snapshotted (T13): "directory",
+    /// "binary (not valid UTF-8)", "larger than 2 MiB", "unreadable: …".
+    #[serde(default)]
+    skip_reason: Option<String>,
     before: String,
+    /// sha256 of `before` (T14): restore verifies it before writing the
+    /// snapshot back over a user file.
+    #[serde(default)]
+    before_sha256: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,9 +54,13 @@ pub struct RestoreReport {
     pub turn_id: String,
     pub restored_paths: Vec<String>,
     pub deleted_paths: Vec<String>,
-    pub skipped_paths: Vec<String>,
+    /// Skipped snapshots as `(path, why)` — the real reason, not a blanket
+    /// "binary/directory" label (T13).
+    pub skipped_paths: Vec<(String, String)>,
     pub failed: Vec<(String, String)>,
     pub conversation_before: Option<Vec<ChatMessage>>,
+    /// Non-fatal honesty notes (T13), surfaced through `message()`.
+    pub notes: Vec<String>,
 }
 
 impl RestoreReport {
@@ -59,7 +73,14 @@ impl RestoreReport {
             parts.push(format!("removed: {}", self.deleted_paths.join(", ")));
         }
         if !self.skipped_paths.is_empty() {
-            parts.push(format!("skipped (binary/directory): {}", self.skipped_paths.join(", ")));
+            parts.push(format!(
+                "skipped: {}",
+                self.skipped_paths
+                    .iter()
+                    .map(|(path, reason)| format!("{path} ({reason})"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
         }
         if !self.failed.is_empty() {
             parts.push(format!(
@@ -71,13 +92,43 @@ impl RestoreReport {
                     .join("; ")
             ));
         }
+        for note in &self.notes {
+            parts.push(format!("note: {note}"));
+        }
         parts.join(" · ")
+    }
+}
+
+/// The store's two locks held across a whole read-modify-write cycle (T14).
+/// Dropping the guard releases the OS advisory lock, then the in-process
+/// gate.
+struct StoreGuard<'a> {
+    _gate: MutexGuard<'a, ()>,
+    os: MutexGuard<'a, Option<File>>,
+}
+
+impl Drop for StoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.os.as_ref() {
+            let _ = file.unlock();
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct CheckpointStore {
     directory: PathBuf,
+    /// In-process read-modify-write gate (T14). Clones share it: subagent
+    /// threads capture against the parent's store clone and turn id, and
+    /// unlocked load→mutate→save cycles used to drop the loser's capture
+    /// (last save wins).
+    write_gate: Arc<Mutex<()>>,
+    /// Open handle on `<store>/.lock` for the cross-process advisory lock
+    /// (`File::lock`, i.e. flock / LockFileEx — auto-released on process
+    /// death, so a crash can never leave it stale). `None` only when the
+    /// lock file cannot be opened; every read-modify-write cycle then fails
+    /// closed through `lock_store` instead of racing.
+    os_lock: Arc<Mutex<Option<File>>>,
 }
 
 fn project_key(project_root: &Path) -> String {
@@ -100,6 +151,14 @@ fn absolute_lexical(path: &Path) -> PathBuf {
     }
 }
 
+/// sha256 of a snapshot's content (T14) — recorded at capture, verified at
+/// restore. Also used by tests that craft checkpoint records.
+pub fn sha256_hex(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 impl CheckpointStore {
     pub fn new(store_dir: &Path, project_root: &Path) -> Self {
         let directory = store_dir
@@ -107,7 +166,16 @@ impl CheckpointStore {
             .join("checkpoints")
             .join(project_key(&absolute_lexical(project_root)));
         let _ = fs::create_dir_all(&directory);
-        Self { directory }
+        let os_lock = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(directory.join(".lock"))
+            .ok();
+        Self {
+            directory,
+            write_gate: Arc::new(Mutex::new(())),
+            os_lock: Arc::new(Mutex::new(os_lock)),
+        }
     }
 
     pub fn directory(&self) -> &Path {
@@ -140,6 +208,22 @@ impl CheckpointStore {
         serde_json::from_str(&text).ok()
     }
 
+    /// Serialize a whole read-modify-write cycle (T14): the in-process gate
+    /// first, then the OS advisory lock, so neither a subagent thread nor a
+    /// second process can interleave a load→mutate→save sequence.
+    fn lock_store(&self) -> Option<StoreGuard<'_>> {
+        let gate = self.write_gate.lock().ok()?;
+        let os = self.os_lock.lock().ok()?;
+        let locked = os
+            .as_ref()
+            .map(|file| file.lock().is_ok())
+            .unwrap_or(false);
+        if !locked {
+            return None;
+        }
+        Some(StoreGuard { _gate: gate, os })
+    }
+
     fn save(&self, checkpoint: &StoredCheckpoint) -> bool {
         let Some(file) = self.file_for(&checkpoint.id) else {
             return false;
@@ -151,10 +235,24 @@ impl CheckpointStore {
             return false;
         };
         let tmp = file.with_extension("json.tmp");
-        if fs::write(&tmp, format!("{text}\n")).is_err() {
+        // T14: write + fsync the temporary before the rename so a crash can
+        // never publish a torn checkpoint behind the atomic rename.
+        let flushed = File::create(&tmp).and_then(|mut handle| {
+            handle
+                .write_all(format!("{text}\n").as_bytes())
+                .and_then(|()| handle.sync_all())
+        });
+        if flushed.is_err() {
+            let _ = fs::remove_file(&tmp);
             return false;
         }
-        fs::rename(&tmp, &file).is_ok()
+        if fs::rename(&tmp, &file).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        // Durability of the rename itself (the directory entry), best-effort.
+        let _ = File::open(&self.directory).and_then(|dir| dir.sync_all());
+        true
     }
 
     fn load_or_create(&self, turn_id: &str) -> StoredCheckpoint {
@@ -168,21 +266,38 @@ impl CheckpointStore {
     }
 
     /// Persist the exact engine history that preceded a turn (used by rewind).
-    pub fn set_conversation_before(&self, turn_id: &str, messages: &[ChatMessage]) {
+    /// Returns whether the snapshot persisted — callers must surface a false
+    /// return (W2); a rewind to a turn without its snapshot fails atomically
+    /// at restore time instead of skipping the conversation silently.
+    pub fn set_conversation_before(&self, turn_id: &str, messages: &[ChatMessage]) -> bool {
+        // T14: same lock discipline as `capture_before`.
+        let Some(_locks) = self.lock_store() else {
+            return false;
+        };
         let mut checkpoint = self.load_or_create(turn_id);
         if checkpoint.conversation_before.is_none() {
             checkpoint.conversation_before = Some(messages.to_vec());
-            let _ = self.save(&checkpoint);
+            return self.save(&checkpoint);
         }
+        true
     }
 
     /// Snapshot a file's pre-mutation state. Idempotent within a turn: the first
     /// snapshot wins, so a file edited twice in one turn restores to its true
-    /// pre-turn content.
+    /// pre-turn content. Returns whether the snapshot persisted — a false
+    /// return must refuse the mutation at the call site (T13, Swift parity:
+    /// "Checkpoint persistence failed before mutation … No changes were made.").
     pub fn capture_before(&self, turn_id: &str, path: &Path) -> bool {
         let abs = absolute_lexical(path);
         let canonical = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
         let path_key = canonical.to_string_lossy().to_string();
+        // T14: hold the store locks across the whole load→mutate→save cycle
+        // so two captures against the same turn (parent and subagent
+        // threads share the store clone and turn id) cannot interleave and
+        // drop the loser's pre-state.
+        let Some(_locks) = self.lock_store() else {
+            return false;
+        };
         let mut checkpoint = self.load_or_create(turn_id);
         if checkpoint
             .files
@@ -196,60 +311,101 @@ impl CheckpointStore {
         let exists = metadata.is_some();
         let is_directory = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let mut skipped = false;
+        let mut skip_reason = None;
         let mut before = String::new();
-        if exists && !is_directory {
+        if is_directory {
+            skipped = true;
+            skip_reason = Some("directory".to_string());
+        } else if exists {
             match metadata.as_ref().map(|m| m.len()).unwrap_or(0) {
-                size if size > MAX_SNAPSHOT_BYTES => skipped = true,
+                size if size > MAX_SNAPSHOT_BYTES => {
+                    skipped = true;
+                    skip_reason = Some("larger than 2 MiB".to_string());
+                }
                 _ => match fs::read(&abs) {
                     Ok(bytes) => match String::from_utf8(bytes) {
                         Ok(text) => before = text,
-                        Err(_) => skipped = true,
+                        Err(_) => {
+                            skipped = true;
+                            skip_reason = Some("binary (not valid UTF-8)".to_string());
+                        }
                     },
-                    Err(_) => skipped = true,
+                    Err(error) => {
+                        skipped = true;
+                        skip_reason = Some(format!("unreadable: {error}"));
+                    }
                 },
             }
-        }
-        if is_directory {
-            skipped = true;
         }
         checkpoint.files.push(StoredFile {
             path: path_key,
             existed: exists,
             is_directory,
             skipped,
-            before,
+            skip_reason,
+            before: before.clone(),
+            before_sha256: sha256_hex(&before),
         });
         self.save(&checkpoint)
     }
 
     pub fn restore(&self, turn_id: Option<&str>, rewind: bool) -> Result<RestoreReport, String> {
-        let checkpoint_id = match turn_id {
+        // T14: the whole cycle — pick, verify, apply, mark consumed — runs
+        // under the store locks so a concurrent capture cannot interleave.
+        let Some(_locks) = self.lock_store() else {
+            return Err("The checkpoint store is locked or unavailable.".to_string());
+        };
+        let (checkpoint_id, mut checkpoint) = match turn_id {
             Some(id) => {
                 // T6: a hostile `turnId` must never reach a file path —
                 // refuse path-shaped ids before the store resolves them.
                 if !Self::safe_turn_id(id) {
                     return Err(format!("Invalid checkpoint turn id '{id}'."));
                 }
-                if self.load(id).is_none() {
+                let Some(file) = self.file_for(id) else {
+                    return Err(format!("Invalid checkpoint turn id '{id}'."));
+                };
+                // T14: distinguish a missing checkpoint from a corrupt one
+                // instead of reporting both as "not found".
+                if !file.exists() {
                     return Err(format!("No checkpoint found for turn {id}."));
                 }
-                id.to_string()
+                let text = fs::read_to_string(&file)
+                    .map_err(|error| format!("Checkpoint for turn {id} is unreadable: {error}"))?;
+                let checkpoint = serde_json::from_str::<StoredCheckpoint>(&text)
+                    .map_err(|error| format!("Checkpoint for turn {id} is unreadable: {error}"))?;
+                (id.to_string(), checkpoint)
             }
             None => {
-                let mut candidates = self.all_stored();
+                let (mut candidates, corrupt) = self.scan_stored();
+                // T14: surface unparsable checkpoint files instead of
+                // silently restoring an arbitrary older one — there is no
+                // honest way to know which checkpoint is the latest when a
+                // store file will not parse.
+                if let Some((name, error)) = corrupt.first() {
+                    return Err(format!(
+                        "The latest checkpoint cannot be determined: {name} is unreadable ({error}). Restore a specific turn id, or remove the corrupt file."
+                    ));
+                }
                 candidates.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-                candidates
+                let checkpoint = candidates
                     .into_iter()
                     .find(|entry| !entry.files.is_empty())
-                    .map(|entry| entry.id)
-                    .ok_or_else(|| "No file checkpoints exist for this project yet.".to_string())?
+                    .ok_or_else(|| "No file checkpoints exist for this project yet.".to_string())?;
+                (checkpoint.id.clone(), checkpoint)
             }
         };
-        let mut checkpoint = self
-            .load(&checkpoint_id)
-            .ok_or_else(|| "Checkpoint is unreadable.".to_string())?;
         if checkpoint.restored {
             return Err("That checkpoint has already been restored.".into());
+        }
+        // W2: a rewind is atomic — without a conversation snapshot the
+        // restore cannot also rewind, so it must fail whole BEFORE any file
+        // is touched (restoring the files while silently skipping the
+        // conversation would report success for a half-applied rewind).
+        if rewind && checkpoint.conversation_before.is_none() {
+            return Err(format!(
+                "Cannot rewind to turn {checkpoint_id}: no conversation snapshot was saved for that turn. No files were changed."
+            ));
         }
         let mut report = RestoreReport {
             turn_id: checkpoint_id.clone(),
@@ -262,11 +418,31 @@ impl CheckpointStore {
             } else {
                 None
             },
+            notes: Vec::new(),
         };
         for file in &checkpoint.files {
             let path = PathBuf::from(&file.path);
             if file.skipped || file.is_directory {
-                report.skipped_paths.push(file.path.clone());
+                let reason = file
+                    .skip_reason
+                    .clone()
+                    .unwrap_or_else(|| "reason not recorded".to_string());
+                report.skipped_paths.push((file.path.clone(), reason));
+                continue;
+            }
+            // T14: verify the stored snapshot against its checksum before
+            // writing it over a file. A snapshot with no recorded hash
+            // cannot be verified at all and is refused the same way.
+            let digest = sha256_hex(&file.before);
+            let integrity = if file.before_sha256.is_empty() {
+                Err("snapshot carries no integrity hash")
+            } else if file.before_sha256 != digest {
+                Err("snapshot failed its integrity check")
+            } else {
+                Ok(())
+            };
+            if let Err(reason) = integrity {
+                report.failed.push((file.path.clone(), reason.to_string()));
                 continue;
             }
             if file.existed {
@@ -290,21 +466,55 @@ impl CheckpointStore {
                 }
             }
         }
-        checkpoint.restored = true;
-        self.save(&checkpoint);
+        // T13: burn the checkpoint only on a fully successful restore — a
+        // partial restore stays retryable instead of trapping the only
+        // pre-turn copy behind a consumed flag. The flag save's result is
+        // persisted honestly: when it fails the checkpoint stays restorable
+        // and the report says so.
+        if report.failed.is_empty() {
+            checkpoint.restored = true;
+            if !self.save(&checkpoint) {
+                report.notes.push(
+                    "the checkpoint could not be marked as restored; restoring it again remains possible".to_string(),
+                );
+            }
+        }
         Ok(report)
     }
 
     fn all_stored(&self) -> Vec<StoredCheckpoint> {
+        self.scan_stored().0
+    }
+
+    /// All parseable checkpoints plus the unparsable `.json` files found
+    /// alongside them (T14) — a torn or corrupt checkpoint must surface,
+    /// not silently vanish from latest-checkpoint selection.
+    fn scan_stored(&self) -> (Vec<StoredCheckpoint>, Vec<(String, String)>) {
+        let mut stored = Vec::new();
+        let mut corrupt = Vec::new();
         let Ok(entries) = fs::read_dir(&self.directory) else {
-            return Vec::new();
+            return (stored, corrupt);
         };
-        entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-            .filter_map(|path| fs::read_to_string(path).ok())
-            .filter_map(|text| serde_json::from_str::<StoredCheckpoint>(&text).ok())
-            .collect()
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            match fs::read_to_string(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|text| {
+                    serde_json::from_str::<StoredCheckpoint>(&text)
+                        .map_err(|error| error.to_string())
+                }) {
+                Ok(checkpoint) => stored.push(checkpoint),
+                Err(error) => corrupt.push((name, error)),
+            }
+        }
+        (stored, corrupt)
     }
 
     /// Newest-first list for `checkpoint.list`, including current on-disk
@@ -326,7 +536,12 @@ impl CheckpointStore {
                         } else {
                             fs::read_to_string(&path).unwrap_or_default()
                         };
-                        let changed = file.is_directory
+                        // T13: a skipped snapshot is a missing pre-state —
+                        // the preview must not claim `changed: false` for
+                        // a file it could not read (the row already
+                        // carries `skipped: true` for the real reason).
+                        let changed = file.skipped
+                            || file.is_directory
                             || (file.existed != current_exists || file.before != after);
                         CheckpointFileInfo {
                             path: file.path.clone(),
@@ -434,7 +649,9 @@ mod tests {
                 existed: true,
                 is_directory: false,
                 skipped: false,
+                skip_reason: None,
                 before: "pwned\n".to_string(),
+                before_sha256: sha256_hex("pwned\n"),
             }],
             conversation_before: None,
         };
@@ -480,5 +697,367 @@ mod tests {
         );
         checkpoints.capture_before("turn-1", &project.join("existing.txt"));
         assert!(checkpoints.exists("turn-1"));
+    }
+
+    // ── T13: restore honesty — real skip reasons, retryable partial restores ──
+
+    #[test]
+    fn restore_reports_the_real_reason_each_snapshot_was_skipped() {
+        // The old summary labeled every skip "binary/directory", so a
+        // 3 MiB *text* file was reported as binary (audit T13).
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let big = project.join("big.txt");
+        fs::write(&big, "a".repeat(3 * 1024 * 1024)).unwrap();
+        let binary = project.join("blob.bin");
+        fs::write(&binary, [0u8, 159, 146, 150]).unwrap(); // invalid UTF-8
+        let directory = project.join("nested");
+        fs::create_dir_all(&directory).unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        assert!(checkpoints.capture_before("turn-1", &big));
+        assert!(checkpoints.capture_before("turn-1", &binary));
+        assert!(checkpoints.capture_before("turn-1", &directory));
+
+        let report = checkpoints.restore(Some("turn-1"), false).unwrap();
+        let message = report.message();
+        assert!(
+            message.contains("larger than 2 MiB"),
+            "the oversize text file must be reported by its real reason: {message}"
+        );
+        assert!(
+            message.contains("binary (not valid UTF-8)"),
+            "the binary file must be reported as binary: {message}"
+        );
+        assert!(
+            message.contains("directory"),
+            "the directory must be reported as a directory: {message}"
+        );
+        assert!(
+            !message.contains("binary/directory"),
+            "no blanket mislabel may remain: {message}"
+        );
+    }
+
+    #[test]
+    fn list_reports_skipped_snapshots_as_changed() {
+        // A skipped file's pre-state is unknown; `changed: false` claimed
+        // the diff preview knew it didn't change (audit T13).
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let big = project.join("big.txt");
+        fs::write(&big, "a".repeat(3 * 1024 * 1024)).unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        assert!(checkpoints.capture_before("turn-1", &big));
+
+        let listed = checkpoints.list();
+        assert_eq!(listed.len(), 1);
+        let info = listed[0].files.first().unwrap();
+        assert!(info.skipped);
+        assert!(
+            info.changed,
+            "a skipped snapshot is a missing pre-state — the preview must not claim unchanged"
+        );
+    }
+
+    #[test]
+    fn a_partial_restore_stays_retryable_and_does_not_burn_the_checkpoint() {
+        // `restored = true` used to be set unconditionally, so a partial
+        // failure trapped the only pre-turn copy behind a consumed flag
+        // (audit T13).
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let a = project.join("a.txt");
+        let b = project.join("b.txt");
+        fs::write(&a, "a-before\n").unwrap();
+        fs::write(&b, "b-before\n").unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        assert!(checkpoints.capture_before("turn-1", &a));
+        assert!(checkpoints.capture_before("turn-1", &b));
+        fs::write(&a, "a-after\n").unwrap();
+        fs::write(&b, "b-after\n").unwrap();
+        // Make restoring a.txt impossible: replace it with a directory.
+        fs::remove_file(&a).unwrap();
+        fs::create_dir(&a).unwrap();
+
+        let report = checkpoints.restore(Some("turn-1"), false).unwrap();
+        assert!(!report.failed.is_empty(), "the blocked file must fail");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b-before\n");
+        assert!(
+            !checkpoints.list()[0].restored,
+            "a partial restore must leave the checkpoint retryable"
+        );
+
+        // Once the blockage is gone the retry succeeds — pre-fix this hit
+        // "That checkpoint has already been restored."
+        fs::remove_dir(&a).unwrap();
+        let report = checkpoints.restore(Some("turn-1"), false).unwrap();
+        assert!(report.failed.is_empty(), "{}", report.message());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a-before\n");
+        assert!(checkpoints.list()[0].restored);
+    }
+
+    #[test]
+    fn restore_refuses_to_write_a_snapshot_that_fails_its_integrity_check() {
+        // Nothing verified the stored content (audit T14): a corrupted
+        // snapshot used to be written over the user's file verbatim.
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("file.txt");
+        fs::write(&file, "before\n").unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        assert!(checkpoints.capture_before("turn-1", &file));
+        // Corrupt the stored snapshot: change the recorded pre-state without
+        // updating its checksum.
+        let stored = checkpoints.directory().join("turn-1.json");
+        let text = fs::read_to_string(&stored).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["files"][0]["before"], "before\n");
+        value["files"][0]["before"] = serde_json::Value::String("tampered\n".into());
+        fs::write(&stored, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        fs::write(&file, "on-disk\n").unwrap();
+
+        let report = checkpoints.restore(Some("turn-1"), false).unwrap();
+        assert!(
+            !report.failed.is_empty(),
+            "a corrupt snapshot must be reported as failed: {}",
+            report.message()
+        );
+        assert!(
+            report.failed.iter().any(|(_, reason)| reason.contains("integrity")),
+            "the failure must say why: {:?}",
+            report.failed
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "on-disk\n",
+            "the unverified snapshot must not be written over the file"
+        );
+        // The refused restore does not burn the checkpoint either.
+        assert!(!checkpoints.list()[0].restored);
+    }
+
+    #[test]
+    fn restore_refuses_a_snapshot_without_integrity_data() {
+        // A snapshot with no recorded hash (legacy or hand-crafted) cannot
+        // be verified, so it must not be applied (audit T14).
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("file.txt");
+        fs::write(&file, "on-disk\n").unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        fs::write(
+            checkpoints.directory().join("turn-1.json"),
+            serde_json::json!({
+                "id": "turn-1",
+                "created_at": now_iso(),
+                "restored": false,
+                "files": [{
+                    "path": file.to_string_lossy(),
+                    "existed": true,
+                    "is_directory": false,
+                    "skipped": false,
+                    "before": "crafted\n"
+                }],
+                "conversation_before": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = checkpoints.restore(Some("turn-1"), false).unwrap();
+        assert!(
+            !report.failed.is_empty(),
+            "an unverifiable snapshot must be refused: {}",
+            report.message()
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "on-disk\n",
+            "the unverifiable snapshot must not be written over the file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_restored_flag_save_is_reported_not_swallowed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("file.txt");
+        fs::write(&file, "before\n").unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        assert!(checkpoints.capture_before("turn-1", &file));
+        fs::write(&file, "after\n").unwrap();
+        // The store directory becomes unwritable: the restore itself works
+        // (the project file is writable) but the consumed-flag save cannot.
+        fs::set_permissions(&checkpoints.directory(), fs::Permissions::from_mode(0o500))
+            .unwrap();
+
+        let report = checkpoints.restore(Some("turn-1"), false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
+        assert!(
+            report
+                .message()
+                .contains("could not be marked as restored"),
+            "the failed flag save must be surfaced in the report: {}",
+            report.message()
+        );
+        fs::set_permissions(&checkpoints.directory(), fs::Permissions::from_mode(0o700))
+            .unwrap();
+        // The flag never persisted: the checkpoint is still restorable.
+        assert!(!checkpoints.list()[0].restored);
+    }
+
+    // ── T14: interleaved read-modify-write cycles and torn store files ──
+
+    #[test]
+    fn concurrent_captures_against_one_turn_all_survive() {
+        // Subagent threads share the parent's store clone AND turn id;
+        // unlocked load→mutate→save cycles dropped the loser's capture
+        // (last save wins, audit T14). Every capture must land.
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        let captures = 12;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(captures));
+        let project = std::sync::Arc::new(project);
+        std::thread::scope(|scope| {
+            for index in 0..captures {
+                let store = checkpoints.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                let project = std::sync::Arc::clone(&project);
+                scope.spawn(move || {
+                    let path = project.join(format!("file-{index}.txt"));
+                    fs::write(&path, format!("pre-{index}\n")).unwrap();
+                    barrier.wait();
+                    assert!(store.capture_before("turn-1", &path));
+                });
+            }
+        });
+        let listed = checkpoints.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].files.len(),
+            captures,
+            "every concurrent capture must be persisted"
+        );
+    }
+
+    #[test]
+    fn captures_wait_for_the_cross_process_store_lock() {
+        // The store's read-modify-write cycles hold the OS advisory lock
+        // on `<store>/.lock`, so another holder mid-cycle cannot interleave
+        // (audit T14). Here a second "process" holds the lock directly.
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        let file = project.join("file.txt");
+        fs::write(&file, "pre\n").unwrap();
+
+        let holder = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(checkpoints.directory().join(".lock"))
+            .unwrap();
+        holder.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let store_clone = checkpoints.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(store_clone.capture_before("turn-1", &file));
+        });
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .is_err(),
+            "capture must block while another holder owns the store lock"
+        );
+        holder.unlock().unwrap();
+        drop(holder);
+        let captured = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("capture must finish after the lock is released");
+        assert!(captured);
+        assert_eq!(checkpoints.list()[0].files.len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_checkpoint_is_surfaced_not_silently_skipped() {
+        // `all_stored` used to filter-map unparseable JSON away, so a
+        // torn/corrupt checkpoint silently vanished from selection and
+        // restore-by-id reported it as "not found" (audit T14).
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("file.txt");
+        fs::write(&file, "pre\n").unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        assert!(checkpoints.capture_before("turn-1", &file));
+
+        fs::write(checkpoints.directory().join("turn-2.json"), "{ not json").unwrap();
+
+        // Restoring by id reports the corruption instead of "not found".
+        let error = checkpoints.restore(Some("turn-2"), false).unwrap_err();
+        assert!(
+            error.contains("unreadable"),
+            "a corrupt checkpoint must be reported as unreadable, not missing: {error}"
+        );
+
+        // Latest-checkpoint selection refuses to guess which one is newest.
+        let error = checkpoints.restore(None, false).unwrap_err();
+        assert!(
+            error.contains("turn-2.json") && error.contains("unreadable"),
+            "the corrupt file must be named: {error}"
+        );
+    }
+
+    // ── W2: rewind is atomic ──
+
+    #[test]
+    fn rewind_refuses_when_no_conversation_snapshot_was_saved() {
+        // A checkpoint can carry files without a conversation snapshot
+        // (its save was best-effort). Rewinding must then fail the WHOLE
+        // restore before any file is touched — not restore the files and
+        // silently skip the conversation (audit W2).
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("file.txt");
+        fs::write(&file, "before\n").unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+        assert!(checkpoints.capture_before("turn-1", &file));
+        fs::write(&file, "after\n").unwrap();
+
+        let error = checkpoints.restore(Some("turn-1"), true).unwrap_err();
+        assert!(
+            error.contains("conversation"),
+            "the error must say the conversation snapshot is missing: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "after\n",
+            "no file may be restored when the rewind is refused"
+        );
+        // Files-only restore still works (no conversation claim).
+        let report = checkpoints.restore(Some("turn-1"), false).unwrap();
+        assert!(report.conversation_before.is_none());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
     }
 }

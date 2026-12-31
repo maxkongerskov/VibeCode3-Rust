@@ -1144,7 +1144,15 @@ async fn tool_write_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancellat
             return ToolOutcome::error(format!("write_file: could not create parent directory: {error}"));
         }
     }
-    runtime.checkpoints.capture_before(&runtime.turn_id, &resolved);
+    // T13: a failed checkpoint capture refuses the mutation (Swift parity —
+    // ToolRegistry "Checkpoint persistence failed before mutation … No
+    // changes were made."). Mutating without the pre-state would lose the
+    // rewind forever while reporting success.
+    if !runtime.checkpoints.capture_before(&runtime.turn_id, &resolved) {
+        return ToolOutcome::error(format!(
+            "write_file: checkpoint persistence failed before mutation: the pre-mutation snapshot of {raw_path} could not be saved. No changes were made."
+        ));
+    }
     let bytes = content.len();
     if let Err(error) = fs::write(&resolved, content) {
         return ToolOutcome::error(format!("write_file: could not write {raw_path}: {error}"));
@@ -1290,7 +1298,12 @@ async fn tool_edit_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
             return ToolOutcome::error(format!("edit_file: could not create parent directory: {error}"));
         }
     }
-    runtime.checkpoints.capture_before(&runtime.turn_id, &resolved);
+    // T13: a failed checkpoint capture refuses the mutation (Swift parity).
+    if !runtime.checkpoints.capture_before(&runtime.turn_id, &resolved) {
+        return ToolOutcome::error(format!(
+            "edit_file: checkpoint persistence failed before mutation: the pre-mutation snapshot of {raw_path} could not be saved. No changes were made."
+        ));
+    }
     if let Err(error) = fs::write(&resolved, &content) {
         return ToolOutcome::error(format!("edit_file: failed to write {raw_path} — {error}"));
     }
@@ -1551,11 +1564,22 @@ async fn tool_apply_patch(runtime: &ToolRuntime, args: &Value, cancel: &Cancella
             return rejection;
         }
     }
+    // T13: persist every pre-mutation snapshot BEFORE touching any file —
+    // a failed capture refuses the whole patch (Swift's registry refuses
+    // the mutation the same way), so no file is left changed behind it.
+    for item in &planned {
+        if !runtime
+            .checkpoints
+            .capture_before(&runtime.turn_id, &item.resolved)
+        {
+            return ToolOutcome::error(format!(
+                "apply_patch: checkpoint persistence failed before mutation: the pre-mutation snapshot of {} could not be saved. No changes were made.",
+                item.raw_path
+            ));
+        }
+    }
     let mut mutated = Vec::new();
     for item in &planned {
-        runtime
-            .checkpoints
-            .capture_before(&runtime.turn_id, &item.resolved);
         if item.delete {
             if let Err(error) = fs::remove_file(&item.resolved) {
                 return ToolOutcome::error(format!(
@@ -2234,7 +2258,12 @@ async fn tool_delete_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancella
     if let Err(rejection) = maybe_review_patch(runtime, raw, &original, "", cancel).await {
         return rejection;
     }
-    runtime.checkpoints.capture_before(&runtime.turn_id, &resolved);
+    // T13: a failed checkpoint capture refuses the mutation (Swift parity).
+    if !runtime.checkpoints.capture_before(&runtime.turn_id, &resolved) {
+        return ToolOutcome::error(format!(
+            "delete_file: checkpoint persistence failed before mutation: the pre-mutation snapshot of {raw} could not be saved. No changes were made."
+        ));
+    }
     let result = if is_dir {
         fs::remove_dir_all(&resolved)
     } else {
@@ -2297,9 +2326,19 @@ async fn tool_move_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
             return ToolOutcome::error(format!("move_file: could not create destination directory: {error}"));
         }
     }
-    runtime.checkpoints.capture_before(&runtime.turn_id, &src);
+    // T13: a failed checkpoint capture refuses the mutation (Swift parity) —
+    // both ends of the move must be snapshotted before anything moves.
+    if !runtime.checkpoints.capture_before(&runtime.turn_id, &src) {
+        return ToolOutcome::error(format!(
+            "move_file: checkpoint persistence failed before mutation: the pre-mutation snapshot of {source} could not be saved. No changes were made."
+        ));
+    }
     if dst.exists() {
-        runtime.checkpoints.capture_before(&runtime.turn_id, &dst);
+        if !runtime.checkpoints.capture_before(&runtime.turn_id, &dst) {
+            return ToolOutcome::error(format!(
+                "move_file: checkpoint persistence failed before mutation: the pre-mutation snapshot of {destination} could not be saved. No changes were made."
+            ));
+        }
         if let Err(error) = fs::remove_dir_all(&dst).or_else(|_| fs::remove_file(&dst)) {
             return ToolOutcome::error(format!("move_file: could not replace {destination}: {error}"));
         }
@@ -2331,7 +2370,12 @@ async fn tool_create_directory(runtime: &ToolRuntime, args: &Value, cancel: &Can
         ));
     }
     let _ = cancel;
-    runtime.checkpoints.capture_before(&runtime.turn_id, &resolved);
+    // T13: a failed checkpoint capture refuses the mutation (Swift parity).
+    if !runtime.checkpoints.capture_before(&runtime.turn_id, &resolved) {
+        return ToolOutcome::error(format!(
+            "create_directory: checkpoint persistence failed before mutation: the pre-mutation snapshot of {raw} could not be saved. No changes were made."
+        ));
+    }
     if let Err(error) = fs::create_dir_all(&resolved) {
         return ToolOutcome::error(format!("create_directory: could not create {raw}: {error}"));
     }
@@ -3931,5 +3975,199 @@ mod tests {
         )
         .await;
         assert_eq!(disabled.content, "No tools match 'find_symbol'.");
+    }
+
+    // ── T13: a failed checkpoint capture refuses the mutation (Swift parity) ──
+    //
+    // AgentCore ToolRegistry (~204-212) fails closed: "Checkpoint
+    // persistence failed before mutation … No changes were made." The Rust
+    // used to discard the save result and mutate anyway, losing the
+    // pre-state forever while the tool reported success.
+
+    /// A runtime whose store refuses every capture: `safe_turn_id` rejects
+    /// this turn id, so `capture_before` cannot persist and returns false.
+    fn refusing_turn_env(workspace: &Path) -> test_support::HarnessEnv {
+        let mut env = test_support::harness(workspace);
+        env.runtime.turn_id = "bad turn/id".into();
+        env
+    }
+
+    #[tokio::test]
+    async fn write_file_refuses_the_mutation_when_the_capture_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = refusing_turn_env(dir.path());
+        let cancel = CancellationToken::new();
+        let outcome = execute_tool(
+            "write_file",
+            r#"{"path":"out.txt","content":"hello"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome
+                .content
+                .contains("checkpoint persistence failed before mutation"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("No changes were made"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            !dir.path().join("out.txt").exists(),
+            "the mutation must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_refuses_the_mutation_when_the_capture_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("target.txt"), "line one\n").unwrap();
+        let env = refusing_turn_env(dir.path());
+        let cancel = CancellationToken::new();
+        let _ = execute_tool(
+            "read_file",
+            r#"{"path":"target.txt"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        let outcome = execute_tool(
+            "edit_file",
+            r#"{"path":"target.txt","edits":"<<<<<<< SEARCH\nline one\n=======\nline changed\n>>>>>>> REPLACE"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome
+                .content
+                .contains("checkpoint persistence failed before mutation"),
+            "{}",
+            outcome.content
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("target.txt")).unwrap(),
+            "line one\n",
+            "the mutation must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_patch_refuses_all_files_when_any_capture_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("keep.txt"), "kept\n").unwrap();
+        let env = refusing_turn_env(dir.path());
+        let cancel = CancellationToken::new();
+        let outcome = execute_tool(
+            "apply_patch",
+            r#"{"patch":"--- /dev/null\n+++ b/added.txt\n@@ -0,0 +1,1 @@\n+added\n--- a/keep.txt\n+++ b/keep.txt\n@@ -1 +1 @@\n-kept\n+changed"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome
+                .content
+                .contains("checkpoint persistence failed before mutation"),
+            "{}",
+            outcome.content
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("keep.txt")).unwrap(),
+            "kept\n",
+            "no file may change behind a refused patch"
+        );
+        assert!(
+            !dir.path().join("added.txt").exists(),
+            "no file may be created behind a refused patch"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_file_refuses_the_mutation_when_the_capture_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("doomed.txt"), "doomed\n").unwrap();
+        let env = refusing_turn_env(dir.path());
+        let cancel = CancellationToken::new();
+        let outcome = execute_tool(
+            "delete_file",
+            r#"{"path":"doomed.txt"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome
+                .content
+                .contains("checkpoint persistence failed before mutation"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            dir.path().join("doomed.txt").exists(),
+            "the deletion must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_file_refuses_the_mutation_when_the_capture_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("source.txt"), "content\n").unwrap();
+        let env = refusing_turn_env(dir.path());
+        let cancel = CancellationToken::new();
+        let outcome = execute_tool(
+            "move_file",
+            r#"{"source":"source.txt","destination":"moved.txt"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome
+                .content
+                .contains("checkpoint persistence failed before mutation"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            dir.path().join("source.txt").exists(),
+            "the move must be refused"
+        );
+        assert!(!dir.path().join("moved.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn create_directory_refuses_the_mutation_when_the_capture_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = refusing_turn_env(dir.path());
+        let cancel = CancellationToken::new();
+        let outcome = execute_tool(
+            "create_directory",
+            r#"{"path":"nested/dir"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome
+                .content
+                .contains("checkpoint persistence failed before mutation"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            !dir.path().join("nested").exists(),
+            "the directory creation must be refused"
+        );
     }
 }

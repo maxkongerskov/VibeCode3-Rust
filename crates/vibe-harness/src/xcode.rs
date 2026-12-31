@@ -1025,9 +1025,17 @@ async fn add_file_action(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
     }
     // Turn checkpoint: snapshot the pbxproj pre-state (the registry does
     // this centrally in AgentCore; every mutating Rust tool does it inline).
-    runtime
+    // T13: a failed capture refuses the mutation (Swift parity —
+    // ToolRegistry "Checkpoint persistence failed before mutation … No
+    // changes were made.").
+    if !runtime
         .checkpoints
-        .capture_before(&runtime.turn_id, Path::new(&pbxproj_path));
+        .capture_before(&runtime.turn_id, Path::new(&pbxproj_path))
+    {
+        return ToolOutcome::error(format!(
+            "xcode_project_editor: checkpoint persistence failed before mutation: the pre-mutation snapshot of {pbxproj_path} could not be saved. No changes were made."
+        ));
+    }
     if let Err(error) = atomic_write(Path::new(&pbxproj_path), &pbxproj) {
         return ToolOutcome::error(format!("Error writing pbxproj: {error}"));
     }
@@ -2474,5 +2482,53 @@ mod tests {
         )
         .await;
         assert_eq!(editor.content, XCODE_EDITOR_MACOS_ONLY);
+    }
+
+    // ── T13: a failed checkpoint capture refuses the pbxproj mutation ──
+
+    #[tokio::test]
+    async fn xcode_project_editor_refuses_the_mutation_when_the_capture_fails() {
+        // AgentCore ToolRegistry (~204-212) fails closed: "Checkpoint
+        // persistence failed before mutation … No changes were made." The
+        // pbxproj edit must be refused the same way when its pre-state
+        // snapshot cannot be persisted.
+        let dir = xcodeproj_workspace();
+        fs::write(
+            dir.path().join("NewFeature.swift"),
+            "struct NewFeature {}\n",
+        )
+        .unwrap();
+        let mut env = test_support::harness(dir.path());
+        env.runtime.turn_id = "bad turn/id".into();
+        let cancel = CancellationToken::new();
+        let original =
+            fs::read_to_string(dir.path().join("Fake.xcodeproj/project.pbxproj")).unwrap();
+
+        let outcome = execute_tool(
+            "xcode_project_editor",
+            r#"{"action":"add_file","file_path":"NewFeature.swift","target_name":"FakeApp"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+
+        assert!(outcome.is_error);
+        assert!(
+            outcome
+                .content
+                .contains("checkpoint persistence failed before mutation"),
+            "{}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("No changes were made"),
+            "{}",
+            outcome.content
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("Fake.xcodeproj/project.pbxproj")).unwrap(),
+            original,
+            "the pbxproj mutation must be refused"
+        );
     }
 }

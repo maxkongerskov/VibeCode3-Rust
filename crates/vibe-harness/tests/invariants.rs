@@ -1041,3 +1041,120 @@ fn settings_update_with_hooks_fails_with_the_explicit_not_yet_available_error() 
     assert!(session.inspect_capabilities().hooks.is_empty());
     session.close();
 }
+
+// ───────────── 10. W2: rewind is atomic — audit fix ─────────────
+
+#[tokio::test]
+async fn restore_checkpoint_rewind_fails_whole_when_the_conversation_snapshot_is_missing() {
+    // A checkpoint can exist (real capture) while its conversation
+    // snapshot is missing — e.g. the snapshot save failed at turn start.
+    // Rewind must then fail the WHOLE restore with an explicit error, not
+    // restore the files and silently skip the conversation (audit W2).
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let victim = workspace.join("victim.txt");
+    std::fs::write(&victim, "before\n").unwrap();
+    let turn_id = "550e8400-e29b-41d4-a716-446655440000";
+
+    // Capture through a real store so the on-disk checkpoint is exactly
+    // what the session's own store would have written — minus any
+    // conversation snapshot.
+    let checkpoints = vibe_harness::checkpoints::CheckpointStore::new(&store, &workspace);
+    assert!(checkpoints.capture_before(turn_id, &victim));
+    std::fs::write(&victim, "after\n").unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = make_session(
+        "s-rewind-atomic",
+        &workspace,
+        &store,
+        "http://127.0.0.1:9/v1",
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx)),
+        model_with_context(32_768),
+        None,
+    );
+
+    // rewind=true: the whole restore fails and no file is touched.
+    let error = session
+        .restore_checkpoint(Some(turn_id.into()), true)
+        .unwrap_err();
+    assert!(
+        error.message().contains("conversation"),
+        "the error must say what is missing: {}",
+        error.message()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "after\n",
+        "the files must not be restored when the rewind is refused"
+    );
+
+    // rewind=false: the same checkpoint restores files without any
+    // conversation claim, and reports success only for what it did.
+    let (restored_turn, rewound) = session
+        .restore_checkpoint(Some(turn_id.into()), false)
+        .unwrap();
+    assert_eq!(restored_turn, turn_id);
+    assert!(rewound.is_none());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "before\n");
+    session.close();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn turn_start_surfaces_a_failed_conversation_snapshot_save() {
+    // W2: "surface both save failures" — when the conversation snapshot
+    // cannot be persisted at turn start, the session must say so; the
+    // alternative is discovering the missing rewind silently at restore
+    // time (where it now fails atomically).
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let first = vec![
+        sse_chunk(json!({"choices": [{"delta": {"content": "Answer."}, "finish_reason": "stop"}]})),
+        "data: [DONE]\n\n".into(),
+    ];
+    let server = RawMockServer::start(vec![sse_response(&first)]).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = make_session(
+        "s-rewind-warn",
+        &workspace,
+        &store,
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx)),
+        model_with_context(32_768),
+        None,
+    );
+
+    // Make the checkpoint store directory unwritable AFTER the session (and
+    // its store, with the lock file already open) is constructed, so the
+    // turn's conversation-snapshot save fails.
+    let checkpoint_dir = vibe_harness::checkpoints::CheckpointStore::new(&store, &workspace)
+        .directory()
+        .to_path_buf();
+    std::fs::set_permissions(&checkpoint_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    session
+        .start_turn("Say hi".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    std::fs::set_permissions(&checkpoint_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let saw_snapshot_warning = events.iter().any(|event| {
+        matches!(event, EventMessage::Info { message }
+            if message.contains("conversation snapshot") && message.contains("rewind"))
+    });
+    assert!(
+        saw_snapshot_warning,
+        "a failed conversation-snapshot save must be surfaced at turn start: {events:?}"
+    );
+    session.close();
+    server.stop();
+}
