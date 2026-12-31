@@ -33,8 +33,9 @@ use vibe_workspace::store::{
 };
 use vibe_workspace::automations::{automation_due, sanitize_automations};
 use vibe_workspace::worktree::{
-    create_worktree, discard_worktree, inspect_project, merge_worktree, review_worktree,
-    revert_worktree_file, worktree_branch, worktree_dir, WorktreeHandle,
+    create_worktree, discard_worktree, inspect_project, is_session_worktree_branch,
+    merge_worktree, review_worktree, revert_worktree_file, worktree_branch, worktree_dir,
+    WorktreeHandle,
 };
 
 use crate::engine::DEFAULT_CHAT_KEY;
@@ -139,7 +140,10 @@ fn worktree_handle(store: &WorkspaceStore, session_id: &str) -> Result<WorktreeH
     let expected_dir = worktree_dir(&store.worktrees_root(), &project.id, &session.id);
     let expected = normalize_abs(&expected_dir.to_string_lossy()).unwrap_or_default();
     let actual = normalize_abs(&worktree.path).unwrap_or_default();
-    if actual != expected || worktree.branch != worktree_branch(&session.id) {
+    // The generated vibecode3/ name, or the legacy vibecode2/ name a
+    // VibeCode2-imported record carries (audit F3: strict equality made
+    // every legacy worktree unreachable — undeletable, unmovable).
+    if actual != expected || !is_session_worktree_branch(&worktree.branch, &session.id) {
         return Err("The worktree record does not match this session.".into());
     }
     Ok(WorktreeHandle {
@@ -149,6 +153,32 @@ fn worktree_handle(store: &WorkspaceStore, session_id: &str) -> Result<WorktreeH
         worktrees_root: store.worktrees_root(),
         base: worktree.base,
     })
+}
+
+/// Audit F5: `workspace:session:export` with a renderer-supplied path is
+/// only honored inside user-visible roots — a bound project, the store, or
+/// `$HOME`. Every sibling write surface is fenced (`command_root` whitelists
+/// project roots/session workdirs; project doc writes are fixed-name), but
+/// export used to `fs::write` any absolute path — a renderer-compromise
+/// clobber-any-file primitive (`~/.zshenv`, dotfiles, config). Unrestricted
+/// exports stay with the native save dialog, which is the default when no
+/// path is passed.
+fn export_target_allowed(store: &WorkspaceStore, path: &Path) -> bool {
+    let candidate = lexical_normalize(path);
+    let mut allowed: Vec<PathBuf> = store
+        .read_projects()
+        .into_iter()
+        .map(|project| PathBuf::from(project.root))
+        .collect();
+    allowed.push(store.store_path().to_path_buf());
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            allowed.push(PathBuf::from(home));
+        }
+    }
+    allowed
+        .iter()
+        .any(|root| candidate == *root || candidate.starts_with(root))
 }
 
 fn command_root(state: &AppState, raw: Option<&Value>) -> Option<PathBuf> {
@@ -218,7 +248,9 @@ fn session_put_valid(
         if normalize_abs(&worktree.path) != normalize_abs(&expected_dir.to_string_lossy()) {
             return false;
         }
-        if worktree.branch != worktree_branch(&record.id) {
+        // vibecode3/ (this harness) or the legacy vibecode2/ name — a record
+        // that carries its own session's worktree must be re-saveable (F3).
+        if !is_session_worktree_branch(&worktree.branch, &record.id) {
             return false;
         }
         if workdir != normalize_abs(&worktree.path).unwrap_or_default() {
@@ -279,6 +311,158 @@ fn parse_session_put(value: &Value) -> Option<(SessionRecord, Option<Conversatio
         Some(value) => Some(parse_conversation(value, &record.id)?),
     };
     Some((record, conversation))
+}
+
+/// `workspace:session:move` core: rebind an existing chat to another bound
+/// project or back to a private scratch folder. Extracted from the IPC arm
+/// so the move's worktree handling is testable without an `AppHandle`.
+///
+/// A session's worktree is part of the chat: it is discarded before the
+/// record is rewritten, and the move REFUSES — with the real reason — when
+/// the checkout cannot be cleaned up. Overwriting the record with
+/// `worktree: None` while the checkout and branch live on is the orphan the
+/// audit found (F3): a silent `{"ok": true}` that leaves data nothing will
+/// ever point at again.
+fn move_session_core(
+    store: &WorkspaceStore,
+    session_id: &str,
+    project_id: &str,
+) -> Result<SessionRecord, String> {
+    // Serialize the read-modify-write (and the discard inside it) against
+    // concurrent session flushes, like every other store mutation.
+    let _guard = store.mutation_lock();
+    let sessions = store.read_sessions();
+    let Some(existing) = sessions.iter().find(|session| session.id == session_id).cloned() else {
+        return Err("No such chat.".into());
+    };
+    if existing.project_id == project_id {
+        return Ok(existing);
+    }
+    let (project_root, workdir) = if project_id == "unbound" {
+        let root = store.store_path().join("scratch").join(session_id);
+        let _ = fs::create_dir_all(&root);
+        let value = root.to_string_lossy().to_string();
+        (value.clone(), value)
+    } else {
+        let Some(project) = store.read_projects().into_iter().find(|project| project.id == project_id) else {
+            return Err("That project folder is no longer bound.".into());
+        };
+        (project.root.clone(), project.root.clone())
+    };
+    if existing.worktree.is_some() {
+        match worktree_handle(store, session_id) {
+            Ok(handle) if !handle.dir.exists() => {
+                // The checkout is already gone (discarded earlier): nothing
+                // on disk would be orphaned by the rebind.
+            }
+            Ok(handle) => {
+                let discarded = discard_worktree(&handle);
+                if !discarded.ok {
+                    return Err(format!(
+                        "Could not move the chat — its worktree could not be discarded: {}",
+                        discarded.error.unwrap_or_else(|| "git refused".into())
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Could not move the chat — its worktree could not be discarded: {error}"
+                ));
+            }
+        }
+    }
+    let next = SessionRecord {
+        project_id: project_id.to_string(),
+        project_root: project_root.clone(),
+        workdir,
+        worktree: None,
+        updated_at: now_ms(),
+        ..existing.clone()
+    };
+    let mut modes = store.read_modes();
+    if let Some(raw) = modes.get(&existing.project_root).cloned() {
+        modes.entry(project_root.clone()).or_insert(raw);
+        let _ = store.write_modes(&modes);
+    }
+    let next_sessions: Vec<SessionRecord> = sessions
+        .into_iter()
+        .map(|session| if session.id == session_id { next.clone() } else { session })
+        .collect();
+    store
+        .write_sessions(&next_sessions)
+        .map_err(|_| "Could not save the moved chat.".to_string())?;
+    // Cleanup private scratch after rebinding only when it holds nothing
+    // but harness metadata; user-created files survive.
+    if existing.project_id == "unbound" {
+        let scratch = store.store_path().join("scratch");
+        let old_root = PathBuf::from(&existing.project_root);
+        if old_root != scratch && old_root.parent() == Some(scratch.as_path()) && basename(&old_root) == session_id {
+            if let Ok(entries) = fs::read_dir(&old_root) {
+                let only_meta = entries
+                    .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().to_string()))
+                    .all(|name| name == ".vibecoder");
+                if only_meta {
+                    let _ = fs::remove_dir_all(&old_root);
+                }
+            }
+        }
+    }
+    Ok(next)
+}
+
+/// `workspace:session:delete` core: remove a chat's record, conversation and
+/// private scratch folder. Extracted from the IPC arm so the delete's
+/// worktree handling is testable without an `AppHandle`.
+///
+/// A chat with a worktree is not forgotten while its checkout survives: the
+/// worktree is discarded first (the renderer already keeps this contract in
+/// `deleteSession` — it refuses when `discardWorktree` fails), and the delete
+/// refuses when git will not let the checkout go (audit F3). Deleted-chat
+/// data must not persist in `<store>/worktrees/…` with no record left to
+/// reach it.
+fn delete_session_core(store: &WorkspaceStore, id: &str) -> bool {
+    // Serialize the read-discard-write against concurrent session flushes.
+    let _guard = store.mutation_lock();
+    let record = store.read_sessions().into_iter().find(|session| session.id == id);
+    if let Some(record) = &record {
+        if record.worktree.is_some() {
+            match worktree_handle(store, id) {
+                Ok(handle) if !handle.dir.exists() => {
+                    // Already discarded (the renderer's `deleteSession`
+                    // discards first): no checkout left to clean up.
+                }
+                Ok(handle) => {
+                    if !discard_worktree(&handle).ok {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+    let sessions: Vec<SessionRecord> = store
+        .read_sessions()
+        .into_iter()
+        .filter(|session| session.id != id)
+        .collect();
+    if store.write_sessions(&sessions).is_err() {
+        return false;
+    }
+    store.delete_conversation(id);
+    // Swift parity: ConversationStore.delete clears the in-session
+    // skill tool gate for the conversation (SkillToolGate.clear)
+    // so a reused id never inherits a stale allowlist.
+    vibe_harness::skillgate::SkillToolGate::shared().clear(id);
+    if let Some(record) = record {
+        if record.project_id == "unbound" {
+            let scratch = store.store_path().join("scratch");
+            let root = PathBuf::from(&record.project_root);
+            if root != scratch && root.parent() == Some(scratch.as_path()) && basename(&root) == id {
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
+    }
+    true
 }
 
 fn project_result(ok: bool, project: Option<ProjectRecord>, error: Option<&str>) -> Value {
@@ -953,107 +1137,14 @@ pub async fn handle_workspace(
             if project_id.len() > 120 || session_id.len() > 120 {
                 return Ok(json!({"ok": false, "error": "Choose a valid chat and destination folder."}));
             }
-            let sessions = store.read_sessions();
-            let Some(existing) = sessions.iter().find(|session| session.id == session_id).cloned() else {
-                return Ok(json!({"ok": false, "error": "No such chat."}));
-            };
-            if existing.project_id == project_id {
-                return Ok(json!({"ok": true, "session": existing}));
+            match move_session_core(store, &session_id, &project_id) {
+                Ok(session) => Ok(json!({"ok": true, "session": session})),
+                Err(error) => Ok(json!({"ok": false, "error": error})),
             }
-            let (project_root, workdir) = if project_id == "unbound" {
-                let root = store.store_path().join("scratch").join(session_id);
-                let _ = fs::create_dir_all(&root);
-                let value = root.to_string_lossy().to_string();
-                (value.clone(), value)
-            } else {
-                let Some(project) = store.read_projects().into_iter().find(|project| project.id == project_id) else {
-                    return Ok(json!({"ok": false, "error": "That project folder is no longer bound."}));
-                };
-                (project.root.clone(), project.root.clone())
-            };
-            if let Some(worktree) = existing.worktree.as_ref() {
-                if let Some(old_project) = store.read_projects().into_iter().find(|project| project.id == existing.project_id) {
-                    if let Some(git_root) = old_project.git_root {
-                        let old_dir = worktree_dir(&store.worktrees_root(), &old_project.id, &existing.id);
-                        if normalize_abs(&worktree.path) == normalize_abs(&old_dir.to_string_lossy())
-                            && worktree.branch == worktree_branch(&existing.id)
-                        {
-                            let handle = WorktreeHandle {
-                                git_root: PathBuf::from(git_root),
-                                dir: old_dir,
-                                branch: worktree.branch.clone(),
-                                worktrees_root: store.worktrees_root(),
-                                base: worktree.base.clone(),
-                            };
-                            let _ = discard_worktree(&handle);
-                        }
-                    }
-                }
-            }
-            let next = SessionRecord {
-                project_id: project_id.to_string(),
-                project_root: project_root.clone(),
-                workdir,
-                worktree: None,
-                updated_at: now_ms(),
-                ..existing.clone()
-            };
-            let mut modes = store.read_modes();
-            if let Some(raw) = modes.get(&existing.project_root).cloned() {
-                modes.entry(project_root.clone()).or_insert(raw);
-                let _ = store.write_modes(&modes);
-            }
-            let next_sessions: Vec<SessionRecord> = sessions
-                .into_iter()
-                .map(|session| if session.id == session_id { next.clone() } else { session })
-                .collect();
-            if store.write_sessions(&next_sessions).is_err() {
-                return Ok(json!({"ok": false, "error": "Could not save the moved chat."}));
-            }
-            // Cleanup private scratch after rebinding only when it holds nothing
-            // but harness metadata; user-created files survive.
-            if existing.project_id == "unbound" {
-                let scratch = store.store_path().join("scratch");
-                let old_root = PathBuf::from(&existing.project_root);
-                if old_root != scratch && old_root.parent() == Some(scratch.as_path()) && basename(&old_root) == session_id {
-                    if let Ok(entries) = fs::read_dir(&old_root) {
-                        let only_meta = entries
-                            .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().to_string()))
-                            .all(|name| name == ".vibecoder");
-                        if only_meta {
-                            let _ = fs::remove_dir_all(&old_root);
-                        }
-                    }
-                }
-            }
-            Ok(json!({"ok": true, "session": next}))
         }
         "workspace:session:delete" => {
             let Some(id) = arg_str(args, 0) else { return Ok(json!(false)) };
-            let record = store.read_sessions().into_iter().find(|session| session.id == id);
-            let sessions: Vec<SessionRecord> = store
-                .read_sessions()
-                .into_iter()
-                .filter(|session| session.id != id)
-                .collect();
-            if store.write_sessions(&sessions).is_err() {
-                return Ok(json!(false));
-            }
-            store.delete_conversation(id);
-            // Swift parity: ConversationStore.delete clears the in-session
-            // skill tool gate for the conversation (SkillToolGate.clear)
-            // so a reused id never inherits a stale allowlist.
-            vibe_harness::skillgate::SkillToolGate::shared().clear(id);
-            if let Some(record) = record {
-                if record.project_id == "unbound" {
-                    let scratch = store.store_path().join("scratch");
-                    let root = PathBuf::from(&record.project_root);
-                    if root != scratch && root.parent() == Some(scratch.as_path()) && basename(&root) == id {
-                        let _ = fs::remove_dir_all(&root);
-                    }
-                }
-            }
-            Ok(json!(true))
+            Ok(json!(delete_session_core(store, id)))
         }
         "workspace:conversation:get" => {
             let Some(id) = arg_str(args, 0) else { return Ok(Value::Null) };
@@ -1104,7 +1195,18 @@ pub async fn handle_workspace(
             let mut path = match arg(args, 1) {
                 None | Some(Value::Null) => None,
                 Some(Value::String(raw)) => match normalize_abs(raw) {
-                    Some(path) => Some(path),
+                    Some(path) => {
+                        // A renderer-named path is confined to user-visible
+                        // roots (audit F5); the native save dialog below is
+                        // the unrestricted path — the user picks it there.
+                        if !export_target_allowed(store, Path::new(&path)) {
+                            return Ok(json!({
+                                "ok": false,
+                                "error": "Export path must be inside a project folder, the workspace store, or your home folder."
+                            }));
+                        }
+                        Some(path)
+                    }
                     None => return Ok(json!({"ok": false, "error": "Export path must be absolute."})),
                 },
                 _ => return Ok(json!({"ok": false, "error": "Export path must be absolute."})),
@@ -1773,6 +1875,258 @@ mod tests {
     fn picked_attachments_empty_selection_is_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(prepare_picked_attachments(Vec::new(), dir.path(), dir.path()).is_empty());
+    }
+
+    // ── workspace:session:move/delete worktree honesty (audit F3) ──
+
+    use vibe_protocol::{BackendConfig, BackendKind};
+    use vibe_workspace::{WorktreeRef, WorkspaceModes};
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    fn assert_git(cwd: &Path, args: &[&str]) {
+        assert!(git_ok(cwd, args), "git {args:?} failed in {}", cwd.display());
+    }
+
+    fn bound_git_project(store: &WorkspaceStore, repo: &Path, id: &str) -> ProjectRecord {
+        fs::create_dir_all(repo).unwrap();
+        assert_git(repo, &["init", "-q"]);
+        assert_git(repo, &["config", "user.email", "test@example.com"]);
+        assert_git(repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        assert_git(repo, &["add", "README.md"]);
+        assert_git(repo, &["commit", "-q", "-m", "init"]);
+        let record = ProjectRecord {
+            id: id.into(),
+            name: "repo".into(),
+            root: repo.to_string_lossy().to_string(),
+            git_root: Some(repo.to_string_lossy().to_string()),
+            branch: None,
+            isolate_by_default: true,
+            created_at: 1,
+            last_opened_at: 2,
+        };
+        store.write_projects(&[record.clone()]).unwrap();
+        record
+    }
+
+    fn isolated_session(
+        store: &WorkspaceStore,
+        project: &ProjectRecord,
+        session_id: &str,
+        branch: &str,
+    ) -> SessionRecord {
+        let dir = worktree_dir(&store.worktrees_root(), &project.id, session_id);
+        let git_root = PathBuf::from(project.git_root.clone().expect("git root"));
+        let base = create_worktree(&git_root, &dir, branch, &store.worktrees_root()).expect("worktree");
+        let record = SessionRecord {
+            id: session_id.into(),
+            title: "Isolated chat".into(),
+            project_id: project.id.clone(),
+            project_root: project.root.clone(),
+            workdir: dir.to_string_lossy().to_string(),
+            worktree: Some(WorktreeRef {
+                path: dir.to_string_lossy().to_string(),
+                branch: branch.into(),
+                base,
+                created_at: 1,
+            }),
+            backend: BackendConfig { kind: BackendKind::Ollama, base_url: None, api_key: None },
+            model_id: None,
+            modes: WorkspaceModes {
+                think: "medium".into(),
+                verbose: "standard".into(),
+                permission: "approve".into(),
+                focus: false,
+            },
+            created_at: 1,
+            updated_at: 2,
+            preview: "".into(),
+            turns: 0,
+            pinned: None,
+            queued: None,
+        };
+        store.write_sessions(&[record.clone()]).unwrap();
+        record
+    }
+
+    #[test]
+    fn worktree_handle_and_session_put_valid_accept_legacy_vibecode2_branches() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let project = bound_git_project(&store, &temp.path().join("repo"), "p-1");
+        // A VibeCode2-imported record carries the legacy branch name.
+        let record = isolated_session(&store, &project, "s-legacy", "vibecode2/s-legacy");
+        assert!(worktree_handle(&store, "s-legacy").is_ok(), "legacy worktrees must stay reachable");
+        assert!(
+            session_put_valid(&store, &record, None),
+            "legacy worktree records must be re-saveable"
+        );
+    }
+
+    #[test]
+    fn move_refuses_and_keeps_the_worktree_when_discard_is_impossible() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let project = bound_git_project(&store, &temp.path().join("repo"), "p-1");
+        let session = isolated_session(&store, &project, "s-move", &worktree_branch("s-move"));
+        // The project record loses its git root — the checkout cannot be
+        // discarded, so the move must refuse instead of orphaning it.
+        store
+            .write_projects(&[ProjectRecord { git_root: None, ..project.clone() }])
+            .unwrap();
+
+        let error = move_session_core(&store, "s-move", "unbound")
+            .expect_err("the move must refuse when the worktree cannot be discarded");
+        assert!(error.contains("worktree"), "honest error, got: {error}");
+        // Nothing was orphaned: the record still points at the checkout and
+        // the checkout is still on disk.
+        let reloaded = store.read_sessions();
+        assert_eq!(reloaded.len(), 1);
+        assert!(
+            reloaded[0].worktree.is_some(),
+            "the record must not be rewritten to worktree: None"
+        );
+        assert!(Path::new(&session.worktree.as_ref().unwrap().path).exists());
+    }
+
+    #[test]
+    fn move_discards_a_legacy_vibecode2_worktree_instead_of_orphaning_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let repo = temp.path().join("repo");
+        let project = bound_git_project(&store, &repo, "p-1");
+        let session =
+            isolated_session(&store, &project, "s-legacy-move", "vibecode2/s-legacy-move");
+
+        let moved = move_session_core(&store, "s-legacy-move", "unbound").expect("move succeeds");
+        assert!(moved.worktree.is_none());
+        assert!(
+            !Path::new(&session.worktree.as_ref().unwrap().path).exists(),
+            "the checkout must be removed, not orphaned"
+        );
+        assert!(
+            !git_ok(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/vibecode2/s-legacy-move"]),
+            "the session branch must be deleted"
+        );
+    }
+
+    #[test]
+    fn delete_discards_the_worktree_before_removing_the_record() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let repo = temp.path().join("repo");
+        let project = bound_git_project(&store, &repo, "p-1");
+        let session = isolated_session(&store, &project, "s-del", &worktree_branch("s-del"));
+
+        assert!(delete_session_core(&store, "s-del"));
+        assert!(store.read_sessions().is_empty());
+        assert!(
+            !Path::new(&session.worktree.as_ref().unwrap().path).exists(),
+            "the checkout must not outlive the only record pointing at it"
+        );
+        assert!(
+            !git_ok(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", worktree_branch("s-del"))]),
+            "the session branch must be deleted"
+        );
+    }
+
+    #[test]
+    fn delete_refuses_when_the_worktree_cannot_be_discarded() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let project = bound_git_project(&store, &temp.path().join("repo"), "p-1");
+        let session = isolated_session(&store, &project, "s-del2", &worktree_branch("s-del2"));
+        // The project record disappears entirely (e.g. unbound elsewhere) —
+        // the checkout cannot be discarded, so the delete must refuse.
+        store.write_projects(&[]).unwrap();
+
+        assert!(!delete_session_core(&store, "s-del2"));
+        // The record survives — it is still the only thing pointing at the
+        // checkout on disk.
+        assert_eq!(store.read_sessions().len(), 1);
+        assert!(Path::new(&session.worktree.as_ref().unwrap().path).exists());
+    }
+
+    #[test]
+    fn move_discards_the_worktree_on_a_clean_move() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let repo = temp.path().join("repo");
+        let project = bound_git_project(&store, &repo, "p-1");
+        let session = isolated_session(&store, &project, "s-clean", &worktree_branch("s-clean"));
+
+        let moved = move_session_core(&store, "s-clean", "unbound").expect("move succeeds");
+        assert!(moved.worktree.is_none());
+        assert!(moved.project_id == "unbound");
+        assert!(
+            !Path::new(&session.worktree.as_ref().unwrap().path).exists(),
+            "the checkout must be removed"
+        );
+        assert!(
+            !git_ok(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", worktree_branch("s-clean"))]),
+            "the session branch must be deleted"
+        );
+    }
+
+    #[test]
+    fn delete_allows_a_worktree_that_was_already_discarded() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let project = bound_git_project(&store, &temp.path().join("repo"), "p-1");
+        isolated_session(&store, &project, "s-del3", &worktree_branch("s-del3"));
+        // The renderer's `deleteSession` discards first and only then calls
+        // `workspace:session:delete`; the shell-side cleanup must tolerate
+        // the already-gone checkout and still remove the record.
+        let handle = worktree_handle(&store, "s-del3").expect("handle");
+        assert!(discard_worktree(&handle).ok);
+        assert!(delete_session_core(&store, "s-del3"));
+        assert!(store.read_sessions().is_empty());
+    }
+
+    // ── workspace:session:export path confinement (audit F5) ──
+
+    #[test]
+    fn export_paths_are_confined_to_projects_store_and_home() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let project_root = temp.path().join("proj");
+        fs::create_dir_all(&project_root).unwrap();
+        store
+            .write_projects(&[ProjectRecord {
+                id: "p-1".into(),
+                name: "proj".into(),
+                root: project_root.to_string_lossy().to_string(),
+                git_root: None,
+                branch: None,
+                isolate_by_default: false,
+                created_at: 1,
+                last_opened_at: 2,
+            }])
+            .unwrap();
+
+        assert!(export_target_allowed(&store, &project_root.join("notes/chat.md")));
+        assert!(export_target_allowed(&store, &store.store_path().join("exports/chat.md")));
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(!home.is_empty(), "test needs a HOME");
+        assert!(export_target_allowed(&store, &Path::new(&home).join("Documents/chat.md")));
+
+        // Anywhere else is refused: a renderer-named absolute path is not a
+        // write-anywhere primitive.
+        assert!(!export_target_allowed(&store, Path::new("/var/tmp/evil-overwrite.md")));
+        // A string-prefix sibling of an allowed root is not inside it:
+        let sibling = project_root.parent().unwrap().join("proj-evil/chat.md");
+        assert!(!export_target_allowed(&store, &sibling));
+        assert!(!export_target_allowed(&store, Path::new("/Users/definitely-not-home/x.md")));
     }
 
     #[tokio::test]

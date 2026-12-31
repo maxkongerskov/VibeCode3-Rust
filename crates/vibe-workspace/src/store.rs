@@ -85,6 +85,55 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|error| error.to_string())
 }
 
+/// Atomic write for secret-bearing store files (`api-keys.json`): the temp
+/// file is BORN 0600 and the mode change is checked, so the file holding
+/// live API keys is never world-readable at any instant — not during the
+/// write, and not in the window between the rename and a post-hoc chmod
+/// (audit F7 found exactly that window, plus a `let _ =` that silently kept
+/// the keys world-readable forever when the chmod failed).
+fn write_json_private(path: &Path, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        path.extension().and_then(|ext| ext.to_str()).unwrap_or("json"),
+        std::process::id()
+    ));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
+        let result = (|| -> Result<(), String> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|error| error.to_string())?;
+            file.write_all(format!("{text}\n").as_bytes())
+                .map_err(|error| error.to_string())?;
+            // Re-assert on a pre-existing tmp (pid reuse) and propagate the
+            // error: a failed chmod must fail the write, not be swallowed.
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+                .map_err(|error| error.to_string())?;
+            fs::rename(&tmp, path).map_err(|error| error.to_string())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, format!("{text}\n")).map_err(|error| error.to_string())?;
+        fs::rename(&tmp, path).map_err(|error| error.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRecord {
@@ -664,11 +713,58 @@ impl WorkspaceStore {
         write_json(&self.modes_file(), &json!({"version": STORE_VERSION, "modes": modes}))
     }
 
-    pub fn read_settings(&self) -> AppSettings {
-        read_json(&self.settings_file())
+    /// Settings read with an honest corruption channel (audit F6): a
+    /// `settings.json` that exists but fails to parse or sanitize is moved
+    /// aside to `settings.json.corrupt-<ts>` — so no later write can destroy
+    /// the original — and reported as an explicit error instead of silently
+    /// degrading to defaults. Defaults are still served (the app stays
+    /// usable); the error says what happened to the file.
+    pub fn read_settings_state(&self) -> (AppSettings, Option<String>) {
+        let path = self.settings_file();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (AppSettings::default(), None);
+            }
+            Err(error) => {
+                return (
+                    AppSettings::default(),
+                    Some(format!("Could not read settings.json: {error}.")),
+                );
+            }
+        };
+        let parsed = serde_json::from_str::<Value>(&text)
+            .ok()
             .and_then(|file| file.get("settings").cloned())
-            .and_then(|settings| sanitize_settings(&settings))
-            .unwrap_or_default()
+            .and_then(|settings| sanitize_settings(&settings));
+        match parsed {
+            Some(settings) => (settings, None),
+            None => {
+                // Preserve the original before any write replaces it.
+                let backup = {
+                    let mut name = path.as_os_str().to_os_string();
+                    name.push(format!(".corrupt-{}", now_ms()));
+                    PathBuf::from(name)
+                };
+                let preserved = fs::rename(&path, &backup).is_ok();
+                let error = if preserved {
+                    format!(
+                        "settings.json is corrupted — the original was preserved as {} and defaults are in use.",
+                        backup
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    )
+                } else {
+                    "settings.json is corrupted and could not be moved aside — defaults are in use; the original is still in place.".to_string()
+                };
+                (AppSettings::default(), Some(error))
+            }
+        }
+    }
+
+    pub fn read_settings(&self) -> AppSettings {
+        self.read_settings_state().0
     }
 
     pub fn write_settings(&self, settings: &AppSettings) -> Result<(), String> {
@@ -771,11 +867,32 @@ impl WorkspaceStore {
         if !is_valid_id(to_id) {
             return Err("Invalid conversation id.".into());
         }
-        let shared_count = self.resolve_fork_boundary(from_id, boundary_message_id)?;
+        if !is_valid_id(from_id) {
+            return Err(format!("No such conversation: {from_id}"));
+        }
+        // One read under the store's mutation lock (audit F8): the boundary
+        // and the slice below come from the same snapshot, so a concurrent
+        // session flush can neither shrink the history under the boundary
+        // (the old two-read TOCTOU panicked on `messages[..K]`) nor grow it
+        // between the reads (silently forking the wrong prefix).
+        let _guard = self.mutation_lock();
         let source = self
             .read_conversation(from_id)
             .ok_or_else(|| format!("No such conversation: {from_id}"))?;
         let messages = engine_message_rows(&source)?;
+        let shared_count = messages
+            .iter()
+            .position(|message| {
+                message
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(|id| id == boundary_message_id)
+                    .unwrap_or(false)
+            })
+            .ok_or_else(|| "That message is not in the conversation.".to_string())?;
+        // `position` found the boundary inside this same `messages`, so the
+        // prefix slice below is in bounds by construction — no clamping, no
+        // panic path.
         let shared: Vec<Value> = messages[..shared_count].to_vec();
         // Blocks are the UI projection of the engine transcript: keep every
         // block up to (not including) the user block that follows the last
@@ -1045,15 +1162,9 @@ impl WorkspaceStore {
             .filter_map(|(kind, value)| serde_json::to_value(kind).ok()?.as_str().map(|key| (key.to_string(), value)))
             .collect();
         let value = serde_json::to_value(map).unwrap_or_else(|_| json!({}));
-        if write_json(&self.api_keys_file(), &value).is_err() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.api_keys_file(), fs::Permissions::from_mode(0o600));
-        }
-        true
+        // Private-write discipline (audit F7): 0600 from birth, chmod checked —
+        // see `write_json_private`. A write or chmod failure is `false`.
+        write_json_private(&self.api_keys_file(), &value).is_ok()
     }
 
     pub fn load(&self) -> Value {
@@ -1081,19 +1192,26 @@ impl WorkspaceStore {
             .into_iter()
             .collect::<serde_json::Map<String, Value>>()
             .into();
-        json!({
+        // Corrupted settings are an explicit error in the payload — defaults
+        // plus a message the UI can surface — never a silent reset (audit F6).
+        let (settings, settings_error) = self.read_settings_state();
+        let mut payload = json!({
             "ok": true,
             "storePath": self.dir.to_string_lossy(),
             "projects": projects,
             "sessions": self.read_sessions(),
             "modes": self.read_modes(),
-            "settings": self.read_settings(),
+            "settings": settings,
             "permissionRules": permission_value,
             "blocked": self.read_blocked(),
             "engineSettings": engine_value,
             "browse": Value::Object(browse),
             "browseLogPath": Value::Object(browse_log_path),
-        })
+        });
+        if let Some(error) = settings_error {
+            payload["settingsError"] = json!(error);
+        }
+        payload
     }
 }
 
@@ -1348,6 +1466,168 @@ mod tests {
         assert_eq!(store.api_key(BackendKind::Openai).as_deref(), Some("sk-test"));
         let loaded = store.load();
         assert!(loaded.get("apiKeys").is_none());
+    }
+
+    /// Audit F6: a corrupted settings file used to silently reset to
+    /// defaults, and the next write destroyed the original forever.
+    #[test]
+    fn corrupt_settings_are_moved_aside_and_survive_the_next_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        // One hand-edited invalid field (theme) is enough to fail sanitizing.
+        let raw = json!({"version": 1, "settings": {"backend": {"kind": "ollama"}, "theme": "purple"}});
+        write_json(&store.settings_file(), &raw).unwrap();
+
+        assert_eq!(store.read_settings(), AppSettings::default());
+        // The original must have been preserved — moved aside with a
+        // `.corrupt` suffix before any write can replace it.
+        let mut backups: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry.file_name().to_string_lossy().starts_with("settings.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "exactly one .corrupt-<ts> backup");
+        let backup = backups.remove(0).path();
+        assert!(
+            fs::read_to_string(&backup).unwrap().contains("purple"),
+            "the backup holds the original bytes"
+        );
+        // And the next write buries nothing:
+        store.write_settings(&AppSettings::default()).unwrap();
+        assert!(
+            fs::read_to_string(&backup).unwrap().contains("purple"),
+            "the preserved original must survive the next settings write"
+        );
+    }
+
+    /// Audit F6: corrupted settings carry an explicit error — through
+    /// `read_settings_state` and the `workspace:load` payload — instead of
+    /// silently resetting. The signal is one-shot: the read that detects the
+    /// corruption also moves the file aside.
+    #[test]
+    fn corrupt_settings_carry_an_explicit_error_in_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let raw = json!({"version": 1, "settings": {"backend": {"kind": "ollama"}, "theme": "purple"}});
+
+        let store = WorkspaceStore::new(temp.path().join("a"));
+        write_json(&store.settings_file(), &raw).unwrap();
+        let (settings, error) = store.read_settings_state();
+        assert_eq!(settings, AppSettings::default());
+        let error = error.expect("corrupt settings must be an explicit error, not a silent reset");
+        assert!(error.to_lowercase().contains("corrupt"), "{error}");
+        assert!(!store.settings_file().exists(), "the corrupt file was moved aside");
+
+        // `workspace:load` — the renderer's actual settings read — surfaces
+        // the same error in its payload.
+        let store = WorkspaceStore::new(temp.path().join("b"));
+        write_json(&store.settings_file(), &raw).unwrap();
+        let payload = store.load();
+        assert_eq!(payload["settings"], serde_json::to_value(AppSettings::default()).unwrap());
+        assert!(
+            payload["settingsError"].as_str().expect("load surfaces the corruption").contains("corrupt"),
+            "payload: {payload}"
+        );
+        assert!(!store.settings_file().exists(), "load moved the corrupt file aside");
+    }
+
+    #[test]
+    fn missing_settings_stay_a_silent_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        let (settings, error) = store.read_settings_state();
+        assert_eq!(settings, AppSettings::default());
+        assert!(error.is_none(), "no file is not corruption");
+        assert!(store.load().get("settingsError").is_none());
+    }
+
+    /// The README's `mode 0600` claim, now enforced by the write discipline
+    /// itself (no post-hoc chmod).
+    #[test]
+    fn api_keys_file_is_0600_after_a_successful_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        assert!(store.set_api_key(BackendKind::Openai, Some("sk-live")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(store.api_keys_file()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    /// Audit F7: the temp file that precedes the atomic rename is the one
+    /// instant the API keys live outside the final file — it must be born
+    /// 0600, never chmodded after the fact.
+    #[test]
+    fn a_failed_api_key_write_never_leaves_a_world_readable_temp() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        // A non-empty directory at the target makes the atomic rename fail,
+        // so the write stops at (or leaves behind) its temp file.
+        let target = store.api_keys_file();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep"), "x").unwrap();
+        assert!(!store.set_api_key(BackendKind::Openai, Some("sk-live")));
+        let tmp = target.with_extension(format!("json.{}.tmp", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&tmp)
+                .map(|meta| meta.permissions().mode() & 0o777)
+                .unwrap_or(0o600);
+            assert_eq!(mode, 0o600, "the temp holding API keys must never be world-readable");
+        }
+    }
+
+    /// Audit F8: the fork's read→slice→write must serialize behind the
+    /// store's mutation lock — the old two-read TOCTOU re-read the source
+    /// and could panic on `messages[..K]` while a concurrent session flush
+    /// rewrote the conversation.
+    #[test]
+    fn fork_conversation_serializes_behind_the_store_mutation_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        let messages = vec![
+            json!({"id": "m-0", "role": "user", "content": "first"}),
+            json!({"id": "m-1", "role": "assistant", "content": "second"}),
+        ];
+        let source = ConversationFile {
+            version: 1,
+            id: "conv-a".into(),
+            saved_at: 5,
+            blocks: vec![json!({"kind": "user", "turnId": "t0"})],
+            engine_messages: Some(serde_json::to_string(&messages).unwrap()),
+        };
+        store.write_conversation(&source).unwrap();
+
+        // Hold the store's mutation lock the way a concurrent session flush
+        // does; the fork must block for its whole read→slice→write cycle.
+        let guard = store.mutation_lock();
+        let fork_store = store.clone();
+        let (done, got) = std::sync::mpsc::channel();
+        let forked = std::thread::spawn(move || {
+            let result = fork_store.fork_conversation("conv-a", "conv-b", "m-1");
+            let _ = done.send(result.is_ok());
+        });
+        assert!(
+            got.recv_timeout(std::time::Duration::from_millis(750)).is_err(),
+            "fork must not run while another store mutation holds the lock"
+        );
+        drop(guard);
+        assert!(
+            got.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+            "fork completes once the lock frees"
+        );
+        forked.join().unwrap();
+        assert_eq!(
+            store
+                .read_conversation("conv-b")
+                .and_then(|child| child.engine_messages)
+                .map(|text| serde_json::from_str::<Vec<Value>>(&text).unwrap().len()),
+            Some(1)
+        );
     }
 }
 

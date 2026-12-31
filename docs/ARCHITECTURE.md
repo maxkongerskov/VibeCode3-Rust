@@ -303,18 +303,29 @@ with the model's explicit overrides winning.
 The store keeps VibeCode2's file names and JSON shapes (`projects.json`, `sessions.json`,
 `modes.json`, `settings.json`, `permissions.json`, `engine.json`, `blocked.json`,
 `automations.json`, `api-keys.json`, `conversations/`, `browse/`, `worktrees/`). Reads sanitize
-and degrade safely; writes are atomic temp+rename; store mutations serialize through an
-`Arc<Mutex<()>>` lock (audit fix `50f5c36`). The Rust sanitizers mirror the TS validation
-surface (ids, absolute paths, enum values, API key stripping, engine history length/format).
+and degrade safely; a corrupted `settings.json` fails closed — it is moved aside as
+`settings.json.corrupt-<ts>` (nothing a later write destroys) and surfaces as a `settingsError`
+in `workspace:load` instead of silently resetting to defaults. Writes are atomic temp+rename,
+and `api-keys.json` is written with the private discipline: the temp file is born 0600 and the
+chmod is checked, so the keys are never world-readable at any instant. Store mutations serialize
+through an `Arc<Mutex<()>>` lock (audit fix `50f5c36`). The Rust sanitizers mirror the TS
+validation surface (ids, absolute paths, enum values, API key stripping, engine history
+length/format).
 
 Worktrees are created under `<store>/worktrees/<projectId>/<sessionId>` on branch
 `vibecode3/<session>`; the store accepts both `vibecode3/` (this harness) and legacy
 `vibecode2/` records (audit fix `50f5c36` — the prefix rename at `380d3ed` had made every
 worktree session record unsavable). Git commands are argv-only (no shell interpolation) with
 terminal prompts disabled. Reviews use a disposable index copy and exclude top-level `.vibecoder`
-metadata from status/review/merge. Creation links ignored dependency directories
-(`node_modules`, `.venv`, `venv` — top-level only) from the main checkout and appends them to
-the worktree's local `info/exclude` so symlinks never pollute diffs.
+metadata from status/review/merge. Creation links gitignored dependency directories from the
+main checkout — the three top-level names (`node_modules`, `.venv`, `venv`) plus a bounded
+scan for nested ones (`packages/*/node_modules`, a sub-directory `.venv`) — and appends each
+link to the worktree's local `info/exclude` so symlinks never pollute diffs.
+`workspace:worktree:revert-file` refuses paths under those links, so a revert can never
+resolve through a symlink and delete shared files in the main checkout. Session move and
+delete keep the same contract as the renderer: a chat's worktree is discarded before the
+record is dropped, and the operation refuses — with the reason — when the checkout cannot be
+removed; a checkout is never orphaned with no record pointing at it.
 
 ## 7. Data model / persistence
 

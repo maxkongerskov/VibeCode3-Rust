@@ -3,9 +3,13 @@
 //! Every git command is an argv invocation (no shell interpolation) with
 //! `GIT_TERMINAL_PROMPT=0`. Paths handed to git for worktrees are checked to
 //! live under the store's worktrees root, and engine metadata under
-//! `.vibecoder` is excluded from review/merge pathspecs.
+//! `.vibecoder` is excluded from review/merge pathspecs. Gitignored
+//! dependency directories are linked from the main checkout (top-level plus
+//! a bounded scan for nested ones), and `revert_worktree_file` refuses to
+//! traverse those links so a revert can never delete shared files in the
+//! main checkout.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +25,10 @@ const SIDECAR_STATE_PATHSPEC: &str = ":(exclude,top).vibecoder";
 const SIDECAR_STATE_DIR: &str = ".vibecoder";
 const MAX_DIFF_CHARS: usize = 300_000;
 const SHARED_DEPENDENCY_DIRS: [&str; 3] = ["node_modules", ".venv", "venv"];
+/// Audit F15: nested dependency linking is bounded so huge checkouts cannot
+/// make worktree creation crawl.
+const MAX_LINKED_DEPENDENCIES: usize = 40;
+const MAX_DEPENDENCY_SCAN_DEPTH: usize = 5;
 const USER_CHANGES: [&str; 3] = ["--", ".", SIDECAR_STATE_PATHSPEC];
 
 #[derive(Debug, Clone)]
@@ -128,6 +136,21 @@ pub fn worktree_branch(session_id: &str) -> String {
     format!("{BRANCH_PREFIX}{}", worktree_slug(session_id))
 }
 
+/// The branch name VibeCode2 generated for the same session id. V2-imported
+/// records carry it; they remain valid session worktrees.
+pub fn legacy_worktree_branch(session_id: &str) -> String {
+    format!("{LEGACY_BRANCH_PREFIX}{}", worktree_slug(session_id))
+}
+
+/// Whether a session record's worktree branch names that session's own
+/// worktree: the generated `vibecode3/` branch, or the legacy `vibecode2/`
+/// branch VibeCode2 generated for the same session id (audit F3: legacy
+/// records must stay valid review/merge/discard/move/delete targets, not
+/// become orphans-in-waiting).
+pub fn is_session_worktree_branch(branch: &str, session_id: &str) -> bool {
+    branch == worktree_branch(session_id) || branch == legacy_worktree_branch(session_id)
+}
+
 pub fn worktree_dir(worktrees_root: &Path, project_id: &str, session_id: &str) -> PathBuf {
     worktrees_root.join(project_id).join(session_id)
 }
@@ -195,8 +218,12 @@ pub fn inspect_project(root: &Path) -> ProjectInspection {
     }
 }
 
-/// Link gitignored dependency directories that the main checkout already owns.
-/// Never fails worktree creation because a link could not be made.
+/// Link gitignored dependency directories that the main checkout already
+/// owns. Never fails worktree creation because a link could not be made.
+/// The three top-level names link first; a bounded scan then mirrors nested
+/// gitignored dependency directories (`packages/*/node_modules`, a
+/// sub-directory `.venv`, …) at the same relative path (audit F15:
+/// top-level-only linking left monorepo worktrees without dependencies).
 pub fn prepare_worktree_dependencies(main_checkout: &Path, dir: &Path) -> Vec<String> {
     let main = absolute(main_checkout);
     let target_root = absolute(dir);
@@ -205,63 +232,121 @@ pub fn prepare_worktree_dependencies(main_checkout: &Path, dir: &Path) -> Vec<St
     }
     let mut linked = Vec::new();
     for name in SHARED_DEPENDENCY_DIRS {
-        let source = main.join(name);
-        let target = target_root.join(name);
-        if target.exists() || fs::symlink_metadata(&target).is_ok() || !source.exists() {
+        if linked.len() >= MAX_LINKED_DEPENDENCIES {
+            break;
+        }
+        link_dependency(&main, &target_root, Path::new(name), &mut linked);
+    }
+    scan_nested_dependencies(&main, &target_root, &mut linked);
+    linked
+}
+
+/// Link one dependency directory at relative path `rel` (e.g. `node_modules`
+/// or `packages/demo/node_modules`) from the main checkout into the worktree,
+/// mirroring the same relative path. Any reason not to link is silently
+/// skipped — dependency linking never fails worktree creation.
+fn link_dependency(main: &Path, target_root: &Path, rel: &Path, linked: &mut Vec<String>) {
+    let source = main.join(rel);
+    let target = target_root.join(rel);
+    if target.exists() || fs::symlink_metadata(&target).is_ok() || !source.exists() {
+        return;
+    }
+    let Ok(metadata) = fs::metadata(&source) else { return };
+    if !metadata.is_dir() {
+        return;
+    }
+    let ignored = run_git(
+        target_root,
+        &["check-ignore", "-q", &format!("{}/", rel.to_string_lossy())],
+        &[],
+    );
+    if !ignored.ok {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if std::os::unix::fs::symlink(&source, &target).is_err() {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        return;
+    }
+    // A directory pattern like `node_modules/` does not match a symlink; tell
+    // this worktree's local exclude file so the link never enters review/diff.
+    let exclude = run_git(target_root, &["rev-parse", "--git-path", "info/exclude"], &[]);
+    if exclude.ok {
+        let raw = exclude.stdout.trim();
+        let exclude_file = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            target_root.join(raw)
+        };
+        let existing = fs::read_to_string(&exclude_file).unwrap_or_default();
+        let rel_line = rel.to_string_lossy().to_string();
+        let already = existing.lines().any(|line| line.trim() == rel_line);
+        if !already {
+            if let Some(parent) = exclude_file.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let prefix = if !existing.is_empty() && !existing.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let _ = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&exclude_file)
+                .and_then(|mut file| {
+                    use std::io::Write;
+                    file.write_all(format!("{prefix}{rel_line}\n").as_bytes())
+                });
+        }
+    }
+    linked.push(rel.to_string_lossy().to_string());
+}
+
+/// Bounded walk of the main checkout for nested gitignored dependency
+/// directories the top-level pass cannot see. Skips `.git` and the
+/// dependency directories themselves (their contents belong to the main
+/// checkout), never follows symlinks, and stops at the scan depth and link
+/// budget so huge checkouts cannot make worktree creation crawl.
+fn scan_nested_dependencies(main: &Path, target_root: &Path, linked: &mut Vec<String>) {
+    let mut queue = VecDeque::from([(main.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= MAX_DEPENDENCY_SCAN_DEPTH || linked.len() >= MAX_LINKED_DEPENDENCIES {
             continue;
         }
-        let Ok(metadata) = fs::metadata(&source) else { continue };
-        if !metadata.is_dir() {
-            continue;
-        }
-        let ignored = run_git(&target_root, &["check-ignore", "-q", &format!("{name}/")], &[]);
-        if !ignored.ok {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            if std::os::unix::fs::symlink(&source, &target).is_err() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else { continue };
+            if !file_type.is_dir() {
                 continue;
             }
-        }
-        #[cfg(not(unix))]
-        {
-            continue;
-        }
-        // A directory pattern like `node_modules/` does not match a symlink; tell
-        // this worktree's local exclude file so the link never enters review/diff.
-        let exclude = run_git(&target_root, &["rev-parse", "--git-path", "info/exclude"], &[]);
-        if exclude.ok {
-            let raw = exclude.stdout.trim();
-            let exclude_file = if Path::new(raw).is_absolute() {
-                PathBuf::from(raw)
-            } else {
-                target_root.join(raw)
-            };
-            let existing = fs::read_to_string(&exclude_file).unwrap_or_default();
-            let already = existing.lines().any(|line| line.trim() == name);
-            if !already {
-                if let Some(parent) = exclude_file.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let prefix = if !existing.is_empty() && !existing.ends_with('\n') {
-                    "\n"
-                } else {
-                    ""
-                };
-                let _ = fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&exclude_file)
-                    .and_then(|mut file| {
-                        use std::io::Write;
-                        file.write_all(format!("{prefix}{name}\n").as_bytes())
-                    });
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == ".git" || SHARED_DEPENDENCY_DIRS.contains(&name.as_ref()) {
+                continue;
             }
+            let child = entry.path();
+            let rel_child = match child.strip_prefix(main) {
+                Ok(rel) => rel.to_path_buf(),
+                Err(_) => continue,
+            };
+            for dep in SHARED_DEPENDENCY_DIRS {
+                if linked.len() >= MAX_LINKED_DEPENDENCIES {
+                    break;
+                }
+                link_dependency(main, target_root, &rel_child.join(dep), linked);
+            }
+            queue.push_back((child, depth + 1));
         }
-        linked.push(name.to_string());
     }
-    linked
 }
 
 pub fn create_worktree(
@@ -709,6 +794,17 @@ pub fn revert_worktree_file(handle: &WorktreeHandle, relative_path: &str) -> Wor
     {
         return WorktreeActionResult::error("Invalid worktree file path.");
     }
+    // Dependency directories are symlinks into the main checkout; a revert
+    // through them would delete shared files there (audit F15). Refuse
+    // before any path is resolved or handed to git.
+    if relative_path
+        .split(['/', '\\'])
+        .any(|part| SHARED_DEPENDENCY_DIRS.contains(&part))
+    {
+        return WorktreeActionResult::error(
+            "Shared dependency folders are linked from the main checkout and cannot be reverted.",
+        );
+    }
     let resolved = lexical(&handle.dir.join(relative_path));
     if !is_inside(&handle.dir, &resolved) {
         return WorktreeActionResult::error("File is outside the worktree.");
@@ -781,6 +877,98 @@ mod tests {
         );
         let status = run_git(&dir, &["status", "--porcelain"], &[]);
         assert_eq!(status.stdout.trim(), "");
+        assert!(prepare_worktree_dependencies(&repo, &dir).is_empty());
+    }
+
+    #[test]
+    fn session_worktree_branches_accept_current_and_legacy_names() {
+        assert_eq!(worktree_branch("s-1"), "vibecode3/s-1");
+        assert_eq!(legacy_worktree_branch("s-1"), "vibecode2/s-1");
+        assert!(is_session_worktree_branch("vibecode3/s-1", "s-1"));
+        assert!(is_session_worktree_branch("vibecode2/s-1", "s-1"));
+        // Some other session's branch, or a feature branch, is not this
+        // session's worktree.
+        assert!(!is_session_worktree_branch("vibecode3/s-2", "s-1"));
+        assert!(!is_session_worktree_branch("feature/s-1", "s-1"));
+    }
+
+    fn init_repo(repo: &Path) {
+        fs::create_dir_all(repo).unwrap();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        git(repo, &["config", "user.name", "Test"]);
+    }
+
+    /// Audit F15: `revert_worktree_file` on a path under a shared dependency
+    /// directory used to resolve through the dependency symlink and delete
+    /// the shared file in the main checkout.
+    #[test]
+    fn revert_refuses_paths_under_linked_dependency_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::create_dir_all(repo.join("node_modules/fixture-pkg")).unwrap();
+        fs::write(repo.join("node_modules/fixture-pkg/index.js"), "module.exports = 1\n").unwrap();
+        git(&repo, &["add", ".gitignore", "README.md"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let worktrees_root = temp.path().join("worktrees");
+        let dir = worktree_dir(&worktrees_root, "p-1", "s-revert");
+        let branch = worktree_branch("s-revert");
+        let base = create_worktree(&repo, &dir, &branch, &worktrees_root).unwrap();
+        let handle = WorktreeHandle {
+            git_root: repo.clone(),
+            dir: dir.clone(),
+            branch,
+            worktrees_root,
+            base,
+        };
+
+        let result = revert_worktree_file(&handle, "node_modules/fixture-pkg/index.js");
+        assert!(!result.ok, "revert must refuse shared dependency paths, got {result:?}");
+        // The unlink used to follow the symlink: the main checkout's shared
+        // file was deleted while the worktree only ever held a link.
+        assert!(
+            repo.join("node_modules/fixture-pkg/index.js").exists(),
+            "the main checkout's shared dependency file must survive"
+        );
+    }
+
+    /// Audit F15: only the three top-level names were linked; monorepo
+    /// layouts (`packages/*/node_modules`, a sub-directory `.venv`) got
+    /// nothing and the worktree silently ran without its dependencies.
+    #[test]
+    fn nested_gitignored_dependencies_are_linked_into_the_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::create_dir_all(repo.join("packages/demo")).unwrap();
+        fs::write(repo.join("packages/demo/package.json"), "{}\n").unwrap();
+        fs::create_dir_all(repo.join("packages/demo/node_modules/tiny-dep")).unwrap();
+        fs::write(repo.join("packages/demo/node_modules/tiny-dep/index.js"), "module.exports = 1\n").unwrap();
+        git(&repo, &["add", ".gitignore", "packages/demo/package.json"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let worktrees_root = temp.path().join("worktrees");
+        let dir = worktree_dir(&worktrees_root, "p-1", "s-nested");
+        let branch = worktree_branch("s-nested");
+        create_worktree(&repo, &dir, &branch, &worktrees_root).unwrap();
+
+        let nested = dir.join("packages/demo/node_modules");
+        let metadata =
+            fs::symlink_metadata(&nested).expect("nested node_modules must be linked, not copied");
+        assert!(metadata.file_type().is_symlink());
+        assert_eq!(
+            fs::read_to_string(nested.join("tiny-dep/index.js")).unwrap(),
+            "module.exports = 1\n"
+        );
+        // The link stays out of the worktree's status (exclude line).
+        let status = run_git(&dir, &["status", "--porcelain"], &[]);
+        assert_eq!(status.stdout.trim(), "", "status: {}", status.stdout);
+        // Idempotent: a second prepare links nothing new.
         assert!(prepare_worktree_dependencies(&repo, &dir).is_empty());
     }
 
