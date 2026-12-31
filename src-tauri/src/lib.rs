@@ -6,6 +6,7 @@
 
 pub mod engine;
 pub mod models;
+pub mod remote;
 pub mod state;
 pub mod workspace;
 
@@ -60,13 +61,26 @@ pub fn run() {
             let store_dir = resolve_store_dir(app.handle());
             let _ = fs::create_dir_all(&store_dir);
             let store = Arc::new(WorkspaceStore::new(store_dir.clone()));
+            let http = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            // Remote control hub: fail-closed until `remote:configure` enables
+            // it. Construction persists the config and starts nothing.
+            let remote = remote::RemoteHub::new(
+                remote::RemoteOptions {
+                    store_dir: store_dir.clone(),
+                    poll_interval_ms: None,
+                    endpoints: remote::GatewayEndpoints::from_env(),
+                },
+                http.clone(),
+                Arc::new(remote::AppSink { app: app.handle().clone() }),
+            );
             let state = Arc::new(AppState {
                 store,
                 pool: Arc::new(Mutex::new(EnginePool::new(6))),
-                http: reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(15))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new()),
+                http,
+                remote,
             });
             // Scheduler shares the same managed state; it ticks until the app exits.
             {

@@ -33,6 +33,7 @@ use vibe_workspace::worktree::{
 };
 
 use crate::state::AppState;
+use crate::remote;
 
 fn arg<'a>(args: &'a [Value], index: usize) -> Option<&'a Value> {
     args.get(index)
@@ -1138,33 +1139,11 @@ pub async fn handle_workspace(
         "mcp:task:cancel" => Ok(json!(false)),
         "mcp:task:list" => Ok(json!([])),
         "mcp:task:clear" => Ok(json!(true)),
-        "remote:status" => Ok(json!({
-            "enabled": false,
-            "running": false,
-            "url": null,
-            "tokenPreview": null,
-            "hasTelegramToken": false,
-            "telegramChatId": null,
-            "hasDiscordToken": false,
-            "discordChannelId": null,
-            "hasSlackToken": false,
-            "slackChannelId": null,
-            "lastError": "Remote control is not yet available in the Rust harness port."
-        })),
-        "remote:configure" => Ok(json!({
-            "enabled": false,
-            "running": false,
-            "url": null,
-            "tokenPreview": null,
-            "hasTelegramToken": false,
-            "telegramChatId": null,
-            "hasDiscordToken": false,
-            "discordChannelId": null,
-            "hasSlackToken": false,
-            "slackChannelId": null,
-            "lastError": "Remote control is not yet available in the Rust harness port."
-        })),
-        "remote:reply" | "remote:event" | "remote:control-reply" => Ok(json!(false)),
+        "remote:status" => Ok(remote::ipc_status(&state.remote)),
+        "remote:configure" => Ok(remote::ipc_configure(&state.remote, args)),
+        "remote:reply" => Ok(remote::ipc_reply(&state.remote, args).await),
+        "remote:event" => Ok(remote::ipc_event(&state.remote, args)),
+        "remote:control-reply" => Ok(remote::ipc_control_reply(&state.remote, args)),
         other => Err(format!("Unsupported workspace method: {other}")),
     }
 }
