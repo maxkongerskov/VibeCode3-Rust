@@ -199,10 +199,46 @@ fn parse_parameter_count(item: &Map<String, Value>, model_id: &str) -> Option<f6
             }
         }
     }
-    let regex = Regex::new(r"(?i)(?<![0-9.])([0-9]+(?:\.[0-9]+)?)b(?![a-z0-9])").ok()?;
-    regex
-        .captures(model_id)
-        .and_then(|captures| captures[1].parse::<f64>().ok())
+    // The Rust `regex` crate has no look-behind/look-ahead; the clippy error
+    // revealed the Swift's pattern silently never matched here. This equivalent
+    // captures the same `Nb` / `N.Nb` parameter-count token with explicit
+    // boundary checks instead of look-around assertions.
+    let bytes = model_id.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let ch = bytes[index];
+        if (ch == b'b' || ch == b'B') && index > 0 {
+            // Walk back over the number: digits and at most one dot.
+            let mut back = index;
+            let mut dots = 0;
+            while back > 0 {
+                let prev = bytes[back - 1];
+                if prev.is_ascii_digit() {
+                    back -= 1;
+                } else if prev == b'.' && dots == 0 {
+                    dots += 1;
+                    back -= 1;
+                } else {
+                    break;
+                }
+            }
+            // The character before the number must not be a digit or a dot
+            // (prevents matching `3.8b` inside `x3.8b`).
+            let boundary_ok = back == 0
+                || !(bytes[back - 1].is_ascii_digit() || bytes[back - 1] == b'.');
+            // The character after 'b' must not be alphanumeric (prevents
+            // matching the `b` in `bf16`).
+            let after_ok = index + 1 >= bytes.len() || !bytes[index + 1].is_ascii_alphanumeric();
+            if boundary_ok && after_ok && back < index {
+                let number = &model_id[back..index];
+                if let Ok(value) = number.parse::<f64>() {
+                    return Some(value);
+                }
+            }
+        }
+        index += 1;
+    }
+    None
 }
 
 fn string_field(item: &Map<String, Value>, keys: &[&str]) -> Option<String> {
