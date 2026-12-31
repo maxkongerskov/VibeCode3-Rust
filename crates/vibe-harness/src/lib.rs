@@ -12,6 +12,7 @@ pub mod editblock;
 pub mod engine;
 pub mod execute_code;
 pub mod git_tools;
+pub mod hooks;
 pub mod interaction;
 pub mod jobs;
 pub mod journal;

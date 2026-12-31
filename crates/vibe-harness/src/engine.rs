@@ -186,6 +186,7 @@ pub struct HarnessSession {
     sink: Arc<dyn EventSink>,
     client: reqwest::Client,
     interaction: Arc<InteractionDesk>,
+    hooks: Arc<crate::hooks::HookDispatcher>,
     state: Mutex<SessionState>,
 }
 
@@ -310,6 +311,16 @@ impl HarnessSession {
             .unwrap_or_else(|| workspace.clone());
         let checkpoints = CheckpointStore::new(&options.store_dir, &workspace);
 
+        // Hook dispatcher: empty by default; loads the desk-written
+        // `<store_dir>/engine/hooks.json` when present (AgentCore
+        // `EngineHooks` format). The engine owns the path.
+        let hooks = Arc::new(
+            crate::hooks::HookDispatcher::load_config(
+                options.store_dir.join("engine").join("hooks.json"),
+            )
+            .with_cwd(workspace.clone()),
+        );
+
         let mut prefs = EnginePrefs::defaults();
         // Apply the initial engine settings with the same validation as a
         // settings.update (unknown tool names fail session.start closed).
@@ -372,6 +383,7 @@ impl HarnessSession {
             sink: options.sink,
             client: options.client.unwrap_or_else(http_client),
             interaction: Arc::new(InteractionDesk::new()),
+            hooks,
             state: Mutex::new(state),
         }))
     }
@@ -456,7 +468,11 @@ impl HarnessSession {
                     .join("hooks.json")
                     .to_string_lossy()
                     .to_string(),
-                exists: false,
+                exists: self
+                    .hooks
+                    .config_path()
+                    .map(|path| path.exists())
+                    .unwrap_or(false),
             },
             EngineFile {
                 kind: "permissions".into(),
@@ -1121,6 +1137,7 @@ impl HarnessSession {
                 .lock()
                 .map(|state| Arc::clone(&state.plan))
                 .unwrap_or_else(|_| Arc::new(Mutex::new(None))),
+            hooks: Arc::clone(&self.hooks),
         };
 
         let result = self

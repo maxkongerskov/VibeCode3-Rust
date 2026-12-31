@@ -162,6 +162,7 @@ pub struct ToolRuntime {
     pub sink: Arc<dyn EventSink>,
     pub turn_id: String,
     pub plan: Arc<Mutex<Option<Plan>>>,
+    pub hooks: Arc<crate::hooks::HookDispatcher>,
 }
 
 impl ToolRuntime {
@@ -2137,7 +2138,7 @@ pub async fn execute_tool(
     runtime: &ToolRuntime,
     cancel: &CancellationToken,
 ) -> ToolOutcome {
-    let args: Value = if arguments.trim().is_empty() {
+    let mut args: Value = if arguments.trim().is_empty() {
         json!({})
     } else {
         match serde_json::from_str(arguments) {
@@ -2154,7 +2155,27 @@ pub async fn execute_tool(
             "Invalid arguments for `{name}`: expected a JSON object"
         ));
     }
-    match name {
+
+    // PreToolUse hook gate (AgentCore HookDispatcher parity). Deny and ask
+    // both fail closed here; `updatedInput` rewrites the tool arguments.
+    let pre = runtime
+        .hooks
+        .dispatch(crate::hooks::HookEvent::PreToolUse, Some(name), &args)
+        .await;
+    if let Some(reason) = pre.blocking_reason() {
+        return ToolOutcome::error(reason.to_string());
+    }
+    if let Some(updated) = pre
+        .updated_input_json
+        .as_deref()
+        .filter(|json| !json.trim().is_empty())
+    {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(updated) {
+            args = Value::Object(map);
+        }
+    }
+
+    let outcome = match name {
         "read_file" => tool_read_file(runtime, &args),
         "write_file" => tool_write_file(runtime, &args, cancel).await,
         "edit_file" => tool_edit_file(runtime, &args, cancel).await,
@@ -2184,7 +2205,23 @@ pub async fn execute_tool(
         "update_todo" => tool_update_todo(runtime, &args),
         "revise_plan" => tool_revise_plan(runtime, &args),
         other => ToolOutcome::error(format!("Unknown tool `{other}`.")),
-    }
+    };
+
+    // PostToolUse is informational in this port: the dispatcher captures the
+    // hook output in its outcome; nothing is blocked (the Swift call-site
+    // decoration, `decorateWithPostToolHooks`, is not ported — see the
+    // hooks.rs module docs).
+    let summary: String = outcome.content.chars().take(200).collect();
+    let _ = runtime
+        .hooks
+        .dispatch(
+            crate::hooks::HookEvent::PostToolUse,
+            Some(name),
+            &Value::String(summary),
+        )
+        .await;
+
+    outcome
 }
 
 /// Shared test plumbing for the built-in tool modules: a fully wired
