@@ -203,10 +203,13 @@ pub fn run() {
                 browser_drivers: browser::DriverRegistry::default(),
             });
             // Scheduler shares the same managed state; it ticks until the app exits.
+            // `setup` runs on the main thread outside any Tokio worker, so a bare
+            // `tokio::spawn` panics ("no reactor running") and takes the packaged
+            // app down at launch. Tauri's global async runtime is the safe owner.
             {
                 let scheduler_state = Arc::clone(&state);
                 let app_handle = app.handle().clone();
-                tokio::spawn(async move {
+                tauri::async_runtime::spawn(async move {
                     workspace::run_automation_scheduler(scheduler_state, app_handle).await;
                 });
             }
