@@ -452,6 +452,28 @@ fn surface_strip(sink: &Arc<dyn EventSink>, report: &ScrubReport, context: &str)
 
 // ───────────────────────── parent spawn inputs ─────────────────────────
 
+/// A remembered Always/Never decision for one canonical grant key
+/// (Swift `RememberedGrants.GrantDecision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RememberedGrant {
+    Always,
+    Never,
+}
+
+/// The parent session's Always/Never grant store as seen from the child
+/// dispatch seam (W3). Swift's `RememberedGrants` is a process-wide actor,
+/// so a subagent's tool calls consult the same grants the parent loop
+/// uses, and an "Always allow" answered on a child call is remembered
+/// exactly like the parent's own. The engine threads its session grant
+/// store in; `None` (bare test runtimes) keeps the child seam on its own.
+pub trait SessionGrants: Send + Sync {
+    /// The remembered decision for a canonical grant key, if any.
+    fn grant_for(&self, key: &str) -> Option<RememberedGrant>;
+    /// Persist an explicit Always/Never answer for the key (Swift
+    /// `RememberedGrants.remember`: one-shot Once/Deny never write).
+    fn remember(&self, key: &str, decision: ApprovalDecision);
+}
+
 /// Inputs the engine threads into `ToolRuntime` so the `task` tool can run a
 /// child loop with the parent's backend/model and prompt-assembly inputs —
 /// the Rust equivalent of what Swift TaskTool captures from `ToolContext`
@@ -466,6 +488,9 @@ pub struct SubagentInputs {
     pub disabled_tools: HashSet<String>,
     pub rules: Vec<PermissionRule>,
     pub client: Option<reqwest::Client>,
+    /// W3: the session's Always/Never grant store — honored on child
+    /// asks and written by child Always/Never answers.
+    pub grants: Option<Arc<dyn SessionGrants>>,
 }
 
 // ───────────────────────── stall policy (ChatLoop port) ─────────────────────────

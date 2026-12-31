@@ -565,4 +565,43 @@ mod tests {
         compacted.push(ChatMessage::user("new work"));
         assert!(!held.is_valid_for(&compacted, context));
     }
+
+    #[test]
+    fn held_summary_with_mismatched_dropped_count_is_discarded() {
+        // W11: `dropped_count` is dead weight unless it agrees with
+        // `prefix_count` (the swap-in cuts at prefix_count). A summary
+        // claiming a different drop count is corrupt and must never be
+        // applied — a rewind between compute and apply could otherwise
+        // describe a boundary that was never computed.
+        let context = 32_768;
+        let history = seeded_history(40, 200);
+        let prefix_count = 12;
+        let held = HeldCompactionSummary {
+            active_start_id: history.first().map(|message| message.id.clone()),
+            prefix_count,
+            prefix_last_id: history[prefix_count - 1].id.clone(),
+            summary: "pre-generated".into(),
+            dropped_count: prefix_count + 1,
+        };
+        let mut messages = history.clone();
+        messages.push(ChatMessage::user("new work"));
+        assert!(
+            !held.is_valid_for(&messages, context),
+            "a dropped_count/prefix_count mismatch must invalidate the held summary (W11)"
+        );
+    }
+
+    #[test]
+    fn out_of_range_cut_does_not_summarize_everything() {
+        // W11: apply_compaction used to silently clamp an out-of-range
+        // cut, collapsing the whole active context into the boundary —
+        // the exact lie a rewind between compute and apply would produce.
+        let messages = seeded_history(6, 50);
+        let result = apply_compaction(&messages, 100, "everything");
+        assert!(
+            active_messages(&result.messages).len() > 1,
+            "an out-of-range cut must not collapse the whole active context into the boundary (W11): {:?}",
+            active_messages(&result.messages).len()
+        );
+    }
 }

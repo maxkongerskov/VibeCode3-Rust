@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -16,11 +17,29 @@ use vibe_protocol::{ApprovalDecision, EventMessage, PatchDecision};
 
 use crate::engine::EventSink;
 
+/// How long an approval row may sit unanswered before the wait settles
+/// fail-closed (W6). Bounded because a detached background subagent has
+/// no cancel token — only kill_task — so an unanswered Ask would
+/// otherwise hang the job, and the turn, forever.
+pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The settle of one approval wait. `TimedOut` is Deny in effect (the call
+/// does not run) but is reported honestly as an expiry — never as a user
+/// denial (W6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalSettle {
+    Decision(ApprovalDecision),
+    /// The idle window expired with no answer.
+    TimedOut,
+}
+
 #[derive(Default)]
 pub struct InteractionDesk {
     approvals: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
     questions: Mutex<HashMap<String, oneshot::Sender<String>>>,
     patches: Mutex<HashMap<String, oneshot::Sender<PatchDecision>>>,
+    /// Idle approval window override (`None` = `DEFAULT_APPROVAL_TIMEOUT`).
+    approval_timeout: Mutex<Option<Duration>>,
 }
 
 pub struct ApprovalPrompt<'a> {
@@ -42,12 +61,28 @@ impl InteractionDesk {
         Self::default()
     }
 
+    /// Override the idle approval timeout (tests use short windows).
+    pub fn set_approval_timeout(&self, timeout: Duration) {
+        if let Ok(mut slot) = self.approval_timeout.lock() {
+            *slot = Some(timeout);
+        }
+    }
+
+    /// The effective idle approval window (W6).
+    fn approval_timeout(&self) -> Duration {
+        self.approval_timeout
+            .lock()
+            .ok()
+            .flatten()
+            .unwrap_or(DEFAULT_APPROVAL_TIMEOUT)
+    }
+
     pub async fn wait_approval(
         &self,
         sink: &dyn EventSink,
         cancel: &CancellationToken,
         prompt: ApprovalPrompt<'_>,
-    ) -> ApprovalDecision {
+    ) -> ApprovalSettle {
         let id = Uuid::new_v4().to_string();
         let (sender, receiver) = oneshot::channel();
         if let Ok(mut map) = self.approvals.lock() {
@@ -65,18 +100,38 @@ impl InteractionDesk {
                 .map(|path| path.to_string_lossy().to_string()),
             permission_request_already_evaluated: prompt.permission_request_already_evaluated,
         });
-        let decision = tokio::select! {
-            _ = cancel.cancelled() => ApprovalDecision::Deny,
-            result = receiver => result.unwrap_or(ApprovalDecision::Deny),
+        let timeout = self.approval_timeout();
+        let settle = tokio::select! {
+            _ = cancel.cancelled() => ApprovalSettle::Decision(ApprovalDecision::Deny),
+            result = receiver => ApprovalSettle::Decision(result.unwrap_or(ApprovalDecision::Deny)),
+            // W6: the wait is bounded. Nobody answering (e.g. a detached
+            // background subagent whose only stop is kill_task) settles
+            // deny fail-closed instead of hanging as a live job forever.
+            _ = tokio::time::sleep(timeout) => ApprovalSettle::TimedOut,
         };
         if let Ok(mut map) = self.approvals.lock() {
             map.remove(&id);
         }
+        // The expiry is reported honestly: an explicit event says the
+        // approval timed out, and the row settles deny — it never gets
+        // recorded as the user denying a call they never saw.
+        if matches!(settle, ApprovalSettle::TimedOut) {
+            sink.emit(EventMessage::Info {
+                message: format!(
+                    "Approval for '{}' timed out after {}s with no answer — denied (fail-closed).",
+                    prompt.tool_name, timeout.as_secs(),
+                ),
+            });
+        }
+        let decision = match settle {
+            ApprovalSettle::Decision(decision) => decision,
+            ApprovalSettle::TimedOut => ApprovalDecision::Deny,
+        };
         sink.emit(EventMessage::ApprovalSettled {
             id,
             decision,
         });
-        decision
+        settle
     }
 
     pub fn resolve_approval(&self, id: &str, decision: ApprovalDecision) -> bool {
@@ -271,5 +326,106 @@ mod tests {
         assert!(diff.contains("-two"));
         assert!(diff.contains("+three"));
         assert!(diff.contains(" one"));
+    }
+
+    struct CollectingSink(Mutex<Vec<EventMessage>>);
+    impl EventSink for CollectingSink {
+        fn emit(&self, event: EventMessage) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn unanswered_approval_settles_within_a_bound() {
+        // W6: wait_approval used to select only over cancel + the
+        // receiver. With nobody answering (a detached background
+        // subagent has no cancel token — only kill_task) the row hung
+        // forever. The wait must be bounded and settle fail-closed with
+        // an honest expiry event.
+        let desk = InteractionDesk::new();
+        desk.set_approval_timeout(Duration::from_millis(50));
+        let sink = CollectingSink(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+        let prompt = ApprovalPrompt {
+            tool_name: "run_shell",
+            reason: "Ask for approval — confirm run_shell",
+            command: Some("echo hi".into()),
+            detail: "test",
+            project_root: Path::new("/tmp"),
+            worktree_root: None,
+            permission_request_already_evaluated: false,
+        };
+        let settle = desk.wait_approval(&sink, &cancel, prompt).await;
+        assert_eq!(settle, ApprovalSettle::TimedOut, "the idle window must expire");
+
+        let events = sink.0.lock().unwrap().clone();
+        let id = events
+            .iter()
+            .find_map(|event| match event {
+                EventMessage::ApprovalRequested { id, tool_name, .. } if tool_name == "run_shell" => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .expect("approval.requested row");
+        // Honest expiry: an Info event says the approval timed out, and
+        // the row settles deny — never as a user denial.
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                EventMessage::Info { message } if message.contains("timed out")
+            )),
+            "the timeout must raise an explicit expiry event: {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EventMessage::ApprovalSettled { id: settled, decision: ApprovalDecision::Deny }
+                if settled == &id
+        )));
+        // The row is gone: a late answer cannot resurrect it.
+        assert!(!desk.resolve_approval(&id, ApprovalDecision::Once));
+    }
+
+    #[tokio::test]
+    async fn answered_approval_returns_the_user_decision_within_the_bound() {
+        // The bound must not break the answered path: a decision that
+        // arrives while the row is open settles it verbatim.
+        let desk = InteractionDesk::new();
+        desk.set_approval_timeout(Duration::from_secs(30));
+        let sink = CollectingSink(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+        let prompt = ApprovalPrompt {
+            tool_name: "run_shell",
+            reason: "Ask for approval — confirm run_shell",
+            command: Some("echo hi".into()),
+            detail: "test",
+            project_root: Path::new("/tmp"),
+            worktree_root: None,
+            permission_request_already_evaluated: false,
+        };
+        let (settle, ()) = tokio::join!(
+            desk.wait_approval(&sink, &cancel, prompt),
+            async {
+                let id = loop {
+                    if let Some(id) = sink.0.lock().unwrap().iter().find_map(|event| match event {
+                        EventMessage::ApprovalRequested { id, tool_name, .. }
+                            if tool_name == "run_shell" =>
+                        {
+                            Some(id.clone())
+                        }
+                        _ => None,
+                    }) {
+                        break id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                };
+                desk.resolve_approval(&id, ApprovalDecision::Always);
+            },
+        );
+        assert_eq!(
+            settle,
+            ApprovalSettle::Decision(ApprovalDecision::Always),
+            "an answered approval settles with the user's decision"
+        );
     }
 }
