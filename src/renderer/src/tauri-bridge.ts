@@ -15,6 +15,9 @@ import type {
   EngineExitInfo,
   McpTaskView,
   RemoteMessageView,
+  UpdateProgressView,
+  UpdateStatusView,
+  UpdaterBridge,
   VibeBridge,
   WorkspaceBridge
 } from '../../preload/api'
@@ -177,11 +180,24 @@ function createWorkspace(): WorkspaceBridge {
   }
 }
 
+function createUpdater(): UpdaterBridge {
+  return {
+    // Direct Tauri commands (not `vibe_invoke`): the updater owns its own
+    // status shape and must resolve even when the workspace state is gone.
+    check: () => invoke<UpdateStatusView>('check_for_updates'),
+    // Never resolves on success — the backend relaunches into the new build.
+    install: () => invoke<void>('install_update'),
+    onProgress: (listener: (progress: UpdateProgressView) => void) =>
+      subscribe<UpdateProgressView>('updater:progress', listener)
+  }
+}
+
 export function createTauriBridge(): VibeBridge {
   return Object.freeze({
     platform: 'darwin',
     engine: createEngine(),
     workspace: createWorkspace(),
+    updater: createUpdater(),
     pathForFile: () => ''
   }) as unknown as VibeBridge
 }

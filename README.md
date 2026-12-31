@@ -234,7 +234,10 @@ against the code at HEAD):
   command (dead in an in-process harness; falls through to the explicit unknown-type error).
 - **Workspace/UI**: synchronous `putSessionSync` (async fallback is used), PDF text extraction
   when `pdftotext` is absent (doc/rtf/html via macOS `textutil` works), code signing /
-  notarization / updater.
+  notarization / update hosting — signing and the updater are now scaffolded (Developer ID
+  signing via `VIBECODE3_SIGN_IDENTITY`, tauri-plugin-updater with minisign verification, DMG
+  polish, `latest-mac.json` publish script; see [docs/PACKAGING.md](./docs/PACKAGING.md));
+  notarization credentials and the update hosting location are still external inputs.
 - **Protocol dead surface** (never emitted, noted in `protocol/v0/protocol.json`): the
   `build.passed/failed/skipped`, `stalled`, `iteration.cap_hit`, `tool.updated`, `hunk.recorded`
   events, the `max_turn_requests` turn outcome, and the `hello` wire command — the renderer keeps
@@ -257,7 +260,9 @@ against the code at HEAD):
 
 See [docs/evidence/INDEX.md](./docs/evidence/INDEX.md) for the claim-to-evidence map, and
 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for boundaries, invariants, capability status,
-known limitations and the decision log.
+known limitations and the decision log. The packaging/signing/updater receipt lives at
+[docs/evidence/packaging.md](./docs/evidence/packaging.md) (Developer ID signing verified;
+notarization + a live hosted update swap honestly NOT RUN).
 
 ## Commands
 
@@ -266,8 +271,9 @@ npm install
 npm run check            # protocol + typecheck + Rust tests + JS tests
 npm run web:build        # renderer bundle only
 npm run dev              # cargo tauri dev (Rust + Vite dev server)
-npm run build            # signed-locally (ad-hoc) .app + .dmg
+npm run build            # .app + .dmg (+ signed updater artifact with a minisign key)
 npm run verify           # assert bundle is native Tauri with no sidecar
+npm run publish:update   # build + write dist/latest-mac.json update manifest (docs/PACKAGING.md)
 npm run protocol:gen     # regenerate TS + Rust protocol types from protocol/v0/protocol.json
 ```
 

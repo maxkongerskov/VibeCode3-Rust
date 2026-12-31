@@ -40,6 +40,7 @@ src-tauri  (Tauri v2 shell, single process)
   ├─ models.rs     /v1/models probe + local model catalog enrichment
   ├─ browser.rs    WryBrowserDriver — WKWebView host (hidden per-chat WebviewWindow):
   │                navigation allow-list, snapshot/click/type JS, per-mutation approvals
+  ├─ updater.rs    tauri-plugin-updater: check/install commands + status views
   └─ remote.rs     remote control layer (off by default): loopback HTTP API (bearer),
                    Telegram/Discord/Slack gateways, ACP bridge (session load/prompt/
                    cancel/stream/fork/replay), idempotency + replay journal (atomic writes)
@@ -113,12 +114,16 @@ invoke('vibe_invoke', { method: '<channel name>', args: [ ... ] })
 ```
 
 Rust validates every payload again. The single dispatcher routes `engine:*` to `engine.rs` and
-everything else to `workspace.rs`. Events are broadcast with Tauri's event system:
+everything else to `workspace.rs`. Two commands deliberately bypass the dispatcher —
+`check_for_updates` and `install_update` (`updater.rs`) — because the updater owns its own
+status shape and must answer even when the workspace state is unavailable. Events are broadcast
+with Tauri's event system:
 
 | Event | Payload |
 |---|---|
 | `engine:event` | `{ chatKey, message: EventMessage }` (protocol/v0 shape, camelCase `type` tag) |
 | `engine:exit` | `{ chatKey, code, signal, reason }` (idle-session LRU eviction) |
+| `updater:progress` | `{ downloadedBytes, contentLength }` while an update download streams |
 | `workspace:automation:due` | `{ automation, runId, sessionId }` (run-now + scheduler tick) |
 | `mcp:task:update` | task progress records from the long-running MCP task runner |
 | `workspace:remote:message` / `:cancel` / `:select` / `:new` / `:close` / `:decision` | remote gateways/loopback API → renderer routing |
@@ -354,6 +359,7 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
 Receipts re-verified at HEAD `09bd30c`. "Tested" = a test drives the shipped path at the tier
 that matters (in-process integration over real TCP mocks, or a real-UI smoke).
 
+<<<<<<< HEAD
 | Capability | Status | Receipts |
 |---|---|---|
 | Tauri shell, full assistant-first UI | Shipped, tested (renderer suite) | 384-test JS suite; packaged-app v2 receipts |
@@ -386,7 +392,8 @@ that matters (in-process integration over real TCP mocks, or a real-UI smoke).
 | LLM memory consolidator | **Not ported** (extractive-only) | explicit fallback path |
 | Custom markdown agents (`task`) | **Not ported** (falls back to general-purpose) | explicit parse fallback |
 | XcodeMCPBridge dynamic tools | **Not ported** (direct pair is) | tools.rs note |
-| `putSessionSync`, PDF w/o `pdftotext`, signing/notarization/updater | **Not ported** | async fallback / textutil / absent |
+| `putSessionSync`, PDF w/o `pdftotext` | **Not ported** | async fallback / textutil |
+| Signing / notarization / updater | Signing + updater scaffolded, tested | `docs/evidence/packaging.md` (Developer ID signing verified; notarization creds + update hosting still external) |
 
 ## 11. Known limitations (permanent record from the audits)
 

@@ -21,6 +21,7 @@
     "protocol:check": "node scripts/codegen-protocol.mjs --check",
     "rust:test": "cargo test --workspace",
     "verify": "node scripts/verify-bundle.mjs",
+    "publish:update": "node scripts/publish-update.mjs",
     "test:js": "vitest run",
     "check": "npm run protocol:check && npm run typecheck && npm run rust:test && npm run test:js"
   },
