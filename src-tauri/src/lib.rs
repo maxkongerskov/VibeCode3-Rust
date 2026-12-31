@@ -158,12 +158,17 @@ fn resolve_store_dir(app: &AppHandle) -> PathBuf {
 #[tauri::command]
 async fn vibe_invoke(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    state: tauri::State<'_, Arc<AppState>>,
     method: String,
     args: Option<Vec<Value>>,
 ) -> Result<Value, String> {
     let args = args.unwrap_or_default();
-    let state = state.inner();
+    // The app manages one `Arc<AppState>` (shared with the automation
+    // scheduler); deref to the inner state for the handlers below. Managing
+    // the Arc while the command requested `State<'_, AppState>` made every
+    // invoke reject with "state not managed" and silently killed the whole
+    // IPC surface in the packaged app.
+    let state: &AppState = state.inner();
     match method.as_str() {
         "engine:probe" => Ok(engine::engine_probe(state, &args).await),
         "engine:start" => Ok(engine::engine_start(state, &app, &args).await),
@@ -237,10 +242,13 @@ pub fn run() {
                 },
             });
             // Scheduler shares the same managed state; it ticks until the app exits.
+            // `setup` runs on the main thread outside any Tokio worker, so a bare
+            // `tokio::spawn` panics ("no reactor running") and takes the packaged
+            // app down at launch. Tauri's global async runtime is the safe owner.
             {
                 let scheduler_state = Arc::clone(&state);
                 let app_handle = app.handle().clone();
-                tokio::spawn(async move {
+                tauri::async_runtime::spawn(async move {
                     workspace::run_automation_scheduler(scheduler_state, app_handle).await;
                 });
             }
@@ -258,8 +266,8 @@ pub fn run() {
                 {
                     return;
                 }
-                if let Some(state) = window.app_handle().try_state::<AppState>() {
-                    engine::close_all(&state);
+                if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
+                    engine::close_all(state.inner());
                     // The TS registerMcpTaskIpc dispose: cancel every
                     // running task so stdio children are stopped.
                     state.mcp_tasks.cancel_all();

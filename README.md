@@ -99,10 +99,12 @@ cargo tauri build      # release binary, VibeCode3.app and DMG
 npm run verify         # native bundle assertions: no sidecar / no libswift
 ```
 
-- `cargo test --workspace`: **367 passing** (305 harness unit incl. provider wire,
-  journal, compaction, hooks, edit cascade, MCP + OAuth, browser, cua, memory, subagents,
-  skill gate, cron suite + plan-mode pair + 19 harness integration with real TCP/stdio
-  mocks (session, subagents, cua) + 12 workspace + 31 src-tauri models/remote/shell tests).
+- `cargo test --workspace`: **442 passing, 0 failed** (verified 2026-12-31 after live-model
+  qualification; includes 305+ harness unit tests incl. provider wire, journal, compaction,
+  hooks, edit cascade, MCP + OAuth, browser, cua, memory, subagents, skill gate, the cron
+  suite + plan-mode pair, 19 harness integration tests with real TCP/stdio mocks, 4 opt-in
+  **live-model** tests that skip without a local server, workspace + src-tauri suites, and
+  an env-gated qualification store-seed helper).
 - `npm run test:js`: **385 passing in 37 files** — VibeCode2's module suite (transcript,
   modes, permissions, composer, session/workspace, engine-bridge pure surface, projects,
   protocol, design-system) ported to vitest; 23 sidecar/Electron-main/benchmark-only test
@@ -114,6 +116,15 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
   `docs/evidence/tauri-rust-vertical-slice.png` (live turn),
   `docs/evidence/tauri-rust-restored-chat.png` (relaunch restore from the Rust store),
   `docs/evidence/vertical-slice-requests.json`.
+- **Live-model qualification (2026-12-31, real Ollama)**: the packaged app drove a real
+  local model end-to-end — probe with enriched context windows, streaming text turn,
+  multi-step tool-call turn (`write_file` → `read_file` → file on disk), persisted history
+  restored after relaunch, clean ⌘. cancel — plus opt-in live engine tests
+  (`crates/vibe-harness/tests/live_qualification.rs`, env-gated) covering the same and
+  proactive compaction against a small context window. Receipts, wire captures and
+  screenshots: `docs/evidence/qualification/`. Two launch-blockers the run uncovered
+  (startup panic; every IPC call rejecting with "state not managed") are fixed on the
+  branch — see the qualification receipts.
 
 > Note: the verification screenshot shows the isolated test store; Full Disk Access is not
 > granted to the ad-hoc-signed dev build, so the FDA banner is expected in the test window.
