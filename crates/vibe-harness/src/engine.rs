@@ -1364,6 +1364,12 @@ impl HarnessSession {
             request.thinking = snapshot.effort.and_then(|effort| {
                 detect_thinking(&snapshot.model).map(|capability| ThinkingRequest::new(capability, effort))
             });
+            request.compatibility =
+                Some(crate::compatibility::resolve_wire_compatibility(
+                    &snapshot.backend,
+                    &snapshot.model,
+                ));
+            request.prompt_cache_key = Some(crate::compatibility::prompt_cache_key(&self.id));
             let stream_started = Instant::now();
             let completion = {
                 let mut on_delta = |delta: StreamDelta| match delta {

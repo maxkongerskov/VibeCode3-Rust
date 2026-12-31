@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use vibe_protocol::{BackendConfig, BackendKind, ModelSpec};
 
 use crate::conversation::{ChatImagePayload, ChatMessage, Role, ToolCallInvocation};
+use crate::compatibility::WireCompatibility;
 use crate::thinking::{anthropic_thinking, apply_openai_thinking, responses_reasoning, ThinkingRequest};
 use crate::tools::ToolSchema;
 
@@ -64,6 +65,11 @@ pub struct ChatRequest {
     pub max_tokens: Option<u32>,
     pub include_reasoning: bool,
     pub thinking: Option<ThinkingRequest>,
+    /// Resolved wire quirks for this backend+model (token-limit field, usage,
+    /// reasoning replay). None keeps legacy defaults.
+    pub compatibility: Option<WireCompatibility>,
+    /// Stable prompt-cache key when the backend supports explicit routing.
+    pub prompt_cache_key: Option<String>,
 }
 
 impl ChatRequest {
@@ -83,6 +89,8 @@ impl ChatRequest {
             max_tokens: None,
             include_reasoning: true,
             thinking: None,
+            compatibility: None,
+            prompt_cache_key: None,
         }
     }
 }
@@ -347,6 +355,45 @@ fn content_parts(message: &ChatMessage) -> Value {
     Value::Array(parts)
 }
 
+fn wire_messages_compat(system_prompt: &str, messages: &[ChatMessage], compat: &WireCompatibility) -> Vec<Value> {
+    let mut out = wire_messages(system_prompt, messages);
+    if compat.require_assistant_after_tool {
+        // Mistral-family endpoints reject a user row directly after a tool
+        // result: insert an empty assistant acknowledgement between them.
+        let mut patched = Vec::with_capacity(out.len() + 4);
+        let mut previous_role: Option<String> = None;
+        for message in out {
+            if previous_role.as_deref() == Some("tool")
+                && message.get("role").and_then(Value::as_str) == Some("user")
+            {
+                patched.push(json!({"role": "assistant", "content": ""}));
+            }
+            previous_role = message.get("role").and_then(Value::as_str).map(str::to_string);
+            patched.push(message);
+        }
+        out = patched;
+    }
+    if let Some(field) = compat.reasoning_field.as_ref() {
+        for message in out.iter_mut() {
+            if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let existing = message.get("reasoning_content").and_then(Value::as_str).unwrap_or("");
+            if existing.is_empty() && !compat.require_reasoning {
+                continue;
+            }
+            if let Some(map) = message.as_object_mut() {
+                let mut entry = map.remove("reasoning_content").unwrap_or(json!(""));
+                if let Some(name) = entry.as_str() {
+                    entry = json!(name);
+                }
+                map.insert(field.clone(), entry);
+            }
+        }
+    }
+    out
+}
+
 fn wire_messages(system_prompt: &str, messages: &[ChatMessage]) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len() + 1);
     if !system_prompt.trim().is_empty() {
@@ -408,7 +455,8 @@ fn wire_messages(system_prompt: &str, messages: &[ChatMessage]) -> Vec<Value> {
 }
 
 fn request_body(request: &ChatRequest) -> Value {
-    let messages = wire_messages(&request.system_prompt, &request.messages);
+    let compat = request.compatibility.clone().unwrap_or_default();
+    let messages = wire_messages_compat(&request.system_prompt, &request.messages, &compat);
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("messages".into(), Value::Array(messages));
@@ -432,10 +480,17 @@ fn request_body(request: &ChatRequest) -> Value {
     body.insert("temperature".into(), json!(request.temperature));
     body.insert("top_p".into(), json!(request.top_p));
     if let Some(max_tokens) = request.max_tokens {
-        body.insert("max_tokens".into(), json!(max_tokens));
+        body.insert(compat.max_tokens_field.into(), json!(max_tokens));
     }
     body.insert("stream".into(), json!(true));
-    body.insert("stream_options".into(), json!({"include_usage": true}));
+    if compat.stream_usage {
+        body.insert("stream_options".into(), json!({"include_usage": true}));
+    }
+    if let (Some(key), true) = (request.prompt_cache_key.as_ref(), compat.supports_prompt_cache_key) {
+        if !key.is_empty() {
+            body.insert("prompt_cache_key".into(), json!(key));
+        }
+    }
     if let Some(thinking) = request.thinking.as_ref() {
         apply_openai_thinking(&mut body, thinking);
     }
