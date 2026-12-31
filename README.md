@@ -93,9 +93,14 @@ cargo tauri build      # release binary, VibeCode3.app and DMG
 npm run verify         # native bundle assertions: no sidecar / no libswift
 ```
 
-- `cargo test --workspace`: **175 passing** (152 harness unit incl. provider wire, journal,
-  compaction, hooks, edit cascade, MCP, extra tools + 9 harness integration with a real TCP
-  mock provider + 12 workspace/store/worktree/automations/attachments + 2 model probe/catalog).
+- `cargo test --workspace`: **180 passing** (157 harness unit incl. provider wire,
+  journal, compaction, hooks, edit cascade, MCP, extra tools + 9 harness integration with a
+  real TCP mock provider + 12 workspace/store/worktree/automations/attachments + 2 model
+  probe/catalog).
+- `npm run test:js`: **385 passing in 37 files** — VibeCode2's module suite (transcript,
+  modes, permissions, composer, session/workspace, engine-bridge pure surface, projects,
+  protocol, design-system) ported to vitest; 23 sidecar/Electron-main/benchmark-only test
+  files excluded honestly (see the port commit for the one-line reasons).
 - `npm run typecheck`: clean.
 - `npm run verify`: PASS — 3 files in `VibeCode3.app` (native Mach-O binary, `Info.plist`,
   `icon.icns`), **no sidecar/Swift artifacts**, no `libswift` linkage.
@@ -121,8 +126,9 @@ These return explicit errors/defaults in this build — they never pretend to wo
   `putSessionSync` (async fallback is used), PDF text extraction when `pdftotext` is absent
   (doc/rtf/html extraction via macOS `textutil` works; honest byte preview otherwise),
   code signing / notarization / updater.
-- **Tests**: the VibeCode2 JS unit/smoke suite has not been ported; current automated coverage is
-  Rust unit/integration + TS typecheck + one real bundled-app vertical slice.
+- **Tests**: the JS module suite is ported (385 tests); still not covered: the Electron-main
+  IPC tests (that layer is intentionally absent), sidecar-roundtrip (no sidecar exists), and
+  the live/benchmark suites.
 
 See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for boundaries, invariants and the parity
 roadmap.
