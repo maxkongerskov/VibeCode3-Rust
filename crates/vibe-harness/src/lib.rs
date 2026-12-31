@@ -16,6 +16,7 @@ pub mod hooks;
 pub mod interaction;
 pub mod jobs;
 pub mod journal;
+pub mod mcp;
 pub mod output_budget;
 pub mod permissions;
 pub mod pr_policy;

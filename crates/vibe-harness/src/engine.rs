@@ -201,6 +201,7 @@ struct TurnSnapshot {
     sandbox_on: bool,
     skills: Vec<DiscoveredSkill>,
     effort: Option<vibe_protocol::ThinkingEffort>,
+    mcp_servers: Vec<crate::mcp::McpServerConfig>,
 }
 
 fn absolute_workspace(path: &Path) -> PathBuf {
@@ -914,6 +915,13 @@ impl HarnessSession {
             sandbox_on,
             skills,
             effort: state.effort,
+            mcp_servers: state
+                .prefs
+                .mcp
+                .iter()
+                .cloned()
+                .map(crate::mcp::McpServerConfig::from)
+                .collect(),
         }
     }
 
@@ -1114,6 +1122,17 @@ impl HarnessSession {
             next
         };
 
+        // Connect user-configured MCP servers for this turn (Swift's
+        // AgentLoop acquires an MCPServerPool at turn start). The pool
+        // drops — killing stdio children — when the turn ends.
+        let mcp_pool = if snapshot.mcp_servers.is_empty() {
+            None
+        } else {
+            Some(Arc::new(
+                crate::mcp::McpPool::connect(snapshot.mcp_servers.clone()).await,
+            ))
+        };
+
         let runtime = ToolRuntime {
             jobs: Arc::clone(&self.jobs),
             workspace: self.workspace.clone(),
@@ -1138,6 +1157,7 @@ impl HarnessSession {
                 .map(|state| Arc::clone(&state.plan))
                 .unwrap_or_else(|_| Arc::new(Mutex::new(None))),
             hooks: Arc::clone(&self.hooks),
+            mcp: mcp_pool,
         };
 
         let result = self
@@ -1263,10 +1283,16 @@ impl HarnessSession {
         let schemas: Vec<_> = if snapshot.model.supports_tools == Some(false) {
             Vec::new()
         } else {
-            all_schemas
+            let mut schemas: Vec<_> = all_schemas
                 .into_iter()
                 .filter(|schema| !snapshot.disabled_tools.contains(&schema.name))
-                .collect()
+                .collect();
+            // Expose namespaced MCP tools alongside the builtins (Swift
+            // appends the pool's schemas to the request tool list).
+            if let Some(pool) = runtime.mcp.as_ref() {
+                schemas.extend(pool.tools());
+            }
+            schemas
         };
         let tool_chars: usize = schemas
             .iter()
@@ -1784,13 +1810,46 @@ fn apply_settings_patch(
         prefs.skills = map;
     }
     if let Some(servers) = patch.mcp.as_ref() {
-        if !servers.is_empty() {
-            return Err(
-                "MCP servers are not yet available in the Rust harness port. Remove them to continue."
-                    .into(),
-            );
+        // Host-side validation, ported from the Swift desk's
+        // EnginePreferences patch handling: count, name rule, duplicates,
+        // per-transport requirements, and arg budget.
+        if servers.len() > crate::mcp::MAX_MCP_SERVERS {
+            return Err(format!(
+                "at most {} MCP servers",
+                crate::mcp::MAX_MCP_SERVERS
+            ));
         }
-        prefs.mcp.clear();
+        let mut seen = std::collections::HashSet::new();
+        for server in servers {
+            let id = server.id.trim();
+            if !crate::mcp::is_server_name(id) {
+                return Err("MCP server name must match ^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$".into());
+            }
+            if !seen.insert(id.to_lowercase()) {
+                return Err(format!("duplicate MCP server {id}"));
+            }
+            match server.transport {
+                vibe_protocol::MCPServerTransport::Stdio => {
+                    let command = server.command.as_deref().map(str::trim).unwrap_or("");
+                    if command.is_empty() || command.len() > 1000 {
+                        return Err(format!("stdio MCP server {id} needs a command"));
+                    }
+                }
+                vibe_protocol::MCPServerTransport::Http
+                | vibe_protocol::MCPServerTransport::Sse => {
+                    let url = server.url.as_deref().map(str::trim).unwrap_or("");
+                    if !(url.starts_with("http://") || url.starts_with("https://"))
+                        || url.len() > 1000
+                    {
+                        return Err(format!("MCP server {id} needs an http(s) url"));
+                    }
+                }
+            }
+            if server.args.as_ref().map(Vec::len).unwrap_or(0) > crate::mcp::MAX_MCP_ARGS {
+                return Err(format!("too many arguments for MCP server {id}"));
+            }
+        }
+        prefs.mcp = servers.clone();
     }
     if let Some(memory) = patch.memory.as_ref() {
         if memory.enabled || memory.consolidate {
@@ -1833,6 +1892,77 @@ fn apply_settings_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_patch_accepts_valid_mcp_servers_and_rejects_invalid() {
+        let patch: EngineSettings = serde_json::from_value(serde_json::json!({
+            "mcp": [
+                {"id": "mock", "transport": "stdio", "command": "/usr/bin/python3", "args": [], "enabled": true},
+                {"id": "github", "transport": "http", "url": "https://mcp.example.com/sse", "enabled": true},
+                {"id": "disabled_one", "transport": "sse", "url": "https://mcp.example.com/legacy", "enabled": false}
+            ]
+        }))
+        .unwrap();
+        let mut prefs = EnginePrefs::defaults();
+        apply_settings_patch(&mut prefs, &patch, Path::new("/tmp"), Path::new("/tmp")).unwrap();
+        assert_eq!(prefs.mcp.len(), 3);
+        assert_eq!(prefs.mcp[0].id, "mock");
+
+        // Invalid name (Swift: must match ^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$).
+        let bad: EngineSettings = serde_json::from_value(serde_json::json!({
+            "mcp": [{"id": "9bad", "transport": "stdio", "command": "x", "enabled": true}]
+        }))
+        .unwrap();
+        let error = apply_settings_patch(&mut prefs, &bad, Path::new("/tmp"), Path::new("/tmp"))
+            .unwrap_err();
+        assert_eq!(error, "MCP server name must match ^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$");
+
+        // stdio needs a command; http/sse need an http(s) url.
+        let no_command: EngineSettings = serde_json::from_value(serde_json::json!({
+            "mcp": [{"id": "mock", "transport": "stdio", "enabled": true}]
+        }))
+        .unwrap();
+        let error = apply_settings_patch(&mut prefs, &no_command, Path::new("/tmp"), Path::new("/tmp"))
+            .unwrap_err();
+        assert_eq!(error, "stdio MCP server mock needs a command");
+
+        let bad_url: EngineSettings = serde_json::from_value(serde_json::json!({
+            "mcp": [{"id": "github", "transport": "http", "url": "ftp://nope", "enabled": true}]
+        }))
+        .unwrap();
+        let error = apply_settings_patch(&mut prefs, &bad_url, Path::new("/tmp"), Path::new("/tmp"))
+            .unwrap_err();
+        assert_eq!(error, "MCP server github needs an http(s) url");
+
+        // Duplicates (case-insensitive) are rejected.
+        let duplicate: EngineSettings = serde_json::from_value(serde_json::json!({
+            "mcp": [
+                {"id": "mock", "transport": "stdio", "command": "x", "enabled": true},
+                {"id": "MOCK", "transport": "stdio", "command": "x", "enabled": true}
+            ]
+        }))
+        .unwrap();
+        let error =
+            apply_settings_patch(&mut prefs, &duplicate, Path::new("/tmp"), Path::new("/tmp"))
+                .unwrap_err();
+        assert_eq!(error, "duplicate MCP server MOCK");
+
+        // Too many args.
+        let many_args: EngineSettings = serde_json::from_value(serde_json::json!({
+            "mcp": [{"id": "mock", "transport": "stdio", "command": "x",
+                     "args": (0..65).map(|i| format!("a{i}")).collect::<Vec<_>>(), "enabled": true}]
+        }))
+        .unwrap();
+        let error = apply_settings_patch(&mut prefs, &many_args, Path::new("/tmp"), Path::new("/tmp"))
+            .unwrap_err();
+        assert_eq!(error, "too many arguments for MCP server mock");
+
+        // An empty list is accepted and clears the stored servers.
+        let clear: EngineSettings = serde_json::from_value(serde_json::json!({ "mcp": [] }))
+            .unwrap();
+        apply_settings_patch(&mut prefs, &clear, Path::new("/tmp"), Path::new("/tmp")).unwrap();
+        assert!(prefs.mcp.is_empty());
+    }
 
     #[test]
     fn canonical_json_sorts_object_keys() {
