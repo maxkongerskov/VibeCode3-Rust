@@ -42,7 +42,6 @@ export {
 } from './types'
 export { WorkspaceStore } from './store'
 export { listProjectPlugins, pluginBundleDirs, type ProjectPlugin } from './plugins'
-export { probeMcpServer, type McpProbeResult, type McpProbeServer } from './mcp-probe'
 export {
   parseTscOutput,
   runProjectDiagnostics,

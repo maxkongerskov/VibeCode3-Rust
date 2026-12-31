@@ -273,7 +273,7 @@
   },
   "client": {
     "hello": {
-      "note": "First line of every session. Sidecar answers ready and does not require it for other requests.",
+      "note": "Dead surface in this port: the in-process harness dispatcher has no hello arm, so the request falls through to the explicit unknown_type error. Retained for the sidecar stdio contract, where it was the first line of every session.",
       "fields": {
         "client": "string",
         "clientVersion": "string",
@@ -556,29 +556,35 @@
       }
     },
     "build.passed": {
+      "note": "Dead surface: this harness runs no build loop, so build.passed is never emitted. Retained for wire compatibility with the VibeCode2 sidecar; the renderer's handler can never fire.",
       "fields": {}
     },
     "build.failed": {
+      "note": "Dead surface: this harness runs no build loop, so build.failed is never emitted. The renderer's Problems panel can never populate from it.",
       "fields": {
         "log": "string"
       }
     },
     "build.skipped": {
+      "note": "Dead surface: this harness runs no build loop, so build.skipped is never emitted. Retained for wire compatibility with the VibeCode2 sidecar.",
       "fields": {
         "reason": "string"
       }
     },
     "stalled": {
+      "note": "Dead surface: never emitted. The repeated-failure guard refuses an identical failing call as a tool error instead of surfacing a stall.",
       "fields": {
         "repeatedSignature": "string"
       }
     },
     "iteration.cap_hit": {
+      "note": "Dead surface: never emitted. The harness imposes no iteration caps by policy; turns end on model stop, cancellation, or error.",
       "fields": {
         "cap": "int"
       }
     },
     "turn.finished": {
+      "note": "outcome is completed, cancelled, error, or max_tokens. max_tokens appears only when the model backend ends the turn with finish_reason length/max_tokens — the harness itself sets no token cap. max_turn_requests is dead surface: no iteration caps exist that could produce it.",
       "fields": {
         "reason": "string",
         "outcome?": "TurnOutcome"
@@ -644,6 +650,7 @@
       }
     },
     "hunk.recorded": {
+      "note": "Dead surface: never emitted. Hunk bookkeeping is internal to the editblock cascade; the VibeCode2 sidecar never emitted it either (see the note in the harness's write_file).",
       "fields": {
         "hunkId": "string",
         "path": "string"

@@ -57,7 +57,9 @@ renderer snapshots.
   PreToolUse deny/ask decisions with `updatedInput` rewriting (all Swift quirks preserved).
 - **MCP clients**: stdio JSON-RPC + Streamable HTTP + legacy SSE transports, per-turn pool,
   `server__tool` namespaced schemas and dispatch, 65,536-byte output budget with head+tail
-  elision, per-tool timeouts (30/120s), server validation (≤50, name rules).
+  elision, per-tool timeouts (30/120s), server validation (≤50, name rules), and the
+  Settings → MCP health probe (`workspace:mcp:probe`) that spawns a stdio server through the
+  harness client, runs initialize + tools/list and reports its tools, bounded to 6 s.
 - **50 built-in tools**: the full AgentCore catalog — core file/shell/git tools, the edit
   cascade, `task` (subagents with explore/plan/general-purpose toolsets), the memory trio
   (hybrid recall with Swift's exact scoring, extractive dream consolidation), network
@@ -99,16 +101,18 @@ cargo tauri build      # release binary, VibeCode3.app and DMG
 npm run verify         # native bundle assertions: no sidecar / no libswift
 ```
 
-- `cargo test --workspace`: **442 passing, 0 failed** (verified 2026-12-31 after live-model
-  qualification; includes 305+ harness unit tests incl. provider wire, journal, compaction,
-  hooks, edit cascade, MCP + OAuth, browser, cua, memory, subagents, skill gate, the cron
-  suite + plan-mode pair, 19 harness integration tests with real TCP/stdio mocks, 4 opt-in
-  **live-model** tests that skip without a local server, workspace + src-tauri suites, and
-  an env-gated qualification store-seed helper).
-- `npm run test:js`: **385 passing in 37 files** — VibeCode2's module suite (transcript,
+- `cargo test --workspace`: **518 passing, 0 failed** (recomputed 2026-12-31: 422 harness unit
+  tests incl. provider wire, journal, compaction, hooks, edit cascade, MCP + OAuth, browser,
+  cua, memory, subagents, skill gate, the cron suite + plan-mode pair; 37 harness integration
+  tests with real TCP/stdio mocks (14 session, 12 interruption, 5 subagents, 2 cua, plus 4
+  opt-in **live-model** tests that skip without a local server); 12 workspace unit + 1
+  env-gated qualification store-seed helper; 46 src-tauri shell tests incl. the MCP probe).
+- `npm run test:js`: **384 passing in 36 files** — VibeCode2's module suite (transcript,
   modes, permissions, composer, session/workspace, engine-bridge pure surface, projects,
-  protocol, design-system) ported to vitest; 23 sidecar/Electron-main/benchmark-only test
-  files excluded honestly (see the port commit for the one-line reasons).
+  protocol, design-system) ported to vitest; the node-only `mcp-probe` module test was
+  removed once the probe became a real Rust handler with its own src-tauri tests;
+  23 sidecar/Electron-main/benchmark-only test files excluded honestly (see the port
+  commit for the one-line reasons).
 - `npm run typecheck`: clean.
 - `npm run verify`: PASS — 3 files in `VibeCode3.app` (native Mach-O binary, `Info.plist`,
   `icon.icns`), **no sidecar/Swift artifacts**, no `libswift` linkage.
@@ -139,16 +143,16 @@ These return explicit errors/defaults in this build — they never pretend to wo
   extractive-only; custom markdown agents fall back to general-purpose), and the
   `hello` wire command (dead in an in-process harness; falls through to the explicit
   unknown-type error).
-- **Workspace/UI**: MCP task IPC (`mcp:task:*` — the TS mcp-tasks runner has no harness
-  counterpart; explicit error, evidence recorded in-code), `workspace:mcp:probe`
-  (explicit stub — the Settings surface can probe MCP servers through the engine but
-  the standalone probe handler is not implemented), synchronous `putSessionSync`
-  (async fallback is used), PDF text extraction when `pdftotext` is absent
-  (doc/rtf/html via macOS `textutil` works), code signing / notarization / updater.
-- **Protocol dead surface** (never emitted, documented): `build.passed/failed/skipped`,
-  `stalled`, `iteration.cap_hit`, `tool.updated`, `hunk.recorded` — the renderer keeps
-  handlers for all of these; the harness cannot produce them.
-- **Tests**: the JS module suite is ported (385 tests); still not covered: the
+- **Workspace/UI**: synchronous `putSessionSync` (async fallback is used), PDF text extraction
+  when `pdftotext` is absent (doc/rtf/html via macOS `textutil` works), code signing /
+  notarization / updater. MCP task IPC (`mcp:task:*`) and the Settings MCP health probe
+  (`workspace:mcp:probe`) are both ported (task runner with polling/TTL/progress events; probe
+  over the harness stdio client).
+- **Protocol dead surface** (never emitted, noted in `protocol/v0/protocol.json`): the
+  `build.passed/failed/skipped`, `stalled`, `iteration.cap_hit`, `tool.updated`, `hunk.recorded`
+  events, the `max_turn_requests` turn outcome, and the `hello` wire command — the renderer keeps
+  handlers for the events; the harness cannot produce them.
+- **Tests**: the JS module suite is ported (384 tests); still not covered: the
   Electron-main IPC tests (that layer is intentionally absent), sidecar-roundtrip
   (no sidecar exists), the live/benchmark suites, and the Seatbelt fence integration
   path (claimed, security-relevant, not yet driven by a sandboxed test).

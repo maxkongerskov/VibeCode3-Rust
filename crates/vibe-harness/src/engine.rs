@@ -2219,7 +2219,7 @@ fn apply_settings_patch(
     if let Some(hooks) = patch.hooks.as_ref() {
         if !hooks.is_empty() {
             return Err(
-                "Hooks are not yet available in the Rust harness port. Disable them to continue."
+                "Hooks in settings updates are not yet supported in this port; file-based hooks (<store>/engine/hooks.json) work. Disable the settings hooks to continue."
                     .into(),
             );
         }

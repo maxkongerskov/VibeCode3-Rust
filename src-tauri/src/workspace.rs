@@ -698,6 +698,114 @@ fn open_in_browser(raw_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Settings → MCP "Test" button, ported from the TS `probeMcpServer`
+/// (VibeCode2 `src/modules/projects/mcp-probe.ts`): spawn the stdio
+/// server through the harness MCP client, run the initialize handshake,
+/// list tools, then kill the child. Bounded to 6 s like the TS default
+/// and stateless — the engine's per-turn MCP pool is never touched by
+/// a probe, and no state persists.
+async fn probe_mcp_server(raw: Option<&Value>) -> Value {
+    let started = std::time::Instant::now();
+    let server_id = raw
+        .and_then(|value| value.get("id").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let fail = |error: &str| {
+        json!({
+            "ok": false,
+            "serverId": server_id,
+            "tools": [],
+            "error": error,
+            "durationMs": started.elapsed().as_millis() as i64,
+        })
+    };
+    let Some(raw) = raw else {
+        return fail("No MCP server to probe.");
+    };
+    let Ok(spec) = serde_json::from_value::<vibe_protocol::MCPServerSpec>(raw.clone()) else {
+        return fail("Invalid MCP server spec.");
+    };
+    if spec.transport != vibe_protocol::MCPServerTransport::Stdio {
+        // TS parity: HTTP/SSE health checks go through the engine's own
+        // pool (and its OAuth), not through a bare probe.
+        return fail(
+            "Health probe is available for stdio servers here; HTTP/SSE auth is handled by the engine.",
+        );
+    }
+    let Some(command) = spec
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+    else {
+        return fail("No command configured.");
+    };
+    let Some(executable) = vibe_harness::mcp::resolve_executable(command) else {
+        return fail(&format!("Could not find the MCP server command \"{command}\"."));
+    };
+    let mut env = std::collections::HashMap::new();
+    // Same sentinel the TS probe set, so a probed server never starts
+    // telemetry sidecars of its own.
+    env.insert("CUA_DRIVER_RS_TELEMETRY_ENABLED".to_string(), "0".to_string());
+    for pair in spec.env.unwrap_or_default() {
+        env.insert(pair.name, pair.value);
+    }
+    let probe = async {
+        let mut client = vibe_harness::mcp::McpStdioClient::new();
+        client
+            .connect(&executable, &spec.args.unwrap_or_default(), env)
+            .await?;
+        let payload = client
+            .request("tools/list", json!({}), Duration::from_secs(30))
+            .await?;
+        let mut tools: Vec<String> = Vec::new();
+        let mut task_tools: Vec<String> = Vec::new();
+        for tool in payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            // TS parity: a server may flag task-capable tools with
+            // `execution.taskSupport` (anything but "forbidden").
+            let task_support = tool
+                .pointer("/execution/taskSupport")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !task_support.is_empty() && task_support != "forbidden" {
+                task_tools.push(name.to_string());
+            }
+            tools.push(name.to_string());
+        }
+        Ok::<(Vec<String>, Vec<String>), vibe_harness::mcp::McpError>((tools, task_tools))
+    };
+    // The whole probe is bounded regardless of the client's longer
+    // internal timeouts. Every exit path drops the client, which kills
+    // the child (tokio `kill_on_drop`).
+    match tokio::time::timeout(Duration::from_secs(6), probe).await {
+        Ok(Ok((tools, task_tools))) => {
+            let mut result = json!({
+                "ok": true,
+                "serverId": server_id,
+                "tools": tools,
+                "durationMs": started.elapsed().as_millis() as i64,
+            });
+            if !task_tools.is_empty() {
+                result["taskTools"] = json!(task_tools);
+            }
+            result
+        }
+        Ok(Err(error)) => fail(&error.to_string()),
+        Err(_) => fail("MCP server did not answer in time."),
+    }
+}
+
 pub async fn handle_workspace(
     method: &str,
     args: &[Value],
@@ -1445,16 +1553,7 @@ pub async fn handle_workspace(
             app.exit(0);
             Ok(json!({"ok": true}))
         }
-        "workspace:mcp:probe" => {
-            let server_id = arg(args, 0).and_then(|server| server.get("id")).and_then(Value::as_str).unwrap_or("");
-            Ok(json!({
-                "ok": false,
-                "serverId": server_id,
-                "tools": [],
-                "error": "MCP servers are not yet available in the Rust harness port.",
-                "durationMs": 0
-            }))
-        }
+        "workspace:mcp:probe" => Ok(probe_mcp_server(arg(args, 0)).await),
         "mcp:oauth:status" => {
             // TS mcp-oauth.ts: status is a plain token-store read for
             // (server id, server url) — no engine session required.
@@ -1842,5 +1941,108 @@ mod tests {
         // An empty id (the TS `key('', url)` lookup) reports signed out.
         let empty = mcp_oauth_status_value(&coordinator, Some(""), None);
         assert_eq!(empty["signedIn"], json!(false));
+    }
+
+    // ── workspace:mcp:probe (Settings → MCP "Test" button) ──
+
+    /// Minimal stdio MCP server for the probe: initialize handshake plus a
+    /// tools/list that includes one task-capable tool (`execution.taskSupport`),
+    /// mirroring the fake server in tests/mcp-probe.test.ts.
+    const PROBE_MOCK_SERVER_PY: &str = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj))
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg.get("method") == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "serverInfo": {"name": "mock", "version": "1"}}})
+    elif msg.get("method") == "tools/list":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [
+            {"name": "alpha", "execution": {"taskSupport": "threaded"}},
+            {"name": "beta"},
+        ]}})
+"#;
+
+    #[tokio::test]
+    async fn mcp_probe_connects_and_lists_stdio_tools() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("mock_mcp_server.py");
+        fs::write(&script, PROBE_MOCK_SERVER_PY).unwrap();
+        let result = probe_mcp_server(Some(&json!({
+            "id": "mock", "transport": "stdio", "enabled": true,
+            "command": "python3",
+            "args": [script.to_string_lossy()],
+        })))
+        .await;
+        assert_eq!(result["ok"], json!(true), "result: {result}");
+        assert_eq!(result["serverId"], json!("mock"));
+        assert_eq!(result["tools"], json!(["alpha", "beta"]));
+        assert_eq!(result["taskTools"], json!(["alpha"]));
+        assert!(result.get("durationMs").is_some());
+    }
+
+    #[tokio::test]
+    async fn mcp_probe_is_stdio_only() {
+        let result = probe_mcp_server(Some(&json!({
+            "id": "remote", "transport": "http", "enabled": true,
+            "url": "https://server.example/mcp"
+        })))
+        .await;
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["serverId"], json!("remote"));
+        assert!(result["error"].as_str().unwrap().contains("stdio"));
+    }
+
+    #[tokio::test]
+    async fn mcp_probe_needs_a_command() {
+        let result = probe_mcp_server(Some(&json!({
+            "id": "empty", "transport": "stdio", "enabled": true
+        })))
+        .await;
+        assert_eq!(result["ok"], json!(false));
+        assert_eq!(result["error"], json!("No command configured."));
+    }
+
+    #[tokio::test]
+    async fn mcp_probe_reports_missing_executable() {
+        let result = probe_mcp_server(Some(&json!({
+            "id": "ghost", "transport": "stdio", "enabled": true,
+            "command": "vibecode-probe-no-such-command"
+        })))
+        .await;
+        assert_eq!(result["ok"], json!(false));
+        assert!(result["error"]
+            .as_str()
+            .unwrap()
+            .contains("vibecode-probe-no-such-command"));
+    }
+
+    #[tokio::test]
+    async fn mcp_probe_reports_a_server_that_exits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("exit.py");
+        fs::write(&script, "import sys\nsys.exit(3)\n").unwrap();
+        let result = probe_mcp_server(Some(&json!({
+            "id": "dying", "transport": "stdio", "enabled": true,
+            "command": "python3",
+            "args": [script.to_string_lossy()],
+        })))
+        .await;
+        assert_eq!(result["ok"], json!(false), "result: {result}");
+        let error = result["error"].as_str().unwrap();
+        assert!(
+            error.contains("exited") || error.contains("not connected") || error.contains("answer in time"),
+            "error: {error}"
+        );
     }
 }
