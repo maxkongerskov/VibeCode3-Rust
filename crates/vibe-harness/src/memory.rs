@@ -2635,4 +2635,132 @@ mod tests {
         assert!(result.extras.is_empty());
         assert_eq!(result.content, "file body");
     }
+
+    // ── W10: memory silent-degradation edges ──
+
+    #[test]
+    fn dream_consolidates_text_that_mentions_the_no_reply_sentinel() {
+        let (backend, _root) = make_backend("no-reply");
+        // A real decision line that merely *contains* the NO_REPLY token
+        // (e.g. the user discussed the sentinel itself). The sentinel is
+        // an exact return value of extractive_consolidate, not a marker
+        // that may appear as a substring — a substring match dropped a
+        // real consolidation.
+        backend
+            .write_session_log(
+                "s",
+                "- **user:** We decided to handle the NO_REPLY sentinel by exact match only.",
+            )
+            .unwrap();
+        let ran = backend.dream_if_needed_with(1, 0.0).unwrap();
+        assert!(
+            ran.did_run,
+            "a real decision must consolidate even when the text mentions NO_REPLY: {}",
+            ran.dream_reason
+        );
+        let mem = backend
+            .storage
+            .read_memory(MemoryScope::Workspace)
+            .unwrap_or_default();
+        assert!(
+            mem.contains("NO_REPLY"),
+            "the consolidated decision must land in MEMORY.md: {}",
+            mem.chars().take(300).collect::<String>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dream_reports_failed_session_log_deletion_instead_of_silently_duping() {
+        use std::os::unix::fs::PermissionsExt;
+        let (backend, _root) = make_backend("delete-fail");
+        backend
+            .write_session_log(
+                "s",
+                "Decision: use worktrees for agent edits to protect main.",
+            )
+            .unwrap();
+        let sessions_dir = backend.storage.sessions_dir();
+        fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = backend.dream_if_needed_with(1, 0.0);
+        // Restore the directory before any assertion can fail so the
+        // tempdir cleanup is able to remove it either way.
+        fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = result.expect_err("a failed log deletion must surface, not silently duplicate the next dream");
+        assert!(
+            error.to_string().contains("session log"),
+            "the error must name what could not be deleted: {error}"
+        );
+        // The consolidated memory DID append (append runs before deletion),
+        // but the error is visible — that is the honest outcome.
+        assert!(backend
+            .storage
+            .read_memory(MemoryScope::Workspace)
+            .is_some());
+    }
+
+    #[test]
+    fn remember_reports_index_persist_failures() {
+        let (backend, _root) = make_backend("persist-fail");
+        // Break exactly the index write: index.jsonl becomes a directory,
+        // so tmp+rename cannot land. The MEMORY.md append succeeds first —
+        // the failure that must surface is the dropped index persistence.
+        fs::create_dir_all(backend.storage.index_file()).unwrap();
+        let error = backend
+            .remember("Decision: use worktrees for agent edits.")
+            .expect_err("an index persist failure must not be silently dropped");
+        assert!(
+            error.to_string().contains("memory index"),
+            "the error must say what failed to persist: {error}"
+        );
+        assert!(
+            backend
+                .storage
+                .read_memory(MemoryScope::Workspace)
+                .is_some(),
+            "the primary MEMORY.md write did succeed; only the index persist failed"
+        );
+    }
+
+    #[test]
+    fn remember_with_rationale_surfaces_decisions_export_failure() {
+        let workspace = tempfile::tempdir().unwrap();
+        let env = harness(workspace.path());
+        // `rationale` present but no `decision`: the DECISIONS.md export
+        // cannot run — the ack used to claim clean success while the
+        // export failure was silently swallowed.
+        let outcome = tool_memory(
+            &env.runtime,
+            &json!({
+                "action": "remember",
+                "text": "Always isolate agent edits in a git worktree.",
+                "rationale": "protects main"
+            }),
+        );
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("Remembered in workspace memory"));
+        assert!(
+            outcome.content.contains("DECISIONS.md"),
+            "the ack must disclose the failed export: {}",
+            outcome.content
+        );
+
+        // With a decision present both writes succeed — no warning.
+        let clean = tool_memory(
+            &env.runtime,
+            &json!({
+                "action": "remember",
+                "text": "Prefer patches over rewrites.",
+                "decision": "Prefer patches over rewrites.",
+                "rationale": "smaller diffs"
+            }),
+        );
+        assert!(!clean.is_error, "{}", clean.content);
+        assert!(
+            !clean.content.contains("DECISIONS.md"),
+            "a clean export must not add a warning: {}",
+            clean.content
+        );
+        assert!(workspace.path().join("DECISIONS.md").exists());
+    }
 }

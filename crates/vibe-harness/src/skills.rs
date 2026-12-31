@@ -686,6 +686,141 @@ mod tests {
         let legacy = skills.iter().find(|s| s.name == "cua-driver").unwrap();
         assert_eq!(legacy.body, "Legacy body.\n");
     }
+
+    // ── T15: atomic, locked SKILL.md toggles ──
+
+    #[test]
+    fn set_model_invocable_refuses_unterminated_frontmatter_and_preserves_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let skill_dir = temp.path().join("torn");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        // A file whose frontmatter opens with `---` but never closes it:
+        // rewriting it used to wrap the whole text under a *second*
+        // frontmatter block — a mangled user file. The toggle must refuse
+        // and leave the file byte-identical instead.
+        let torn = "---\nname: torn\ndescription: never closed\nbody without the closing delimiter\n";
+        fs::write(&skill_md, torn).unwrap();
+        let error = set_model_invocable(&skill_md, false).unwrap_err();
+        assert!(
+            error.contains("closing"),
+            "the refusal must name the problem: {error}"
+        );
+        assert!(
+            error.contains(skill_md.display().to_string().as_str()),
+            "the refusal must name the file: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&skill_md).unwrap(),
+            torn,
+            "a refused toggle must leave the file untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_model_invocable_waits_for_the_cross_process_toggle_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Hold the toggle lock exactly the way a concurrent VibeCode
+        // process (another session toggling a skill in the same project)
+        // would: flock on the lock file beside SKILL.md.
+        fn lock_path_for(skill_md: &Path) -> PathBuf {
+            let mut name = skill_md
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            name.insert(0, '.');
+            name.push_str(".lock");
+            skill_md.with_file_name(name)
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let skill_dir = temp.path().join("locked");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        fs::write(
+            &skill_md,
+            "---\nname: locked\ndescription: Lock demo\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let lock = {
+            use std::os::unix::io::AsRawFd;
+            let lock = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path_for(&skill_md))
+                .expect("open the toggle lock file");
+            let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+            assert_eq!(rc, 0, "test must hold the toggle lock");
+            lock
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let toggle_path = skill_md.clone();
+        let handle = std::thread::spawn(move || {
+            set_model_invocable(&toggle_path, false).expect("toggle succeeds once the lock frees");
+            tx.send(()).expect("report toggle completion");
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the toggle must block while another process holds the lock"
+        );
+        drop(lock);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the toggle completes after the lock is released");
+        handle.join().unwrap();
+        let text = fs::read_to_string(&skill_md).unwrap();
+        assert!(
+            text.contains("disable-model-invocation: true"),
+            "the blocked toggle applied after the lock freed: {text}"
+        );
+        // The atomic write leaves no temp-file residue in the skill dir.
+        let leftovers: Vec<_> = fs::read_dir(&skill_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name != "SKILL.md" && !name.starts_with(".SKILL.md"))
+            .collect();
+        assert!(leftovers.is_empty(), "no tmp residue: {leftovers:?}");
+    }
+
+    // ── W10: the model-facing index must not silently truncate ──
+
+    #[test]
+    fn index_block_states_when_invocable_skills_were_truncated() {
+        let skill = |name: &str| DiscoveredSkill {
+            name: name.to_string(),
+            description: format!("Skill {name}"),
+            body: String::new(),
+            file_path: PathBuf::new(),
+            scope: SkillScope::Project,
+            model_invocable: true,
+            managed: true,
+            allowed_tools: Vec::new(),
+        };
+        let skills: Vec<DiscoveredSkill> = (0..45)
+            .map(|index| skill(&format!("skill-{index:02}")))
+            .collect();
+        let block = index_block(&skills, false).expect("index block exists");
+        let listed = block.lines().filter(|line| line.starts_with("- `skill-")).count();
+        assert_eq!(listed, 40, "the cap itself is unchanged: {block}");
+        assert!(
+            block.contains("45"),
+            "the block must state the real invocable count: {block}"
+        );
+        assert!(
+            block.contains("omitted"),
+            "the block must say entries were omitted: {block}"
+        );
+        // Below the cap nothing is omitted and the notice must not appear.
+        let small = index_block(&skills[..39], false).expect("index block exists");
+        assert!(!small.contains("omitted"), "no truncation notice below the cap");
+    }
 }
 
 /// Persist a skill's model-invocation switch in its SKILL.md frontmatter.
