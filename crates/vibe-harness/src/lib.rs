@@ -9,6 +9,7 @@ pub mod checkpoints;
 pub mod compaction;
 pub mod conversation;
 pub mod engine;
+pub mod hooks;
 pub mod interaction;
 pub mod jobs;
 pub mod journal;
