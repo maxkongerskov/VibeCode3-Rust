@@ -65,6 +65,9 @@ pub struct JobSnapshot {
     pub exit_code: Option<i64>,
     pub started_at_ms: u64,
     pub finished_at_ms: Option<u64>,
+    /// Owning conversation (Swift `BackgroundJobSnapshot.conversationID`);
+    /// tagged by the spawning tool from the runtime's conversation id.
+    pub conversation_id: Option<String>,
 }
 
 impl JobSnapshot {
@@ -79,6 +82,7 @@ impl JobSnapshot {
             "exitCode": self.exit_code,
             "startedAt": iso8601(self.started_at_ms),
             "finishedAt": self.finished_at_ms.map(iso8601),
+            "conversationId": self.conversation_id,
         })
     }
 }
@@ -101,6 +105,19 @@ struct Job {
     live_output: Arc<Mutex<String>>,
     child: Option<Child>,
     cancel_requested: Arc<Mutex<bool>>,
+}
+
+/// Live view of a job: running jobs expose their partial output.
+fn live_snapshot(job: &Job) -> JobSnapshot {
+    let mut snapshot = job.snapshot.clone();
+    if snapshot.status == JobStatus::Running {
+        if let Ok(live) = job.live_output.lock() {
+            if !live.is_empty() {
+                snapshot.output = live.clone();
+            }
+        }
+    }
+    snapshot
 }
 
 #[derive(Default)]
@@ -171,6 +188,7 @@ impl BackgroundJobs {
                         exit_code: None,
                         started_at_ms: started,
                         finished_at_ms: None,
+                        conversation_id: None,
                     },
                     live_output: Arc::clone(&live_output),
                     child: Some(child),
@@ -312,6 +330,7 @@ impl BackgroundJobs {
                         exit_code: None,
                         started_at_ms: started,
                         finished_at_ms: None,
+                        conversation_id: None,
                     },
                     live_output: Arc::clone(&live_output),
                     child: Some(child),
@@ -419,6 +438,7 @@ impl BackgroundJobs {
                     exit_code: None,
                     started_at_ms: now_ms(),
                     finished_at_ms: None,
+                    conversation_id: None,
                 },
                 live_output: Arc::new(Mutex::new(String::new())),
                 child: None,
@@ -490,6 +510,34 @@ impl BackgroundJobs {
             .collect();
         out.sort_by(|a, b| a["startedAt"].as_str().cmp(&b["startedAt"].as_str()));
         out
+    }
+
+    /// Raw snapshots (live output merged for running jobs), oldest first —
+    /// the read side for the `monitor_jobs` formatter.
+    pub fn list_snapshots(&self) -> Vec<JobSnapshot> {
+        let Ok(jobs) = self.jobs.lock() else { return Vec::new() };
+        let mut out: Vec<JobSnapshot> = jobs.values().map(live_snapshot).collect();
+        out.sort_by_key(|snapshot| snapshot.started_at_ms);
+        out
+    }
+
+    /// Snapshots tagged with a conversation id (Swift
+    /// `BackgroundJobManager.list(conversationID:)`).
+    pub fn list_snapshots_for_conversation(&self, conversation_id: &str) -> Vec<JobSnapshot> {
+        self.list_snapshots()
+            .into_iter()
+            .filter(|snapshot| snapshot.conversation_id.as_deref() == Some(conversation_id))
+            .collect()
+    }
+
+    /// Tag a job with the conversation that spawned it (the spawning tool
+    /// calls this right after adopt/register, before the job can finish).
+    pub fn tag_conversation(&self, id: &str, conversation_id: &str) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(job) = jobs.get_mut(id) {
+                job.snapshot.conversation_id = Some(conversation_id.to_string());
+            }
+        }
     }
 
     /// Wait for one job to settle, returning partial output on timeout.

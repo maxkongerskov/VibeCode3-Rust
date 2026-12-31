@@ -38,6 +38,19 @@ pub(crate) fn prefer_gh_denial_for_shell_command(command: &str) -> Option<&'stat
     Some(PREFER_GH_MESSAGE)
 }
 
+/// fetch_url of the REST PR/compare endpoints — same guidance (Swift
+/// `GitHubPRStatusPolicy.preferGhDenial(forFetchURL:)`).
+pub(crate) fn prefer_gh_denial_for_fetch_url(url: &str) -> Option<&'static str> {
+    let u = url.to_ascii_lowercase();
+    if !hits_github_api(&u) {
+        return None;
+    }
+    if !is_pr_or_compare_path(&u) {
+        return None;
+    }
+    Some(PREFER_GH_MESSAGE)
+}
+
 /// True when a shell command's output should be scanned for merged-ness and
 /// decorated: `gh` clients, api.github.com hits, or any github.com mention.
 pub(crate) fn should_annotate_shell_command(command: &str) -> bool {

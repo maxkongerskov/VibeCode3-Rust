@@ -18,8 +18,10 @@ pub mod git_tools;
 pub mod hooks;
 pub mod interaction;
 pub mod jobhistory;
+pub mod jobmonitor;
 pub mod jobs;
 pub mod journal;
+pub mod mailbox;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod memory;
@@ -28,11 +30,14 @@ pub mod permissions;
 pub mod pr_policy;
 pub mod project_diagnostics;
 pub mod prompt;
+pub mod session_context;
 pub mod skillgate;
 pub mod skills;
 pub mod subagents;
 pub mod thinking;
 pub mod tools;
+pub mod webfetch;
+pub mod websearch;
 
 pub use engine::{
     EngineError, EngineExitInfo, EventSink, HarnessSession, NoopEventSink, SessionOptions
