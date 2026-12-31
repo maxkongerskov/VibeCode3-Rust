@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -25,6 +26,7 @@ use vibe_workspace::store::{
     parse_conversation, parse_session_record, parse_settings, now_ms, project_id_for,
     ConversationFile, ProjectRecord, SessionRecord, WorkspaceStore,
 };
+use vibe_workspace::automations::{automation_due, sanitize_automations};
 use vibe_workspace::worktree::{
     create_worktree, discard_worktree, inspect_project, merge_worktree, review_worktree,
     revert_worktree_file, worktree_branch, worktree_dir, WorktreeHandle,
@@ -992,13 +994,13 @@ pub async fn handle_workspace(
         }
         "workspace:automations:list" => Ok(Value::Array(store.read_automations())),
         "workspace:automations:save" => {
-            let Some(tasks) = arg(args, 0).and_then(Value::as_array) else {
+            let Some(raw) = arg(args, 0) else {
                 return Ok(json!(false));
             };
-            if tasks.len() > 200 || tasks.iter().any(|task| !task.is_object()) {
+            let Some(tasks) = sanitize_automations(raw) else {
                 return Ok(json!(false));
-            }
-            Ok(json!(store.write_automations(tasks).is_ok()))
+            };
+            Ok(json!(store.write_automations(&tasks).is_ok()))
         }
         "workspace:automations:run-now" => {
             let Some(id) = arg_str(args, 0).map(str::trim).filter(|id| !id.is_empty()) else {
@@ -1164,5 +1166,32 @@ pub async fn handle_workspace(
         })),
         "remote:reply" | "remote:event" | "remote:control-reply" => Ok(json!(false)),
         other => Err(format!("Unsupported workspace method: {other}")),
+    }
+}
+
+/// Background scheduler: every 10 seconds, check each stored automation with
+/// the same `automationDue` rules the Electron main process used and dispatch
+/// the due ones exactly like `workspace:automations:run-now` does.
+pub async fn run_automation_scheduler(state: Arc<AppState>, app: AppHandle) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        let state: &AppState = &state;
+        let due_ids: Vec<String> = {
+            let tasks = state.store.read_automations();
+            let now = vibe_workspace::now_ms();
+            tasks
+                .iter()
+                .filter(|task| {
+                    task.get("enabled").and_then(Value::as_bool) == Some(true)
+                        && automation_due(task, now)
+                })
+                .filter_map(|task| task.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        for id in due_ids {
+            let _ = dispatch_automation(state, &app, &id);
+        }
     }
 }

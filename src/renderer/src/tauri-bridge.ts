@@ -86,6 +86,10 @@ function createWorkspace(): WorkspaceBridge {
     moveSession: (sessionId: string, projectId: string) => call('workspace:session:move', [sessionId, projectId]),
     putSession: (record: unknown, conversation?: unknown) =>
       call('workspace:session:put', [{ record, conversation }]),
+    // Tauri IPC is async-only, so putSessionSync is deliberately absent: the
+    // renderer's flushSync falls back to the async putSession path, which the
+    // workspace controller already reports honestly (saveError on failure).
+    // Never fake a synchronous boolean over an async transport.
     deleteSession: (id: string) => call('workspace:session:delete', [id]),
     getConversation: (id: string) => call('workspace:conversation:get', [id]),
     copyConversation: (fromId: string, toId: string) => call('workspace:session:copy', [fromId, toId]),

@@ -60,14 +60,22 @@ pub fn run() {
             let store_dir = resolve_store_dir(app.handle());
             let _ = fs::create_dir_all(&store_dir);
             let store = Arc::new(WorkspaceStore::new(store_dir.clone()));
-            let state = AppState {
+            let state = Arc::new(AppState {
                 store,
                 pool: Arc::new(Mutex::new(EnginePool::new(6))),
                 http: reqwest::Client::builder()
                     .connect_timeout(std::time::Duration::from_secs(15))
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new()),
-            };
+            });
+            // Scheduler shares the same managed state; it ticks until the app exits.
+            {
+                let scheduler_state = Arc::clone(&state);
+                let app_handle = app.handle().clone();
+                tokio::spawn(async move {
+                    workspace::run_automation_scheduler(scheduler_state, app_handle).await;
+                });
+            }
             app.manage(state);
             Ok(())
         })

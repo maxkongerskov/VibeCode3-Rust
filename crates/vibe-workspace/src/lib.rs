@@ -1,6 +1,7 @@
 //! VibeCode3 workspace persistence and git worktree operations.
 
 pub mod project;
+pub mod automations;
 pub mod store;
 pub mod worktree;
 
@@ -15,3 +16,4 @@ pub use worktree::{
     worktree_dir, worktree_slug, ProjectInspection, WorktreeActionResult, WorktreeFileChange,
     WorktreeHandle, WorktreeReview,
 };
+pub use automations::{automation_due, sanitize_automations};
