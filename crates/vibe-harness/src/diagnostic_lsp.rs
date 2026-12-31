@@ -655,6 +655,7 @@ async fn allow_diagnostics(
                             detail: "VibeCode3 — post-edit language server",
                             project_root: &runtime.project_root,
                             worktree_root,
+                            permission_request_already_evaluated: false,
                         },
                     )
                     .await,

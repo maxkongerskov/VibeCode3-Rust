@@ -520,6 +520,7 @@ impl HarnessSession {
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
+    }
 
     /// The session's interaction desk (Swift `SessionBrowserDriver.desk`):
     /// the shell's browser driver walks the same approval flow as shell
