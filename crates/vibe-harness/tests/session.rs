@@ -10,7 +10,8 @@ use tokio::time::{timeout, Duration};
 use vibe_harness::engine::{EngineError, EventSink, HarnessSession, SessionOptions};
 use vibe_harness::NoopEventSink;
 use vibe_protocol::{
-    BackendConfig, BackendKind, EventMessage, ExecutionMode, ModelSpec, TurnOutcome,
+    BackendConfig, BackendKind, EventMessage, ExecutionMode, MCPServerSpec, MCPServerTransport,
+    ModelSpec, TurnOutcome,
 };
 
 struct ChannelSink(mpsc::UnboundedSender<EventMessage>);
@@ -911,3 +912,154 @@ async fn memory_recall_injects_only_when_enabled_via_settings_patch() {
     );
     server.stop();
 }
+
+/// Minimal stdio MCP mock for the session-holder test: answers
+/// initialize / tools/list / tools/call and appends one line to the
+/// counter file on every `initialize`, so the test can prove the pool
+/// is shared across turns instead of re-spawned per turn.
+const MCP_HOLDER_MOCK_PY: &str = r#"
+import json, sys
+COUNT_FILE = sys.argv[1]
+def send(obj):
+    sys.stdout.write(json.dumps(obj))
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    mid = msg["id"]
+    method = msg.get("method")
+    if method == "initialize":
+        with open(COUNT_FILE, "a") as f:
+            f.write("init\n")
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "serverInfo": {"name": "mock", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "echo", "description": "Echo text",
+             "inputSchema": {"type": "object",
+                             "properties": {"text": {"type": "string"}},
+                             "required": ["text"]}}]}})
+    elif method == "tools/call":
+        text = msg.get("params", {}).get("arguments", {}).get("text", "")
+        send({"jsonrpc": "2.0", "id": mid,
+              "result": {"content": [{"type": "text", "text": "echo: " + text}]}})
+    else:
+        send({"jsonrpc": "2.0", "id": mid,
+              "error": {"code": -32601, "message": "Method not found"}})
+"#;
+
+fn mcp_tool_call_sse(call_id: &str, text: &str) -> Vec<String> {
+    vec![
+        sse(json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": call_id, "type": "function",
+             "function": {"name": "mock__echo", "arguments": json!({"text": text}).to_string()}}
+        ]}}]})),
+        sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+        "data: [DONE]\n\n".into(),
+    ]
+}
+
+#[tokio::test]
+async fn mcp_pool_is_shared_across_turns_via_session_holder() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let script = temp.path().join("mcp_holder_mock.py");
+    std::fs::write(&script, MCP_HOLDER_MOCK_PY).unwrap();
+    let counter = temp.path().join("mock_inits.txt");
+
+    let responses = vec![
+        mcp_tool_call_sse("call_1", "turn one"),
+        text_response("One done."),
+        mcp_tool_call_sse("call_2", "turn two"),
+        text_response("Two done."),
+    ];
+    let server = MockServer::start(responses).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = HarnessSession::new(SessionOptions {
+        session_id: "s-mcp".into(),
+        project_root: workspace.clone(),
+        main_checkout: None,
+        backend: backend(&server.base_url),
+        model: model(),
+        permission: ExecutionMode::Full,
+        effort: None,
+        rules: Vec::new(),
+        engine: vibe_protocol::EngineSettings {
+            tools: None,
+            hooks: None,
+            skills: None,
+            mcp: Some(vec![MCPServerSpec {
+                id: "mock".into(),
+                transport: MCPServerTransport::Stdio,
+                command: Some("python3".into()),
+                args: Some(vec![
+                    script.to_string_lossy().to_string(),
+                    counter.to_string_lossy().to_string(),
+                ]),
+                url: None,
+                env: None,
+                enabled: true,
+            }]),
+            memory: None,
+            browser: None,
+            computer_use: None,
+        },
+        history: None,
+        store_dir: store.to_path_buf(),
+        sandbox: false,
+        sink: Arc::new(ChannelSink(tx)),
+        client: None,
+    })
+    .unwrap();
+
+    // Turn 1: the model calls the namespaced MCP tool.
+    session
+        .start_turn("Call the echo tool".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(event,
+            EventMessage::ToolResult { result, .. }
+                if !result.is_error && result.content.contains("echo: turn one"))),
+        "turn one must execute the MCP tool: {events:?}"
+    );
+
+    // Turn 2: same config — the session holder must reuse the pool.
+    session
+        .start_turn("Call it again".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(event,
+            EventMessage::ToolResult { result, .. }
+                if !result.is_error && result.content.contains("echo: turn two"))),
+        "turn two must execute the MCP tool: {events:?}"
+    );
+
+    // The pool was acquired from MCPSessionHolder: exactly ONE
+    // initialize handshake across both turns (a fresh pool per turn
+    // would have produced two).
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap(),
+        "init\n",
+        "the stdio server must be spawned once and shared across turns"
+    );
+
+    // The OAuth hooks are exposed for the Tauri shell (store rooted in
+    // this session's engine dir).
+    assert_eq!(
+        session.mcp_oauth().token_store().path(),
+        store.join("engine").join("mcp_credentials.json")
+    );
+    session.close();
+    server.stop();
+}
+}
+
