@@ -248,15 +248,18 @@ against the code at HEAD):
 - **Tests**: the JS module suite carries the 98 dead-path tests described above (kept as the
   reference-implementation mirror, flagged for quarantine); the Electron-main and
   sidecar-roundtrip suites are intentionally absent (those processes don't exist); the
-  live/benchmark suites were not ported; the tauri-bridge seam itself (196 lines) has no
-  direct test (JS fake-bridge suites pin the contracts on either side of it).
-- **Open audit findings**: the harness audit's remaining items — T3 (PreToolUse
-  `updatedInput` is applied after authorization; Swift re-authorizes the rewritten input),
-  T5–T16, W1–W11 — and the shell audit's F3, F5–F11, F13–F16 are open with line-cited
-  chains and fix lists in `docs/evidence/audit-harness.md` and `docs/evidence/audit-shell.md`.
-  Fixed at HEAD: T1 (SafeBash wrapper peeling), T2 (seatbelt store lockdown), T4 (MCP risk
-  scope), F1 (worktree branch prefix), F2 (ACP journal atomic writes), F4 (store mutation
-  lock).
+  tauri-bridge seam itself (196 lines) has no direct test (JS fake-bridge suites pin the
+  contracts on either side of it). The performance/benchmark story is covered natively by
+  `vibe-bench` ([docs/benchmarks/performance.md](./docs/benchmarks/performance.md)); the
+  Seatbelt fence integration path is driven by sandboxed tests in
+  `crates/vibe-harness/tests/safety.rs`.
+- **Open audit findings**: the harness audit's remaining items — T7, T10–T16, W1–W11 —
+  and the shell audit's F3, F5–F11, F13–F16 are open with line-cited chains and fix lists
+  in `docs/evidence/audit-harness.md` and `docs/evidence/audit-shell.md`.
+  Fixed at HEAD: T1 (SafeBash wrapper peeling), T2 (seatbelt store lockdown), T3 (hook
+  `updatedInput` re-authorization), T4 (MCP risk scope), T5 (documented + test-pinned),
+  T6 (turnId path validation), T8 (memory read confinement), T9 (journal poisoning),
+  F1 (worktree branch prefix), F2 (ACP journal atomic writes), F4 (store mutation lock).
 
 See [docs/evidence/INDEX.md](./docs/evidence/INDEX.md) for the claim-to-evidence map, and
 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for boundaries, invariants, capability status,
@@ -269,6 +272,7 @@ notarization + a live hosted update swap honestly NOT RUN).
 ```bash
 npm install
 npm run check            # protocol + typecheck + Rust tests + JS tests
+npm run bench            # performance suite (loopback-mocked, no real model)
 npm run web:build        # renderer bundle only
 npm run dev              # cargo tauri dev (Rust + Vite dev server)
 npm run build            # .app + .dmg (+ signed updater artifact with a minisign key)

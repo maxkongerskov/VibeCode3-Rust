@@ -20,6 +20,7 @@
     "protocol:gen": "node scripts/codegen-protocol.mjs",
     "protocol:check": "node scripts/codegen-protocol.mjs --check",
     "rust:test": "cargo test --workspace",
+    "bench": "cargo run --release -p vibe-bench -- --out-dir docs/benchmarks",
     "verify": "node scripts/verify-bundle.mjs",
     "publish:update": "node scripts/publish-update.mjs",
     "test:js": "vitest run",

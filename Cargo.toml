@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/vibe-protocol", "crates/vibe-harness", "crates/vibe-workspace", "src-tauri"]
+members = [
+  "crates/vibe-protocol",
+  "crates/vibe-harness",
+  "crates/vibe-workspace",
+  "crates/vibe-bench",
+  "src-tauri",
+]
 resolver = "2"
 
 [workspace.package]
