@@ -1,0 +1,12 @@
+{
+  "$schema": "vibe3-evidence-provenance/1",
+  "file": "ollama-turn1-complete.png",
+  "captureDate": "2026-12-31",
+  "commit": "fa12003ee24a333153a4db5d5373a5918943d0f2",
+  "builtAt": "packaged build of port/qualification after the two launch-blocker fixes (7e25288, 51fa448); npm run verify PASS recorded in ollama.md",
+  "binarySha256": "not recorded at capture time",
+  "builtInToolCatalog": 50,
+  "status": "current for the live-model qualification claims (see ollama.md)",
+  "scenario": "turn 1 finished \u2014 exact requested reply text shown, context meter updated",
+  "captureMethod": "screenshot of the packaged app window during the live Ollama run (method not recorded at capture time)"
+}

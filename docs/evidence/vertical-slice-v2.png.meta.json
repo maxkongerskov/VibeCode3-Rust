@@ -1,0 +1,18 @@
+{
+  "$schema": "vibe3-evidence-provenance/1",
+  "file": "vertical-slice-v2.png",
+  "captureDate": "2026-12-31",
+  "builtAt": "cargo tauri build at the stamped commit (clean tree); npm run verify PASS",
+  "builtInToolCatalog": 52,
+  "toolsOfferedOnWire": 47,
+  "rustTests": "513 passed / 0 failed \u2014 cargo test --workspace at 3909988 (15 suites; includes 4 env-gated live-qualification tests and 1 store-seed helper that skip-fast without a local server)",
+  "jsTests": "385 passed (37 files) \u2014 npm run test:js at 3909988",
+  "capturedAt": "2026-12-31T10:14:59+01:00",
+  "commit": "3909988a99d93c862482c32c074c08c82e4d7180",
+  "binarySha256": "9cd41df8ab06795e1290daf0a0d9badb5ebcb16424fe2c9a77d866d17674983e",
+  "status": "current",
+  "scenario": "GUI-created chat in the seeded evidence-slice project: \u2318K palette \u2192 New chat \u2192 pasted prompt \u2192 streaming SSE turn \u2192 write_file tool call (arguments split across 3 delta chunks) \u2192 slice.txt created on disk (26 bytes, verified by xxd) \u2192 file-change card with diff/undo, checkpoint hunk recorded, assistant reply, context meter fed by the wire usage chunk (640 prompt tokens)",
+  "wireReceipt": "vertical-slice-requests-v2.json (summary) + vertical-slice-wire-v2.jsonl (raw)",
+  "supersedes": "tauri-rust-vertical-slice.png (18-tool-era capture at 0ad1afc)",
+  "captureMethod": "captured with macOS screencapture -l <window-id> against the packaged VibeCode3.app window (1280x820 @2x) running from an isolated VIBECODE3_STORE_DIR against a loopback mock OpenAI backend (127.0.0.1:8899, model mock-model)"
+}

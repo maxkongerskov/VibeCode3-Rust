@@ -1,5 +1,15 @@
 # Truth-audit preparation — claims inventory, evidence map, gap flags
 
+> **Receipt provenance** — captured at commit `cf694879897713c8b764ca0a88eef86fa445d98f`
+> (2026-12-31, clean tree) · tests at that revision: **437 passing** (`cargo test --workspace`, §0) ·
+> built-in tools at that revision: **50** · packaged binary sha256:
+> `91028e4c237606abaa0c43bd45fb7197e3ccdce12a2d943b10d33a0af1fa1065`.
+> **Status:** baseline prep doc. Its P0 findings were actioned in `54ab971` (README truth-up); the
+> vertical-slice artifacts it flagged STALE (18-tool wire schema) are re-captured at HEAD `3909988`
+> as `vertical-slice-v2.png`, `vertical-slice-requests-v2.json` and `restore-v2.png` — see
+> [INDEX.md](./INDEX.md). Numbers below describe revision `cf69487`, not HEAD (52-tool catalog,
+> 513 tests at `3909988`).
+
 **Date:** 2026-12-31 · **Repo:** VibeCode3-Rust worktree `VibeCode3-Rust-audit-prep` ·
 **Branch:** `port/audit-prep` · **Baseline commit:** `cf694879897713c8b764ca0a88eef86fa445d98f`
 (clean tree) · macOS 27.3.

@@ -1,0 +1,11 @@
+{
+  "$schema": "vibe3-evidence-provenance/1",
+  "file": "vertical-slice-requests.json",
+  "captureDate": "2026-12-31",
+  "builtAt": "packaged build of the stamped revision",
+  "capturedAt": "2026-12-31 (initial-revision run)",
+  "commit": "0ad1afcaaba24d497cad9772118eae9097177562",
+  "binarySha256": "not recorded at capture time",
+  "status": "SUPERSEDED by vertical-slice-requests-v2.json \u2014 this receipt shows toolCount 18 on the wire, i.e. the slice predates the 50- and 52-tool catalogs; kept as the historical record flagged STALE by docs/evidence/audit-prep.md \u00a70",
+  "builtInToolCatalog": 18
+}

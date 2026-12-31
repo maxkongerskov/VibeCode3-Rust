@@ -1,0 +1,12 @@
+{
+  "$schema": "vibe3-evidence-provenance/1",
+  "file": "ollama-app-requests.jsonl",
+  "captureDate": "2026-12-31",
+  "commit": "fa12003ee24a333153a4db5d5373a5918943d0f2",
+  "builtAt": "packaged build of port/qualification after fixes 7e25288 + 51fa448",
+  "binarySha256": "not recorded at capture time",
+  "builtInToolCatalog": 50,
+  "toolsOfferedOnWire": 45,
+  "status": "current \u2014 raw probe + turn wire log of the live Ollama qualification (summary in ollama.md)",
+  "captureMethod": "transparent logging proxy (127.0.0.1:8807 \u2192 127.0.0.1:11434)"
+}
