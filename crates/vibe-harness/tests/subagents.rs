@@ -11,7 +11,8 @@ use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration};
 use vibe_harness::engine::{EventSink, HarnessSession, SessionOptions};
 use vibe_protocol::{
-    BackendConfig, BackendKind, EventMessage, ExecutionMode, ModelSpec, TurnOutcome,
+    ApprovalDecision, BackendConfig, BackendKind, EventMessage, ExecutionMode, ModelSpec,
+    TurnOutcome,
 };
 
 struct ChannelSink(mpsc::UnboundedSender<EventMessage>);
@@ -218,6 +219,59 @@ fn task_call(arguments: &str) -> Vec<String> {
         sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
         "data: [DONE]\n\n".into(),
     ]
+}
+
+/// One complete tool call for any tool name (same wire shape as `task_call`).
+fn tool_call_response(name: &str, arguments: &str, id: &str) -> Vec<String> {
+    vec![
+        sse(json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": id, "type": "function", "function": {"name": name, "arguments": arguments}}
+        ]}}]})),
+        sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+        "data: [DONE]\n\n".into(),
+    ]
+}
+
+/// Collect the turn's events, answering every approval row with the
+/// given decision policy. Ask-mode turns (parent and child alike) block
+/// on `approval.requested`, so the loop must resolve rows as they arrive.
+async fn drive_turn_resolving_approvals(
+    session: &Arc<HarnessSession>,
+    rx: &mut mpsc::UnboundedReceiver<EventMessage>,
+    answer: impl Fn(&str) -> ApprovalDecision,
+) -> Vec<EventMessage> {
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = timeout(remaining, rx.recv())
+            .await
+            .expect("turn timed out")
+            .expect("event channel closed");
+        let done = matches!(event, EventMessage::TurnFinished { .. });
+        if let EventMessage::ApprovalRequested { id, tool_name, .. } = &event {
+            session.resolve_approval(id, answer(tool_name));
+        }
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    events
+}
+
+fn approval_requests_for(events: &[EventMessage], tool_name: &str) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            EventMessage::ApprovalRequested { id, tool_name: name, .. }
+                if name == tool_name =>
+            {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn tool_names_of(request: &Value) -> Vec<String> {
@@ -687,5 +741,184 @@ async fn unknown_subagent_type_falls_back_to_general_purpose_like_swift() {
         "child tools: {child_tools:?}"
     );
     assert!(!child_tools.contains(&"task".to_string()));
+    server.stop();
+}
+
+// ─────────────────── W3: subagent Always/Never grants ──────────────────────
+
+#[tokio::test]
+async fn subagent_always_grant_is_remembered_across_identical_child_calls() {
+    // W3: the approval sheet offers "Always" on a subagent's tool call
+    // too. That answer must persist for the session exactly like the
+    // parent engine's does (Swift `RememberedGrants.shared` is process
+    // state — a child's grant and the parent's are the same store), so
+    // the child's next identical call runs without asking again.
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let task_args = json!({
+        "prompt": "Run the command twice",
+        "description": "run twice",
+        "subagent_type": "general-purpose"
+    })
+    .to_string();
+    let shell_args = json!({"command": "echo marker"}).to_string();
+    let responses = vec![
+        task_call(&task_args),
+        tool_call_response("run_shell", &shell_args, "call_child_shell"),
+        tool_call_response("run_shell", &shell_args, "call_child_shell"),
+        text_response("Ran it twice."),
+        text_response("Parent done."),
+    ];
+    let server = MockServer::start(responses).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = make_session(
+        &workspace,
+        &store,
+        &server.base_url,
+        ExecutionMode::Ask,
+        Arc::new(ChannelSink(tx)),
+    );
+    session
+        .start_turn("Run the command twice".into(), None, None, None)
+        .unwrap();
+    let events = drive_turn_resolving_approvals(&session, &mut rx, |tool| {
+        if tool == "task" {
+            ApprovalDecision::Once
+        } else {
+            ApprovalDecision::Always
+        }
+    })
+    .await;
+
+    // Exactly ONE approval row for run_shell: the second identical call
+    // must ride the Always grant instead of evaporating it.
+    let shell_approvals = approval_requests_for(&events, "run_shell");
+    assert_eq!(
+        shell_approvals.len(),
+        1,
+        "an Always answer on a subagent call must persist for the session (W3); rows: {shell_approvals:?}"
+    );
+
+    // Both child calls really ran. Child tool results raise no parent-sink
+    // events (the task result is the only child-visible row), so the
+    // proof is the child conversation the mock provider recorded.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    let tool_marker_count = |request: &Value| {
+        request["messages"]
+            .as_array()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| message["role"] == "tool")
+                    .filter(|message| {
+                        message["content"].as_str().map(|content| content.contains("marker")).unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    // The child's second request carries the first run_shell result; its
+    // third carries both — neither may be a permission error.
+    assert_eq!(tool_marker_count(&requests[2]), 1);
+    assert_eq!(tool_marker_count(&requests[3]), 2);
+    for request in [&requests[2], &requests[3]] {
+        assert!(
+            serde_json::to_string(request)
+                .unwrap()
+                .contains("Permission denied")
+                == false,
+            "the granted child calls must not be denied: {request:?}"
+        );
+    }
+
+    let finished = events.iter().find_map(|event| match event {
+        EventMessage::TurnFinished { outcome, .. } => *outcome,
+        _ => None,
+    });
+    assert_eq!(finished, Some(TurnOutcome::Completed));
+    server.stop();
+}
+
+#[tokio::test]
+async fn parent_session_grants_authorize_identical_child_calls() {
+    // W3's other half: the session's existing Always grants — earned on
+    // the parent's own call — are honored in child dispatch, so a child
+    // making the identical call produces no second approval row.
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let task_args = json!({
+        "prompt": "Run the shared command",
+        "description": "run shared",
+        "subagent_type": "general-purpose"
+    })
+    .to_string();
+    let shell_args = json!({"command": "echo shared"}).to_string();
+    let responses = vec![
+        tool_call_response("run_shell", &shell_args, "call_parent_shell"),
+        task_call(&task_args),
+        tool_call_response("run_shell", &shell_args, "call_child_shell"),
+        text_response("Child used the grant."),
+        text_response("Parent done."),
+    ];
+    let server = MockServer::start(responses).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = make_session(
+        &workspace,
+        &store,
+        &server.base_url,
+        ExecutionMode::Ask,
+        Arc::new(ChannelSink(tx)),
+    );
+    session
+        .start_turn("Run the shared command".into(), None, None, None)
+        .unwrap();
+    let events = drive_turn_resolving_approvals(&session, &mut rx, |tool| {
+        if tool == "task" {
+            ApprovalDecision::Once
+        } else {
+            ApprovalDecision::Always
+        }
+    })
+    .await;
+
+    // The child's call succeeded — the parent's grant covered it. Child
+    // tool results raise no parent-sink events, so the proof is the child
+    // conversation the mock provider recorded: exactly one run_shell
+    // result, and it is the command's output, not a permission error.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    let child_final = &requests[3];
+    let child_tool_messages: Vec<&Value> = child_final["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(child_tool_messages.len(), 1, "{child_final:?}");
+    let content = child_tool_messages[0]["content"].as_str().unwrap();
+    assert!(content.contains("shared"), "child result: {content}");
+    assert!(
+        !content.contains("Permission denied"),
+        "the child's call must ride the session grant, not be denied: {content}"
+    );
+
+    // Only the parent's own run_shell asked; the child's identical call
+    // consulted the session grant instead of raising a new row.
+    let shell_approvals = approval_requests_for(&events, "run_shell");
+    assert_eq!(
+        shell_approvals.len(),
+        1,
+        "a child's call must honor the session's Always grant (W3); rows: {shell_approvals:?}"
+    );
     server.stop();
 }

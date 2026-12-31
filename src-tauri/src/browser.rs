@@ -119,7 +119,7 @@ use vibe_harness::browser::{
     BrowserSnapshot,
 };
 use vibe_harness::engine::{EventSink, HarnessSession};
-use vibe_harness::interaction::{ApprovalPrompt, InteractionDesk};
+use vibe_harness::interaction::{ApprovalPrompt, ApprovalSettle, InteractionDesk};
 use vibe_protocol::{ApprovalDecision, BrowserSettings, EventMessage};
 
 /// Hidden driver windows are labelled with this prefix so the app's
@@ -488,11 +488,12 @@ impl WryBrowserDriver {
         reason: &str,
         detail: &str,
     ) -> ApprovalDecision {
-        // The desk settles fail-closed on turn cancel / session close; the
-        // driver's private token is never cancelled itself.
+        // The desk settles fail-closed on turn cancel / session close / idle
+        // timeout; the driver's private token is never cancelled itself.
         let cancel = CancellationToken::new();
         let never_cancelled = cancel.clone();
-        self.desk
+        let settle = self
+            .desk
             .wait_approval(
                 self.sink.as_ref(),
                 &never_cancelled,
@@ -509,7 +510,12 @@ impl WryBrowserDriver {
                     permission_request_already_evaluated: true,
                 },
             )
-            .await
+            .await;
+        match settle {
+            ApprovalSettle::Decision(decision) => decision,
+            // W6: an expiry denies fail-closed (the mutation does not run).
+            ApprovalSettle::TimedOut => ApprovalDecision::Deny,
+        }
     }
 
     /// The Swift `revalidateMutation`: re-check policy, loaded page,

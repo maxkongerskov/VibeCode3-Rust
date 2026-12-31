@@ -34,7 +34,7 @@ use crate::backend::{http_client, model_descriptor, stream_completion, BackendEr
 use crate::compaction::active_messages;
 use crate::conversation::{ChatMessage, ToolCallInvocation};
 use crate::engine::{canonical_json, fit_messages_for_budget, EventSink};
-use crate::interaction::ApprovalPrompt;
+use crate::interaction::{ApprovalPrompt, ApprovalSettle};
 use crate::permissions::{authorize, PolicyDecision, PolicyInput};
 use crate::prompt::{assemble_system_prompt, PromptInput};
 use crate::tools::{
@@ -452,6 +452,28 @@ fn surface_strip(sink: &Arc<dyn EventSink>, report: &ScrubReport, context: &str)
 
 // ───────────────────────── parent spawn inputs ─────────────────────────
 
+/// A remembered Always/Never decision for one canonical grant key
+/// (Swift `RememberedGrants.GrantDecision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RememberedGrant {
+    Always,
+    Never,
+}
+
+/// The parent session's Always/Never grant store as seen from the child
+/// dispatch seam (W3). Swift's `RememberedGrants` is a process-wide actor,
+/// so a subagent's tool calls consult the same grants the parent loop
+/// uses, and an "Always allow" answered on a child call is remembered
+/// exactly like the parent's own. The engine threads its session grant
+/// store in; `None` (bare test runtimes) keeps the child seam on its own.
+pub trait SessionGrants: Send + Sync {
+    /// The remembered decision for a canonical grant key, if any.
+    fn grant_for(&self, key: &str) -> Option<RememberedGrant>;
+    /// Persist an explicit Always/Never answer for the key (Swift
+    /// `RememberedGrants.remember`: one-shot Once/Deny never write).
+    fn remember(&self, key: &str, decision: ApprovalDecision);
+}
+
 /// Inputs the engine threads into `ToolRuntime` so the `task` tool can run a
 /// child loop with the parent's backend/model and prompt-assembly inputs —
 /// the Rust equivalent of what Swift TaskTool captures from `ToolContext`
@@ -466,6 +488,9 @@ pub struct SubagentInputs {
     pub disabled_tools: HashSet<String>,
     pub rules: Vec<PermissionRule>,
     pub client: Option<reqwest::Client>,
+    /// W3: the session's Always/Never grant store — honored on child
+    /// asks and written by child Always/Never answers.
+    pub grants: Option<Arc<dyn SessionGrants>>,
 }
 
 // ───────────────────────── stall policy (ChatLoop port) ─────────────────────────
@@ -670,13 +695,34 @@ async fn dispatch_child_tool(
     // Authorization pass 1 — the model's original input (Swift
     // `ToolRegistry.authorizedInput` runs `checkPermission` before hooks).
     // `Some(reason)` = the call must not run.
-    let settle_ask = |policy: PolicyDecision| async move {
+    let settle_ask = |policy: PolicyDecision, policy_args: serde_json::Value| async move {
         match policy {
             PolicyDecision::Allow => None,
             PolicyDecision::Deny(reason) => {
                 Some(format!("Permission denied: {reason}"))
             }
             PolicyDecision::Ask { reason, command } => {
+                // The grant key is derived from the arguments this pass is
+                // authorizing (the model's original input on pass 1, the
+                // hook-rewritten call on pass 2 — the parent engine keys
+                // grants on the effective call the same way).
+                // W3: consult the session's Always/Never grants first —
+                // Swift's `RememberedGrants.shared` is process-wide, so a
+                // grant earned on a parent call authorizes the child's
+                // identical call without a second approval row.
+                let key = format!("{}\0{}", invocation.name, canonical_json(&policy_args));
+                if let Some(grants) = &inputs.grants {
+                    match grants.grant_for(&key) {
+                        Some(RememberedGrant::Always) => return None,
+                        Some(RememberedGrant::Never) => {
+                            return Some(format!(
+                                "Permission denied: User denied '{}': {reason}",
+                                invocation.name
+                            ));
+                        }
+                        None => {}
+                    }
+                }
                 let decision = runtime
                     .interaction
                     .wait_approval(
@@ -698,16 +744,40 @@ async fn dispatch_child_tool(
                     )
                     .await;
                 match decision {
-                    ApprovalDecision::Once | ApprovalDecision::Always => None,
-                    ApprovalDecision::Never | ApprovalDecision::Deny => Some(format!(
+                    ApprovalSettle::Decision(ApprovalDecision::Once) => None,
+                    // W3: an "Always allow" on a child call is remembered
+                    // exactly like the parent's own — it must not
+                    // evaporate.
+                    ApprovalSettle::Decision(ApprovalDecision::Always) => {
+                        if let Some(grants) = &inputs.grants {
+                            grants.remember(&key, ApprovalDecision::Always);
+                        }
+                        None
+                    }
+                    ApprovalSettle::Decision(ApprovalDecision::Never) => {
+                        if let Some(grants) = &inputs.grants {
+                            grants.remember(&key, ApprovalDecision::Never);
+                        }
+                        Some(format!(
+                            "Permission denied: User denied '{}': {reason}",
+                            invocation.name
+                        ))
+                    }
+                    ApprovalSettle::Decision(ApprovalDecision::Deny) => Some(format!(
                         "Permission denied: User denied '{}': {reason}",
+                        invocation.name
+                    )),
+                    // W6: the expiry denies fail-closed but is honest —
+                    // not recorded as a user denial, and not remembered.
+                    ApprovalSettle::TimedOut => Some(format!(
+                        "Approval for '{}' timed out with no answer — the call was not run.",
                         invocation.name
                     )),
                 }
             }
         }
     };
-    if let Some(denied) = settle_ask(authorize_child(&args)).await {
+    if let Some(denied) = settle_ask(authorize_child(&args), args.clone()).await {
         return ToolOutcome::error(denied);
     }
     // PreToolUse hook gate + re-authorization on the rewritten input —
@@ -720,7 +790,7 @@ async fn dispatch_child_tool(
     };
     let effective_arguments = match rewritten {
         Some(value) if value != args => {
-            if let Some(denied) = settle_ask(authorize_child(&value)).await {
+            if let Some(denied) = settle_ask(authorize_child(&value), value.clone()).await {
                 return ToolOutcome::error(denied);
             }
             value.to_string()

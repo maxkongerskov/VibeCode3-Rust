@@ -659,7 +659,9 @@ async fn allow_diagnostics(
                         },
                     )
                     .await,
-                ApprovalDecision::Once | ApprovalDecision::Always
+                crate::interaction::ApprovalSettle::Decision(
+                    ApprovalDecision::Once | ApprovalDecision::Always
+                )
             )
         }
     }

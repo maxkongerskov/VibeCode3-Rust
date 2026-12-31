@@ -888,6 +888,90 @@ async fn cancel_mid_approval_settles_deny_and_cancels_fail_closed() {
     server.stop();
 }
 
+// ─────────────── 3b. approval idle timeout (W6) ───────────────────────────
+
+#[tokio::test]
+async fn unanswered_approval_expires_fail_closed_with_honest_error() {
+    // W6 sibling of cancel-mid-approval: an approval nobody answers must
+    // not hang the turn — or a detached background subagent job — forever.
+    // The bounded wait settles deny fail-closed, and the model-facing
+    // result says the approval TIMED OUT; it must not claim the user
+    // denied it.
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let session_id = "s-approval-timeout";
+    let server = StreamingServer::start(vec![Script::Respond(run_shell_call(
+        "call_shell",
+        json!({"command": "echo hi"}),
+    ))])
+    .await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = harness_session(
+        session_id,
+        &workspace,
+        &store,
+        &server.base_url,
+        ExecutionMode::Ask,
+        false,
+        None,
+        Arc::new(ChannelSink(tx)),
+    )
+    .unwrap();
+    session
+        .interaction()
+        .set_approval_timeout(Duration::from_millis(150));
+    let _turn_id = session
+        .start_turn("say hi".into(), None, None, None)
+        .unwrap();
+
+    // Nobody answers. The wait must settle on its own — bounded.
+    let events = collect_until_finished(&mut rx).await;
+
+    // The row settled deny (fail-closed) and cannot be answered late.
+    let approval_id = events
+        .iter()
+        .find_map(|event| match event {
+            EventMessage::ApprovalRequested { id, tool_name, .. } if tool_name == "run_shell" => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .expect("run_shell approval row");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EventMessage::ApprovalSettled { id, decision: ApprovalDecision::Deny }
+            if id == &approval_id
+    )));
+    assert!(!session.resolve_approval(&approval_id, ApprovalDecision::Once));
+
+    // The expiry is reported honestly: an Info event says the approval
+    // timed out — not that the user dismissed it.
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            EventMessage::Info { message } if message.contains("timed out")
+        )),
+        "a timeout must raise an explicit expiry event: {events:?}"
+    );
+    // The tool result tells the model the truth: timed out, not user-denied.
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EventMessage::ToolResult { invocation, result }
+            if invocation.name == "run_shell"
+                && result.is_error
+                && result.content.contains("timed out")
+                && !result.content.contains("User denied")
+    )));
+    // The turn itself finishes (the denial is a tool error, not a cancel).
+    assert!(matches!(
+        finished(&events),
+        EventMessage::TurnFinished { outcome: Some(TurnOutcome::Completed), .. }
+    ));
+    server.stop();
+}
+
 // ─────────────────── 4. cancel mid-question ────────────────────────────────
 
 #[tokio::test]

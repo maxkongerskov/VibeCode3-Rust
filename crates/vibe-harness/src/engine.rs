@@ -34,7 +34,7 @@ use crate::compaction::{
 };
 use crate::conversation::{iso8601_from_reference, ChatImagePayload, ChatMessage, PortableHistory, Role};
 use crate::journal::{self, TurnJournal};
-use crate::interaction::{ApprovalPrompt, InteractionDesk};
+use crate::interaction::{ApprovalPrompt, ApprovalSettle, InteractionDesk};
 use crate::memory::{engine_memory_root, MemoryBackend};
 use crate::permissions::{authorize, PolicyDecision, PolicyInput, ToolPermissionKind};
 use crate::prompt::{assemble_system_prompt, PromptInput};
@@ -496,10 +496,12 @@ impl HarnessSession {
     }
 
     pub fn has_active_turn(&self) -> bool {
-        self.state
-            .lock()
-            .map(|state| state.active_turn.is_some())
-            .unwrap_or(false)
+        match self.state.lock() {
+            Ok(state) => state.active_turn.is_some(),
+            // W5: a poisoned lock fabricating "idle" could start a second
+            // turn while one runs. Fail closed — report busy.
+            Err(_) => true,
+        }
     }
 
     /// Inject (or remove) the host browser driver (Swift
@@ -1486,10 +1488,14 @@ impl HarnessSession {
 
     pub fn list_jobs(&self) -> Vec<serde_json::Value> {
         // Live state wins by id; terminal history reopens after a restart.
-        crate::jobhistory::merge_live_with_history(
-            &self.jobs.list(),
-            &self.job_history.lock().map(|guard| guard.clone()).unwrap_or_default(),
-        )
+        // W5: a poisoned job-history lock must not silently present the
+        // durable rows as gone — fall back to the persisted file so the
+        // Jobs surface still tells the truth.
+        let history = match self.job_history.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => crate::jobhistory::load(&self.workspace, &self.id),
+        };
+        crate::jobhistory::merge_live_with_history(&self.jobs.list(), &history)
     }
 
     pub fn kill_job(&self, task_id: &str) -> bool {
@@ -1654,13 +1660,22 @@ impl HarnessSession {
         journal: Option<Arc<TurnJournal>>,
         resume_messages: Option<Vec<ChatMessage>>,
     ) {
-        let stored_messages = match self.state.lock() {
-            Ok(state) => state.messages.clone(),
-            Err(_) => Vec::new(),
-        };
-        let checkpoints = match self.state.lock() {
-            Ok(state) => state.checkpoints.clone(),
-            Err(_) => return,
+        // W5: a poisoned state lock must never fabricate an empty
+        // conversation — the model would silently see a blank history and
+        // the final commit would no-op. Abort the turn with an explicit
+        // error instead (the pattern `start_turn` already uses).
+        let (stored_messages, checkpoints) = match self.state.lock() {
+            Ok(state) => (state.messages.clone(), state.checkpoints.clone()),
+            Err(_) => {
+                self.emit(EventMessage::TurnError {
+                    description: "session state is unavailable — the turn was aborted before it started. Restart the session.".into(),
+                });
+                self.emit(EventMessage::TurnFinished {
+                    reason: "error: session state is unavailable".into(),
+                    outcome: Some(TurnOutcome::Error),
+                });
+                return;
+            }
         };
         let initial_messages = resume_messages.clone().unwrap_or(stored_messages);
         // W2: surface a failed conversation-snapshot save instead of
@@ -1761,6 +1776,11 @@ impl HarnessSession {
                 disabled_tools: snapshot.disabled_tools.clone(),
                 rules: snapshot.rules.clone(),
                 client: Some(self.client.clone()),
+                // W3: the child dispatch seam shares the session's
+                // Always/Never grants (Swift `RememberedGrants.shared` is
+                // process-wide) — child asks honor existing grants and
+                // child Always/Never answers are remembered here.
+                grants: Some(Arc::clone(&self) as Arc<dyn crate::subagents::SessionGrants>),
             },
             subagent_depth: 0,
             // Browser tooling: the turn's policy snapshot plus the
@@ -2455,19 +2475,28 @@ impl HarnessSession {
                         )
                         .await;
                     match decision {
-                        ApprovalDecision::Once => None,
-                        ApprovalDecision::Always => {
-                            self.remember_decision(key, decision);
+                        ApprovalSettle::Decision(ApprovalDecision::Once) => None,
+                        ApprovalSettle::Decision(ApprovalDecision::Always) => {
+                            self.remember_decision(key, ApprovalDecision::Always);
                             None
                         }
-                        ApprovalDecision::Never => {
-                            self.remember_decision(key, decision);
+                        ApprovalSettle::Decision(ApprovalDecision::Never) => {
+                            self.remember_decision(key, ApprovalDecision::Never);
                             Some(ToolOutcome::error(format!(
                                 "Permission denied: User denied '{name}': {reason}"
                             )))
                         }
-                        ApprovalDecision::Deny => Some(ToolOutcome::error(format!(
-                            "Permission denied: User denied '{name}': {reason}"
+                        ApprovalSettle::Decision(ApprovalDecision::Deny) => Some(
+                            ToolOutcome::error(format!(
+                                "Permission denied: User denied '{name}': {reason}"
+                            )),
+                        ),
+                        // W6: an expiry denies the call fail-closed but is
+                        // reported honestly — it is not a user denial, so
+                        // nothing is remembered and the model is told the
+                        // approval timed out.
+                        ApprovalSettle::TimedOut => Some(ToolOutcome::error(format!(
+                            "Approval for '{name}' timed out with no answer — the call was not run."
                         ))),
                     }
                 }
@@ -2479,6 +2508,24 @@ impl HarnessSession {
 enum DecisionGrant {
     Always,
     Never,
+}
+
+/// W3: the engine session is the process's grant store (Swift
+/// `RememberedGrants.shared` is process-wide, so a subagent's tool calls
+/// consult — and write — the same Always/Never grants the parent loop
+/// uses). The child dispatch seam reaches it through
+/// `SubagentInputs.grants`.
+impl crate::subagents::SessionGrants for HarnessSession {
+    fn grant_for(&self, key: &str) -> Option<crate::subagents::RememberedGrant> {
+        self.canonical_grants(key).map(|grant| match grant {
+            DecisionGrant::Always => crate::subagents::RememberedGrant::Always,
+            DecisionGrant::Never => crate::subagents::RememberedGrant::Never,
+        })
+    }
+
+    fn remember(&self, key: &str, decision: ApprovalDecision) {
+        self.remember_decision(key, decision);
+    }
 }
 
 enum TurnEnd {
@@ -2941,5 +2988,177 @@ mod tests {
         // No orphan tool messages at the start.
         assert_ne!(trimmed.first().unwrap().role, Role::Tool);
         let _ = &mut messages;
+    }
+
+    // ─────────────────── W5: lock poison fails closed ──────────────────────
+
+    struct CollectingSink(Mutex<Vec<EventMessage>>);
+    impl EventSink for CollectingSink {
+        fn emit(&self, event: EventMessage) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    fn unit_session(
+        root: &Path,
+        session_id: &str,
+        sink: Arc<dyn EventSink>,
+    ) -> Arc<HarnessSession> {
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        HarnessSession::new(SessionOptions {
+            session_id: session_id.into(),
+            project_root: workspace.clone(),
+            main_checkout: None,
+            backend: BackendConfig {
+                kind: vibe_protocol::BackendKind::Custom,
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                api_key: None,
+            },
+            model: ModelSpec {
+                id: "mock-model".into(),
+                display_name: Some("Mock Model".into()),
+                context_length: Some(32_768),
+                parameter_count_b: None,
+                supports_tools: Some(true),
+                supports_thinking: Some(false),
+                supports_vision: Some(false),
+                family: None,
+                quantization: None,
+                compatibility: None,
+            },
+            permission: ExecutionMode::Approve,
+            effort: None,
+            rules: Vec::new(),
+            engine: EngineSettings {
+                tools: None,
+                hooks: None,
+                skills: None,
+                mcp: None,
+                memory: None,
+                browser: None,
+                computer_use: None,
+            },
+            history: None,
+            store_dir: root.join("store"),
+            sandbox: false,
+            sink,
+            client: None,
+        })
+        .expect("session")
+    }
+
+    /// Poison a mutex the way a panic on a lock-holding thread does, so
+    /// the W5 fail-closed paths can be exercised in-process.
+    fn poison<T>(mutex: &Mutex<T>) {
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().unwrap();
+            panic!("deliberate lock poisoning (W5 test)");
+        }));
+        assert!(poisoned.is_err());
+    }
+
+    #[tokio::test]
+    async fn poisoned_state_lock_aborts_turn_with_explicit_error() {
+        // W5: `run_turn` used to fabricate an empty conversation on a
+        // poisoned state lock — and return silently when the lock failed
+        // — so the model saw a blank history and no event, ever. Poison
+        // must abort the turn with an explicit error.
+        let root = tempfile::tempdir().unwrap();
+        let sink = Arc::new(CollectingSink(Mutex::new(Vec::new())));
+        let session = unit_session(root.path(), "s-w5-run-turn", sink.clone());
+        let (turn_id, cancel, snapshot) = {
+            let state = session.state.lock().unwrap();
+            let snapshot = session.snapshot_from_state(&state);
+            drop(state);
+            ("t-poison".to_string(), CancellationToken::new(), snapshot)
+        };
+        poison(&session.state);
+
+        Arc::clone(&session)
+            .run_turn(
+                turn_id,
+                cancel,
+                snapshot,
+                "hi".into(),
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+            )
+            .await;
+
+        let events = sink.0.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                EventMessage::TurnError { description }
+                    if description.contains("session state is unavailable")
+            )),
+            "the aborted turn must raise an explicit error (W5), got: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EventMessage::TurnFinished { outcome: Some(TurnOutcome::Error), .. })),
+            "the aborted turn must finish with an error outcome: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, EventMessage::TurnStarted { .. })),
+            "an aborted turn never started: {events:?}"
+        );
+    }
+
+    #[test]
+    fn poisoned_state_lock_has_active_turn_fails_closed() {
+        // W5: a poisoned state lock fabricated `has_active_turn() == false`
+        // — the caller could then start a second turn while one runs. The
+        // honest answer is an error, never a fabricated default.
+        let root = tempfile::tempdir().unwrap();
+        let session = unit_session(root.path(), "s-w5-active", Arc::new(NoopEventSink));
+        poison(&session.state);
+        assert!(
+            session.has_active_turn(),
+            "a poisoned state lock must fail closed (busy), not fabricate idle (W5)"
+        );
+    }
+
+    #[test]
+    fn poisoned_job_history_lock_does_not_drop_durable_jobs() {
+        // W5: `list_jobs` used to swallow a poisoned job-history lock and
+        // return an empty list — the durable rows silently vanished from
+        // the Jobs surface. Poison must be visible, never a fabricated
+        // empty listing.
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        crate::jobhistory::save(
+            &[crate::jobhistory::DeskJobRecord {
+                id: "job-1".into(),
+                kind: "shell".into(),
+                status: "completed".into(),
+                command: "echo hi".into(),
+                output: "hi".into(),
+                exit_code: Some(0),
+                started_at: "2026-01-01T00:00:00Z".into(),
+                finished_at: Some("2026-01-01T00:00:01Z".into()),
+            }],
+            &workspace,
+            "s-w5-jobs",
+        );
+        let session = unit_session(root.path(), "s-w5-jobs", Arc::new(NoopEventSink));
+        assert_eq!(
+            session.list_jobs().len(),
+            1,
+            "the seeded durable job must be listed"
+        );
+        poison(&session.job_history);
+        assert!(
+            !session.list_jobs().is_empty(),
+            "a poisoned job-history lock must not silently drop durable rows (W5)"
+        );
     }
 }

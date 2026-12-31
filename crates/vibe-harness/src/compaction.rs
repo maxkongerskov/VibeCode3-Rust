@@ -96,6 +96,12 @@ impl HeldCompactionSummary {
         if self.prefix_count == 0 {
             return false;
         }
+        // W11: `dropped_count` is dead weight unless it agrees with the
+        // prefix it describes (the swap-in cuts at `prefix_count`); a
+        // mismatch means the held record is corrupt — never swap it in.
+        if self.dropped_count != self.prefix_count {
+            return false;
+        }
         let active = active_messages(messages);
         if active.len() <= self.prefix_count {
             return false;
@@ -353,6 +359,12 @@ pub struct CompactionResult {
 /// Apply a compaction summary to a full conversation history. `cut` is an index
 /// into the active slice; older messages stay in the array for history while
 /// the new `[Compacted: ...]` system message becomes the active boundary.
+///
+/// W11: an out-of-range `cut` (a rewind between compute and apply) is a
+/// corrupt boundary, not something to clamp — clamping would summarize the
+/// entire active context. The call is refused: the history is returned
+/// unchanged and nothing drops, so a stale cut can never silently rewrite
+/// the conversation.
 pub fn apply_compaction(
     messages: &[ChatMessage],
     cut: usize,
@@ -360,7 +372,15 @@ pub fn apply_compaction(
 ) -> CompactionResult {
     let start = active_start(messages);
     let active_len = messages.len().saturating_sub(start);
-    let cut = cut.min(active_len);
+    if cut > active_len {
+        return CompactionResult {
+            messages: messages.to_vec(),
+            summary: summary_text.to_string(),
+            summary_preview: summary_text.chars().take(240).collect(),
+            dropped: 0,
+            boundary_message_id: String::new(),
+        };
+    }
     let mut boundary = ChatMessage::system(format!("{COMPACTED_PREFIX}{summary_text}]"));
     boundary.id = Uuid::new_v4().to_string();
     let mut next = Vec::with_capacity(messages.len() + 1);
@@ -564,5 +584,44 @@ mod tests {
         compacted.extend(history.clone());
         compacted.push(ChatMessage::user("new work"));
         assert!(!held.is_valid_for(&compacted, context));
+    }
+
+    #[test]
+    fn held_summary_with_mismatched_dropped_count_is_discarded() {
+        // W11: `dropped_count` is dead weight unless it agrees with
+        // `prefix_count` (the swap-in cuts at prefix_count). A summary
+        // claiming a different drop count is corrupt and must never be
+        // applied — a rewind between compute and apply could otherwise
+        // describe a boundary that was never computed.
+        let context = 32_768;
+        let history = seeded_history(40, 200);
+        let prefix_count = 12;
+        let held = HeldCompactionSummary {
+            active_start_id: history.first().map(|message| message.id.clone()),
+            prefix_count,
+            prefix_last_id: history[prefix_count - 1].id.clone(),
+            summary: "pre-generated".into(),
+            dropped_count: prefix_count + 1,
+        };
+        let mut messages = history.clone();
+        messages.push(ChatMessage::user("new work"));
+        assert!(
+            !held.is_valid_for(&messages, context),
+            "a dropped_count/prefix_count mismatch must invalidate the held summary (W11)"
+        );
+    }
+
+    #[test]
+    fn out_of_range_cut_does_not_summarize_everything() {
+        // W11: apply_compaction used to silently clamp an out-of-range
+        // cut, collapsing the whole active context into the boundary —
+        // the exact lie a rewind between compute and apply would produce.
+        let messages = seeded_history(6, 50);
+        let result = apply_compaction(&messages, 100, "everything");
+        assert!(
+            active_messages(&result.messages).len() > 1,
+            "an out-of-range cut must not collapse the whole active context into the boundary (W11): {:?}",
+            active_messages(&result.messages).len()
+        );
     }
 }
