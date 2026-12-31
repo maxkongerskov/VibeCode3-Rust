@@ -58,9 +58,18 @@ renderer snapshots.
 - **MCP clients**: stdio JSON-RPC + Streamable HTTP + legacy SSE transports, per-turn pool,
   `server__tool` namespaced schemas and dispatch, 65,536-byte output budget with head+tail
   elision, per-tool timeouts (30/120s), server validation (≤50, name rules).
-- **30 built-in tools**: the 26 above plus `task` (subagents with explore/plan/general-
-  purpose toolsets, foreground + background) and `memory`/`memory_search`/`memory_get`
-  (hybrid recall with Swift's exact scoring, extractive dream consolidation).
+- **50 built-in tools**: the full AgentCore catalog — core file/shell/git tools, the edit
+  cascade, `task` (subagents with explore/plan/general-purpose toolsets), the memory trio
+  (hybrid recall with Swift's exact scoring, extractive dream consolidation), network
+  fetchers (`web_search` with DDG fallback, `fetch_url`, `apple_docs`, `fetch_rss`),
+  `find_symbol` (CodeIndex text scan), `tool_search` (deferred tier with session-scoped
+  unlock), `cron_create/list/update/delete` (persistent schedule store),
+  `enter_plan_mode`/`exit_plan_mode`, `read_session_context`, `send_message` (mailbox),
+  `monitor_jobs`, `restore_checkpoint`, `get_task_output`/`wait_tasks`/`kill_task`/
+  `list_background_jobs`, `browser_navigate`/`browser_snapshot`/`browser_click`/
+  `browser_type` (with the WKWebView host driver wired via wry), plus plugin executable
+  tools and LSP post-edit diagnostics. `revise_plan` is deferred (unlocked by `tool_search`);
+  browser verbs are offered only in a project whose browsing switch is on.
 - **Permissions and safety**: `plan`/`ask`/`approve`/`auto`/`full` + legacy modes; deny/ask
   rules; workspace write confinement; Ask-mode approval + patch-review events; Always/Never
   grants; fail-closed cancellation; macOS Seatbelt write fence for `run_shell` when sandboxed;
@@ -113,29 +122,30 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 
 These return explicit errors/defaults in this build — they never pretend to work:
 
-- **Engine**: the tool long tail (~11 tools: `web_search`/`fetch_url`/`apple_docs`/
-  `fetch_rss`, `find_symbol`/CodeIndex, `tool_search` + deferred tier,
-  `monitor_jobs`, `send_message`, `read_session_context`, xcode pair), plugin executable
-  tools, LSP diagnostics, ACP fork-replay journal, prepare-ahead compaction, the browser
-  WKWebView host driver (tools/policy are ported and tested; the driver is the Tauri
-  shell's to inject), and the LLM memory consolidator (`consolidate` runs extractive-only;
-  custom markdown agents fall back to general-purpose). Ported already: the cron suite
-  (`cron_create`/`cron_list`/`cron_update`/`cron_delete` over the persistent
-  `<store>/scheduledTasks` JSON store) and the plan-mode pair
-  (`enter_plan_mode`/`exit_plan_mode` with the optional host approval reviewer).
-- **Workspace/UI**: MCP task IPC (the TS `mcp-tasks` feature has no harness counterpart —
-  evidence recorded in-code), synchronous `putSessionSync` (async fallback is used), PDF
-  text extraction when `pdftotext` is absent (doc/rtf/html via macOS `textutil` works),
-  code signing / notarization / updater. Ported already: remote gateways
-  (Telegram/Discord/Slack + loopback API + ACP bridge), model-probe enrichment
-  (LM Studio native v0/v1, Ollama tags/ps/show, vLLM hint), folder attachment picking,
-  MCP OAuth IPC with full PKCE browser flow, browser settings + cua-driver policy + audit.
-- **Tests**: the JS module suite is ported (385 tests); still not covered: the Electron-main
-  IPC tests (that layer is intentionally absent), sidecar-roundtrip (no sidecar exists), and
-  the live/benchmark suites.
+- **Engine**: the xcode pair (`xcode_build`, `xcode_project_editor` — macOS-only,
+  absent from the catalog), prepare-ahead (background) compaction (compaction is
+  synchronous-at-trigger today), the LLM memory consolidator (`consolidate` runs
+  extractive-only; custom markdown agents fall back to general-purpose), and the
+  `hello` wire command (dead in an in-process harness; falls through to the explicit
+  unknown-type error).
+- **Workspace/UI**: MCP task IPC (`mcp:task:*` — the TS mcp-tasks runner has no harness
+  counterpart; explicit error, evidence recorded in-code), `workspace:mcp:probe`
+  (explicit stub — the Settings surface can probe MCP servers through the engine but
+  the standalone probe handler is not implemented), synchronous `putSessionSync`
+  (async fallback is used), PDF text extraction when `pdftotext` is absent
+  (doc/rtf/html via macOS `textutil` works), code signing / notarization / updater.
+- **Protocol dead surface** (never emitted, documented): `build.passed/failed/skipped`,
+  `stalled`, `iteration.cap_hit`, `tool.updated`, `hunk.recorded` — the renderer keeps
+  handlers for all of these; the harness cannot produce them.
+- **Tests**: the JS module suite is ported (385 tests); still not covered: the
+  Electron-main IPC tests (that layer is intentionally absent), sidecar-roundtrip
+  (no sidecar exists), the live/benchmark suites, and the Seatbelt fence integration
+  path (claimed, security-relevant, not yet driven by a sandboxed test).
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for boundaries, invariants and the parity
-roadmap.
+See [docs/evidence/audit-prep.md](./docs/evidence/audit-prep.md) for the full claims
+audit: 54 capability claims mapped to evidence, with quality labels and prioritized
+fixes. See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for boundaries, invariants
+and the parity roadmap.
 
 ## Commands
 
