@@ -183,8 +183,12 @@ default-deny policy as VibeCode2:
 - API keys never enter renderer snapshots; cloud revocation is checked on probe, start, model
   switch and inference commands against the active chat's backend kind.
 - Tools that are not ported are absent from the tool catalog and capabilities report. Settings
-  updates containing hooks/MCP/browser/computer-use policy fail with an explicit error instead of
-  being stored while inert.
+  updates containing hooks/computer-use policy fail with an explicit error instead of being
+  stored while inert. Browser settings are the exception: validated and stored like the Swift
+  sidecar (host allow-list, max 60, normalized), with the four `browser_*` tools catalogued and
+  offered only while the project's browsing switch is on — but no host webview driver exists in
+  the harness, so until the Tauri shell injects one every call fails closed with the explicit
+  no-driver error. Nothing fakes a navigation, snapshot or mutation result.
 
 ## 6. Workspace store and worktrees
 
@@ -244,7 +248,9 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
    ~~edit cascade~~ done; ~~execute_code/project_diagnostics/git tools~~ done;
    ~~memory backend + memory/memory_search/memory_get tools + extractive dream~~ done
    (LLM consolidator remains).
-4. Browser/computer-use tools + policies; subagents/task;
+4. ~~Browser tools + browsing policy~~ done (the WKWebView host driver is the Tauri
+   shell's to inject; without it every browser call fails closed honestly);
+   computer-use tools + policies; subagents/task;
    tool allowlist gating after `load_skill`.
 5. Hunk ledger/diff cards; remaining read-before-edit edge cases; large output budgets.
 6. MCP OAuth coordinator; cross-turn session-shared pools; provider compatibility

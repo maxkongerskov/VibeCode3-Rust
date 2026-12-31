@@ -612,6 +612,10 @@ fn child_runtime(parent: &ToolRuntime) -> ToolRuntime {
         mcp: parent.mcp.clone(),
         subagent: parent.subagent.clone(),
         subagent_depth: 1,
+        // Children share the parent's browser policy + injected driver
+        // (Swift's BrowserUseRuntime is process-wide, so a child loop sees
+        // the same host driver as the parent).
+        browser: parent.browser.clone(),
     }
 }
 
@@ -762,9 +766,15 @@ async fn run_child(
     // Schemas the child model sees: only the allowed subset. `task` is
     // never in `allowed`, so children cannot see or call it (depth cap 1
     // is enforced at the schema seam AND at the tool's depth gate).
+    // Browser verbs follow the project's browsing switch, like the parent
+    // loop's offer (Swift: the child's AppSettings.browserUseEnabled).
     let schemas: Vec<_> = tool_schemas()
         .into_iter()
-        .filter(|schema| allowed.contains(&schema.name))
+        .filter(|schema| {
+            allowed.contains(&schema.name)
+                && (!crate::browser::is_browser_tool_name(&schema.name)
+                    || runtime.browser.policy.enabled)
+        })
         .collect();
     let tool_chars: usize = schemas
         .iter()

@@ -201,6 +201,13 @@ pub struct HarnessSession {
     /// turns reuse the connected pool instead of re-spawning stdio
     /// servers and re-running tools/list on every send.
     mcp_holder: Arc<crate::mcp_oauth::McpSessionHolder>,
+    /// Host browser driver slot (Swift `BrowserUseRuntime.install` /
+    /// `syncBrowserDriver`): the Tauri shell injects the webview driver
+    /// here when the project's browsing switch is on; a settings update
+    /// that leaves browsing off clears it. `None` — today's state — makes
+    /// every `browser_*` tool fail closed with the explicit no-driver
+    /// error (see the `browser` module docs).
+    browser_driver: Mutex<Option<Arc<dyn crate::browser::BrowserDriver>>>,
     state: Mutex<SessionState>,
 }
 
@@ -218,6 +225,10 @@ struct TurnSnapshot {
     skills: Vec<DiscoveredSkill>,
     effort: Option<vibe_protocol::ThinkingEffort>,
     mcp_servers: Vec<crate::mcp::McpServerConfig>,
+    /// The project's browsing policy for this turn. The sidecar re-reads
+    /// the policy on every tool call; the harness snapshots it at turn
+    /// start like every other setting (see the `browser` module docs).
+    browser: BrowserSettings,
 }
 
 fn absolute_workspace(path: &Path) -> PathBuf {
@@ -424,6 +435,7 @@ impl HarnessSession {
             hooks,
             mcp_oauth,
             mcp_holder,
+            browser_driver: Mutex::new(None),
             state: Mutex::new(state),
         }))
     }
@@ -437,6 +449,23 @@ impl HarnessSession {
             .lock()
             .map(|state| state.active_turn.is_some())
             .unwrap_or(false)
+    }
+
+    /// Inject (or remove) the host browser driver (Swift
+    /// `BrowserUseRuntime.install` / `resetInstalled`, driven by the
+    /// sidecar's `syncBrowserDriver`). The shell injects when the
+    /// project's browsing switch is on; a settings update that leaves
+    /// browsing off clears the slot itself, so the shell re-injects when
+    /// browsing comes back on.
+    pub fn set_browser_driver(&self, driver: Option<Arc<dyn crate::browser::BrowserDriver>>) {
+        if let Ok(mut slot) = self.browser_driver.lock() {
+            *slot = driver;
+        }
+    }
+
+    /// The currently injected host browser driver, if any.
+    pub fn browser_driver(&self) -> Option<Arc<dyn crate::browser::BrowserDriver>> {
+        self.browser_driver.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// Stable hash of the configuration that owns a recovery point.
@@ -489,11 +518,23 @@ impl HarnessSession {
         let discovered = discover_session_skills(&self.workspace, &self.project_root);
         let mut tools: Vec<ToolState> = tool_catalog()
             .into_iter()
-            .map(|(name, _, _)| ToolState {
-                name: name.to_string(),
-                enabled: prefs.tools.get(name).copied().unwrap_or(true),
-                recommended: true,
-                group: Some("core".into()),
+            // Sidecar EnginePreferences.report: the browser verbs are in
+            // the catalog, but the report offers them only in a project
+            // whose browsing switch is on.
+            .filter(|(name, _, _)| {
+                !crate::browser::is_browser_tool_name(name) || prefs.browser.enabled
+            })
+            .map(|(name, _, _)| {
+                let browser_tool = crate::browser::is_browser_tool_name(name);
+                ToolState {
+                    name: name.to_string(),
+                    enabled: prefs.tools.get(name).copied().unwrap_or(true),
+                    // Browser verbs are AgentCore builtins outside the
+                    // "Recommended" set (Swift ToolOffer.recommendedNames);
+                    // they default on while browsing is enabled.
+                    recommended: !browser_tool,
+                    group: Some(if browser_tool { "browser".into() } else { "core".into() }),
+                }
             })
             .collect();
         tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -616,7 +657,16 @@ impl HarnessSession {
         state.prefs = next;
         Self::block_active_resume(&mut state);
         self.refresh_scope(&mut state);
+        // Read back the browsing switch before dropping the lock: Swift's
+        // syncBrowserDriver keeps the host driver installed only while the
+        // project's browsing switch is on — a settings update that leaves
+        // browsing off clears it (the sidecar shuts the WKWebView down the
+        // same way).
+        let browsing_stays_on = state.prefs.browser.enabled;
         drop(state);
+        if !browsing_stays_on {
+            self.set_browser_driver(None);
+        }
         Ok(self.inspect_capabilities())
     }
 
@@ -963,6 +1013,7 @@ impl HarnessSession {
                 .cloned()
                 .map(crate::mcp::McpServerConfig::from)
                 .collect(),
+            browser: state.prefs.browser.clone(),
         }
     }
 
@@ -1244,6 +1295,13 @@ impl HarnessSession {
                 client: Some(self.client.clone()),
             },
             subagent_depth: 0,
+            // Browser tooling: the turn's policy snapshot plus the
+            // shell-injected host driver (None today — every browser tool
+            // fails closed until the Tauri shell provides one).
+            browser: crate::browser::BrowserContext {
+                policy: crate::browser::BrowserPolicy::from_settings(&snapshot.browser),
+                driver: self.browser_driver(),
+            },
         };
 
         // Swift AgentLoop: the loop owns a MemoryBackend when memoryEnabled,
@@ -1421,9 +1479,20 @@ impl HarnessSession {
         let schemas: Vec<_> = if snapshot.model.supports_tools == Some(false) {
             Vec::new()
         } else {
+            // Browser verbs are catalogued but offered only in a project
+            // whose browsing switch is on (sidecar
+            // EnginePreferences.effectiveExplicit + AgentCore's
+            // browserUseEnabled master switch keep them out of the loop
+            // otherwise).
             let mut schemas: Vec<_> = all_schemas
                 .into_iter()
-                .filter(|schema| !snapshot.disabled_tools.contains(&schema.name))
+                .filter(|schema| {
+                    crate::browser::tool_offered(
+                        &schema.name,
+                        &snapshot.disabled_tools,
+                        snapshot.browser.enabled,
+                    )
+                })
                 .collect();
             // Expose namespaced MCP tools alongside the builtins (Swift
             // appends the pool's schemas to the request tool list).
@@ -1930,9 +1999,24 @@ fn apply_settings_patch(
     workspace: &Path,
     project_root: &Path,
 ) -> Result<(), String> {
+    // Browsing first: the tools block below decides whether browser-verb
+    // toggles are live (sidecar EnginePreferences.apply applies the
+    // browser section before the tool toggles for the same reason).
+    if let Some(browser) = patch.browser.as_ref() {
+        prefs.browser = crate::browser::validated_browser_settings(browser)?;
+    }
     if let Some(toggles) = patch.tools.as_ref() {
         let catalog = tool_catalog();
-        prefs.tools = bool_from_toggles(toggles, &catalog).map_err(|error| error.message().to_string())?;
+        let mut next =
+            bool_from_toggles(toggles, &catalog).map_err(|error| error.message().to_string())?;
+        // A browser toggle sent while browsing is off for the project is a
+        // desk that has not seen the switch yet — dropped, not an error, and
+        // not remembered. The verbs default on again when browsing is
+        // turned back on (sidecar EnginePreferences.apply).
+        if !prefs.browser.enabled {
+            next.retain(|name, _| !crate::browser::is_browser_tool_name(name));
+        }
+        prefs.tools = next;
     }
     if let Some(hooks) = patch.hooks.as_ref() {
         if !hooks.is_empty() {
@@ -2008,18 +2092,6 @@ fn apply_settings_patch(
         // consolidator (`dreamLLMEnabled` / `MemoryConsolidating`) is not
         // ported.
         prefs.memory = memory.clone();
-    }
-    if let Some(browser) = patch.browser.as_ref() {
-        if browser.enabled {
-            return Err(
-                "Browser automation is not yet available in the Rust harness port. Keep it disabled to continue."
-                    .into(),
-            );
-        }
-        if browser.allowed_hosts.len() > 60 {
-            return Err("at most 60 browser hosts".into());
-        }
-        prefs.browser = browser.clone();
     }
     if let Some(computer_use) = patch.computer_use.as_ref() {
         if computer_use.apps.len() > 60 {
