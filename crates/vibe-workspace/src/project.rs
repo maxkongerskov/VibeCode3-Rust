@@ -1162,6 +1162,32 @@ fn valid_plain_text(bytes: &[u8]) -> Option<String> {
     Some(text.to_string())
 }
 
+/// Extract text from a document attachment. macOS `textutil` handles
+/// doc/docx/rtf/odt/html natively; PDFs use `pdftotext` when installed.
+/// Mirrors VibeCode2's sidecar extraction contract: any failure returns None
+/// and the caller falls back to the honest bounded byte preview.
+fn extract_document_text(path: &Path, format: &str) -> Option<String> {
+    let (program, args): (&str, Vec<&str>) = match format {
+        "doc" | "docx" | "rtf" | "odt" | "html" | "htm" => {
+            ("textutil", vec!["-convert", "txt", "-stdout"])
+        }
+        "pdf" => ("pdftotext", vec!["-"]),
+        _ => return None,
+    };
+    let mut command = std::process::Command::new(program);
+    command.args(&args).arg(path).stdin(std::process::Stdio::null());
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 pub fn prepare_attachment(source: AttachmentSource, root: &Path, store_dir: &Path) -> Value {
     let (name, path_source, bytes_source) = match source {
         AttachmentSource::Path(path) => {
@@ -1265,6 +1291,27 @@ pub fn prepare_attachment(source: AttachmentSource, root: &Path, store_dir: &Pat
     }
 
     let _ = partial;
+    // Document formats: try native extraction before falling back to plain-text
+    // or the byte preview (mirrors the sidecar's documentText path, including
+    // the 12 MB extraction ceiling).
+    if documents.contains(&format.as_str()) && size <= MAX_CLIPBOARD_BYTES {
+        if let Some(extracted) = path_source.as_ref().and_then(|source| extract_document_text(Path::new(source), &format)) {
+            let truncated = extracted.chars().count() > MAX_CONTEXT_CHARS;
+            let mut content: String = extracted.chars().take(MAX_CONTEXT_CHARS).collect();
+            if truncated {
+                content.push_str("
+[Remaining content omitted]");
+            }
+            return json!({
+                "kind": "file",
+                "path": path_value,
+                "name": name,
+                "label": label,
+                "content": content,
+                "detail": if truncated { "Extracted text · excerpt" } else { "Extracted text" }
+            });
+        }
+    }
     if let Some(text) = valid_plain_text(&bytes) {
         let truncated = bytes.len() < size || text.chars().count() > MAX_CONTEXT_CHARS;
         let mut content: String = text.chars().take(MAX_CONTEXT_CHARS).collect();
@@ -1308,4 +1355,70 @@ pub fn export_markdown(store: &WorkspaceStore, session_id: &str) -> Option<(Stri
         .map(|project| project.name);
     let markdown = render_conversation_markdown(&session, &blocks, project_name.as_deref());
     Some((export_file_name(&session.title), markdown))
+}
+
+#[cfg(test)]
+mod attachment_document_extraction {
+    use super::*;
+
+    #[test]
+    fn rtf_attachment_extracts_text_via_textutil() {
+        if !Path::new("/usr/bin/textutil").exists() {
+            return; // not macOS; nothing to verify here
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let doc = temp.path().join("notes.rtf");
+        fs::write(&doc, r"{\rtf1\ansi Hello from the document.}").unwrap();
+        let result = prepare_attachment(
+            AttachmentSource::Path(doc.to_string_lossy().to_string()),
+            temp.path(),
+            temp.path(),
+        );
+        assert_eq!(result["kind"], "file");
+        assert_eq!(result["detail"], "Extracted text");
+        assert!(result["content"].as_str().unwrap().contains("Hello from the document."));
+    }
+
+    #[test]
+    fn extraction_helper_fails_closed_on_missing_paths_and_tools() {
+        // A path that does not exist: extraction must return None (never fake text).
+        assert!(extract_document_text(Path::new("/nonexistent/file.docx"), "docx").is_none());
+        // An unsupported format is not extracted at all.
+        assert!(extract_document_text(Path::new("/tmp"), "zip").is_none());
+    }
+
+    #[test]
+    fn binary_without_document_format_falls_back_to_byte_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("blob.bin");
+        fs::write(&bin, [0u8, 1, 2, 0, 3, 4]).unwrap();
+        let result = prepare_attachment(
+            AttachmentSource::Path(bin.to_string_lossy().to_string()),
+            temp.path(),
+            temp.path(),
+        );
+        assert_eq!(result["kind"], "file");
+        assert_eq!(result["detail"], "Binary · byte preview");
+        assert!(result["content"].as_str().unwrap().contains("hex"));
+    }
+
+    #[test]
+    fn plain_text_docx_bytes_extract_via_textutil_not_byte_preview() {
+        // textutil honestly extracts readable text bytes from any file it can
+        // read — including a fake docx whose content is plain text. The result
+        // is genuine extracted content, not a fallback.
+        if !Path::new("/usr/bin/textutil").exists() {
+            return; // not macOS
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let doc = temp.path().join("readme.docx");
+        fs::write(&doc, b"just plain words").unwrap();
+        let result = prepare_attachment(
+            AttachmentSource::Path(doc.to_string_lossy().to_string()),
+            temp.path(),
+            temp.path(),
+        );
+        assert_eq!(result["detail"], "Extracted text");
+        assert!(result["content"].as_str().unwrap().contains("just plain words"));
+    }
 }
