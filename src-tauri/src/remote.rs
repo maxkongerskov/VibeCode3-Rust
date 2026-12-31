@@ -1931,12 +1931,38 @@ impl RemoteHub {
             return rpc_ok(&rpc_id, result);
         }
         if method == "session/fork" {
+            // ACP forkFrom: an optional message id in the stored transcript.
+            // With it, the fork happens AT that message boundary (AgentCore
+            // ConversationStore fork semantics): the child conversation shares
+            // every message before the boundary — the boundary message itself
+            // is excluded — and then continues independently. Without it, the
+            // renderer's whole-chat fork stands.
+            let boundary = match params.get("forkFrom") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => match safe_session_id_owned(raw) {
+                    Some(id) => Some(id),
+                    None => {
+                        return rpc_fail(&rpc_id, -32602, "forkFrom must be a valid message id")
+                    }
+                },
+                Some(_) => return rpc_fail(&rpc_id, -32602, "forkFrom must be a valid message id"),
+            };
+            // Validate the boundary BEFORE creating a child chat, so an
+            // unresolvable fork never leaves an orphan session behind.
+            let mut shared_messages = None;
+            if let Some(boundary) = boundary.as_deref() {
+                let store = vibe_workspace::store::WorkspaceStore::new(&self.options.store_dir);
+                match store.resolve_fork_boundary(&session_id, boundary) {
+                    Ok(shared) => shared_messages = Some(shared),
+                    Err(error) => return rpc_fail(&rpc_id, -32004, &error),
+                }
+            }
+            let mut payload = json!({"forkFrom": session_id});
+            if let Some(boundary) = boundary.as_deref() {
+                payload["forkAtMessage"] = json!(boundary);
+            }
             let fork = self
-                .request_renderer(
-                    "workspace:remote:new",
-                    json!({"forkFrom": session_id}),
-                    8000,
-                )
+                .request_renderer("workspace:remote:new", payload, 8000)
                 .await;
             let child = fork.session_id.clone();
             if !fork.ok || child.is_none() || child.as_deref() == Some(session_id.as_str()) {
@@ -1947,11 +1973,22 @@ impl RemoteHub {
                 );
             }
             let child = child.unwrap();
+            // Write the boundary fork over whatever the renderer's whole-chat
+            // copy left behind: the reply above arrives after the renderer's
+            // own fork finished, so this store write is the final say.
+            if let Some(boundary) = boundary.as_deref() {
+                let store = vibe_workspace::store::WorkspaceStore::new(&self.options.store_dir);
+                if let Err(error) = store.fork_conversation(&session_id, &child, boundary) {
+                    return rpc_fail(&rpc_id, -32000, &error);
+                }
+            }
             *self.active_session_id.lock().unwrap() = Some(child.clone());
-            return rpc_ok(
-                &rpc_id,
-                json!({"sessionId": child, "parentSessionId": session_id, "cursor": 0}),
-            );
+            let mut result =
+                json!({"sessionId": child, "parentSessionId": session_id, "cursor": 0});
+            if let Some(shared) = shared_messages {
+                result["forkedMessages"] = json!(shared);
+            }
+            return rpc_ok(&rpc_id, result);
         }
         // session/load | session/resume
         let selected = self
@@ -4165,6 +4202,222 @@ mod tests {
             .unwrap();
         assert_eq!(status_after_close["activeSessionId"], json!(null));
         assert_eq!(status_after_close["pendingRequests"], json!(0));
+
+        hub.shutdown();
+        sink.release();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- 9b. conversation fork at a message boundary (AgentCore
+    //        ConversationStore fork semantics) ------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_session_fork_at_message_boundary_shares_prefix_and_stays_independent() {
+        let dir = temp_dir();
+        write_store_file(
+            &dir,
+            "sessions.json",
+            json!({"version": 1, "sessions": [
+                {"id": "s-one", "title": "Alpha chat", "projectRoot": "/tmp/alpha", "updatedAt": 111, "turns": 3}
+            ]}),
+        );
+        // A stored conversation: six engine messages u1,a1,u2,a2,u3,a3 with
+        // stable ids and the matching transcript blocks.
+        let mut messages = Vec::new();
+        let mut blocks = Vec::new();
+        for index in 0..6 {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            messages.push(json!({
+                "id": format!("m-{index}"),
+                "role": role,
+                "content": format!("message {index}"),
+            }));
+            blocks.push(json!({"kind": role, "turnId": format!("t{}", index / 2)}));
+        }
+        std::fs::create_dir_all(dir.join("conversations")).unwrap();
+        write_store_file(
+            &dir,
+            "conversations/s-one.json",
+            json!({
+                "version": 1,
+                "id": "s-one",
+                "savedAt": 111,
+                "blocks": blocks,
+                "engineMessages": serde_json::to_string(&messages).unwrap(),
+            }),
+        );
+
+        let sink = Arc::new(TestSink::default());
+        let hub = test_hub(&dir, &sink, GatewayEndpoints::default(), None);
+        let port = free_port();
+        let token = "acp-fork-token-0123456789";
+        let store_dir = dir.clone();
+        sink.auto_reply(move |hub, channel, payload| {
+            if channel != "workspace:remote:new" {
+                return;
+            }
+            // The real renderer's forkSession persists the child session
+            // record before replying; simulate that so the child is a
+            // first-class stored chat for the replay check below.
+            if let Ok(raw) = std::fs::read_to_string(store_dir.join("sessions.json")) {
+                if let Ok(mut file) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(sessions) = file.get_mut("sessions").and_then(Value::as_array_mut) {
+                        sessions.push(json!({
+                            "id": "s-child", "title": "Alpha chat (fork)",
+                            "projectRoot": "/tmp/alpha", "updatedAt": 222, "turns": 3
+                        }));
+                    }
+                    let _ = std::fs::write(
+                        store_dir.join("sessions.json"),
+                        serde_json::to_string(&file).unwrap(),
+                    );
+                }
+            }
+            let request_id = payload["requestId"].as_str().unwrap().to_string();
+            hub.handle_control_reply_value(&[
+                json!(request_id),
+                json!({"ok": true, "sessionId": "s-child", "title": "Fork", "projectRoot": "/tmp/alpha"}),
+            ]);
+        });
+        configure_and_wait_running(&hub, port, token).await;
+        let base = format!("http://127.0.0.1:{port}");
+        let client = client();
+        let auth = format!("Bearer {token}");
+        let call = |body: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let auth = auth.clone();
+            async move {
+                client
+                    .post(format!("{base}/acp"))
+                    .header("authorization", auth)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        };
+        let _ = call(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        )
+        .await;
+
+        // Fork AT message m-3: the child shares messages[0..3] — everything
+        // strictly before the boundary.
+        let forked = call(
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/fork", "params": {
+                "sessionId": "s-one", "forkFrom": "m-3"
+            }}),
+        )
+        .await;
+        let forked_body = forked.json::<Value>().await.unwrap();
+        assert_eq!(forked_body["result"]["sessionId"], json!("s-child"));
+        assert_eq!(forked_body["result"]["parentSessionId"], json!("s-one"));
+        assert_eq!(forked_body["result"]["cursor"], json!(0));
+        assert_eq!(forked_body["result"]["forkedMessages"], json!(3));
+        // The renderer's create request carried the boundary alongside the
+        // parent, so a boundary-aware shell can act on it.
+        let new_requests = sink.channels_named("workspace:remote:new");
+        assert_eq!(new_requests.len(), 1);
+        assert_eq!(new_requests[0]["forkFrom"], json!("s-one"));
+        assert_eq!(new_requests[0]["forkAtMessage"], json!("m-3"));
+
+        // The child conversation holds exactly the shared prefix; the
+        // source is untouched.
+        let store = vibe_workspace::store::WorkspaceStore::new(&dir);
+        let parent = store.read_conversation("s-one").unwrap();
+        let child = store.read_conversation("s-child").unwrap();
+        assert_eq!(parent.saved_at, 111, "the fork never mutates the source");
+        let parent_rows: Vec<Value> =
+            serde_json::from_str(parent.engine_messages.as_deref().unwrap()).unwrap();
+        let child_rows: Vec<Value> =
+            serde_json::from_str(child.engine_messages.as_deref().unwrap()).unwrap();
+        assert_eq!(parent_rows.len(), 6);
+        assert_eq!(child_rows.len(), 3);
+        assert_eq!(
+            child_rows
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>(),
+            vec![json!("m-0"), json!("m-1"), json!("m-2")]
+        );
+        // Blocks carried over up to the second user turn.
+        assert_eq!(child.blocks.len(), 4);
+
+        // Both conversations continue independently.
+        let mut parent_next = parent.clone();
+        let mut parent_rows = parent_rows.clone();
+        parent_rows.push(json!({"id": "m-6", "role": "assistant", "content": "parent only"}));
+        parent_next.engine_messages = Some(serde_json::to_string(&parent_rows).unwrap());
+        store.write_conversation(&parent_next).unwrap();
+        let mut child_next = child.clone();
+        let mut child_rows = child_rows.clone();
+        child_rows.push(json!({"id": "m-c6", "role": "assistant", "content": "child only"}));
+        child_next.engine_messages = Some(serde_json::to_string(&child_rows).unwrap());
+        store.write_conversation(&child_next).unwrap();
+        let parent_after: Vec<Value> = serde_json::from_str(
+            store
+                .read_conversation("s-one")
+                .unwrap()
+                .engine_messages
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        let child_after: Vec<Value> = serde_json::from_str(
+            store
+                .read_conversation("s-child")
+                .unwrap()
+                .engine_messages
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parent_after.len(), 7);
+        assert_eq!(child_after.len(), 4);
+        assert!(parent_after.iter().all(|row| row["id"] != json!("m-c6")));
+        assert!(child_after.iter().all(|row| row["id"] != json!("m-6")));
+
+        // The forked chat's journal is its own: replay starts empty.
+        let replay = call(
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/replay", "params": {
+                "sessionId": "s-child", "cursor": 0
+            }}),
+        )
+        .await;
+        let replay_body = replay.json::<Value>().await.unwrap();
+        assert_eq!(replay_body["result"]["events"], json!([]));
+        assert_eq!(replay_body["result"]["cursor"], json!(0));
+
+        // An unknown boundary fails before any child chat is created.
+        let missing = call(
+            json!({"jsonrpc": "2.0", "id": 4, "method": "session/fork", "params": {
+                "sessionId": "s-one", "forkFrom": "m-404"
+            }}),
+        )
+        .await;
+        let missing_body = missing.json::<Value>().await.unwrap();
+        assert_eq!(missing_body["error"]["code"], json!(-32004));
+        assert_eq!(
+            missing_body["error"]["message"],
+            json!("That message is not in the conversation.")
+        );
+        assert_eq!(
+            sink.channels_named("workspace:remote:new").len(),
+            1,
+            "no renderer request for an unresolvable fork"
+        );
+        // A malformed message id is a parameter error.
+        let malformed = call(
+            json!({"jsonrpc": "2.0", "id": 5, "method": "session/fork", "params": {
+                "sessionId": "s-one", "forkFrom": "../../etc/passwd"
+            }}),
+        )
+        .await;
+        assert_eq!(
+            malformed.json::<Value>().await.unwrap()["error"]["code"],
+            json!(-32602)
+        );
 
         hub.shutdown();
         sink.release();

@@ -266,6 +266,8 @@ export interface RemoteSelectRequest {
 export interface RemoteNewRequest {
   requestId: string
   forkFrom?: string
+  /** ACP session/fork message boundary: fork the shared transcript before this engine message id. */
+  forkAtMessage?: string
 }
 
 export interface RemoteCloseRequest {

@@ -59,6 +59,57 @@ pub fn retention_tokens(context_window: i64) -> usize {
     (window / 3).clamp(512, MAX_RETENTION_TOKENS)
 }
 
+/// How much the active context may grow past a held summary's summarized
+/// prefix before that summary is stale (Swift `CompactionPolicy
+/// .maxGrowthTokens`: 45% of the trigger).
+pub fn max_growth_tokens(context_window: i64) -> usize {
+    (trigger_tokens(context_window) * 45 / 100).max(1)
+}
+
+/// A summary generated ahead of time and held until compaction is due
+/// (Swift `HeldCompactionSummary`). The Rust session state is per-session,
+/// so the Swift `sessionId` member is implicit here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldCompactionSummary {
+    /// Id of the first message of the active context at generation time
+    /// (`None` when the conversation had no active messages).
+    pub active_start_id: Option<String>,
+    /// The summarized prefix's message count — the future cut index into
+    /// the active slice.
+    pub prefix_count: usize,
+    /// Id of the prefix's last message — the fingerprint that must still
+    /// match when the summary is swapped in.
+    pub prefix_last_id: String,
+    /// The pre-generated summary text.
+    pub summary: String,
+    /// Messages the compaction boundary will drop (= `prefix_count`).
+    pub dropped_count: usize,
+}
+
+impl HeldCompactionSummary {
+    /// The held summary may be swapped in without re-summarizing only when
+    /// its prefix is still the conversation's prefix: same active-start
+    /// message, prefix intact (same last message id), at least one newer
+    /// message, and growth since the summary stayed within the budget
+    /// (Swift `applyBackgroundCompactionIfDue`'s held-summary guard).
+    pub fn is_valid_for(&self, messages: &[ChatMessage], context_window: i64) -> bool {
+        if self.prefix_count == 0 {
+            return false;
+        }
+        let active = active_messages(messages);
+        if active.len() <= self.prefix_count {
+            return false;
+        }
+        if active.first().map(|message| message.id.as_str()) != self.active_start_id.as_deref() {
+            return false;
+        }
+        if active[self.prefix_count - 1].id != self.prefix_last_id {
+            return false;
+        }
+        estimate_tokens(&active[self.prefix_count..]) <= max_growth_tokens(context_window)
+    }
+}
+
 /// Pick a safe cut point in `active` returning `(cut_index, dropped_count)`.
 /// The prefix becomes the summary; the suffix stays verbatim. Cuts never split
 /// an assistant tool-call message from its tool results.
@@ -426,5 +477,92 @@ mod tests {
         assert!(summary.contains("npm run check"));
         assert!(summary.contains("Errors"));
         assert!(summary.len() < 5000);
+    }
+
+    #[test]
+    fn compaction_budgets_match_the_swift_policy() {
+        // Large windows: trigger at 80%, retention at one third capped to 15k.
+        assert_eq!(trigger_tokens(32_768), 26_214);
+        assert_eq!(prepare_tokens(32_768), 15_728);
+        assert_eq!(retention_tokens(32_768), 10_922);
+        assert_eq!(max_growth_tokens(32_768), 11_796);
+        // Small windows: trigger at 70%, retention at one third of the
+        // (floored 2048-token) window.
+        assert_eq!(trigger_tokens(8_192), 5_734);
+        assert_eq!(prepare_tokens(8_192), 3_440);
+        assert_eq!(retention_tokens(8_192), 2_730);
+        assert_eq!(max_growth_tokens(8_192), 2_580);
+        // Degenerate windows clamp instead of collapsing to zero.
+        assert_eq!(trigger_tokens(1_000), 1_433);
+        assert_eq!(prepare_tokens(1_000), 859);
+        assert_eq!(retention_tokens(1_000), 682);
+        assert_eq!(max_growth_tokens(1_000), 644);
+    }
+
+    fn seeded_history(count: usize, chars: usize) -> Vec<ChatMessage> {
+        (0..count)
+            .map(|index| {
+                let role = if index % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                };
+                ChatMessage::new(role, "x".repeat(chars))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn held_summary_swaps_in_only_while_its_prefix_is_intact() {
+        let context = 32_768;
+        let history = seeded_history(40, 200);
+        let prefix_count = 12;
+        let held = HeldCompactionSummary {
+            active_start_id: history.first().map(|message| message.id.clone()),
+            prefix_count,
+            prefix_last_id: history[prefix_count - 1].id.clone(),
+            summary: "pre-generated".into(),
+            dropped_count: prefix_count,
+        };
+        // Same prefix, newer messages within the growth budget: reusable.
+        let mut messages = history.clone();
+        messages.push(ChatMessage::user("new work"));
+        assert!(held.is_valid_for(&messages, context));
+        // The summary legitimately describes the very history it was cut from.
+        assert!(held.is_valid_for(&history, context));
+
+        // A conversation truncated to exactly the summarized prefix (or
+        // shorter) has nothing to keep behind a boundary.
+        let truncated: Vec<ChatMessage> = history[..prefix_count].to_vec();
+        assert!(!held.is_valid_for(&truncated, context));
+        // Empty conversations never match.
+        assert!(!held.is_valid_for(&[], context));
+
+        // A different active start (e.g. after a fresh compaction boundary
+        // or a rewind that dropped the head) invalidates the fingerprint.
+        let mut moved = history.clone();
+        moved.remove(0);
+        moved.push(ChatMessage::user("new work"));
+        assert!(!held.is_valid_for(&moved, context));
+
+        // An edited/rewritten prefix breaks the last-message fingerprint.
+        let mut edited = history.clone();
+        edited[prefix_count - 1] = ChatMessage::assistant("rewritten");
+        edited.push(ChatMessage::user("new work"));
+        assert!(!held.is_valid_for(&edited, context));
+
+        // Growth past the max-growth budget makes the summary stale; the
+        // trigger check then falls back to summarizing fresh.
+        let mut grown = history.clone();
+        grown.push(ChatMessage::user(
+            "y".repeat(max_growth_tokens(context) * 4),
+        ));
+        assert!(!held.is_valid_for(&grown, context));
+
+        // A compaction boundary before the prefix moves the active start.
+        let mut compacted = vec![ChatMessage::system("[Compacted: earlier]")];
+        compacted.extend(history.clone());
+        compacted.push(ChatMessage::user("new work"));
+        assert!(!held.is_valid_for(&compacted, context));
     }
 }

@@ -163,6 +163,24 @@ pub struct ConversationFile {
     pub engine_messages: Option<String>,
 }
 
+/// Outcome of [`WorkspaceStore::fork_conversation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversationFork {
+    /// Engine messages the fork shares with its parent: everything before
+    /// the boundary message (`messages[0..K]` for a boundary at index K).
+    pub shared_messages: usize,
+}
+
+/// Engine messages of a stored conversation as raw JSON rows (kept verbatim
+/// so a fork re-serializes exactly what was stored).
+fn engine_message_rows(source: &ConversationFile) -> Result<Vec<Value>, String> {
+    match &source.engine_messages {
+        None => Ok(Vec::new()),
+        Some(text) => serde_json::from_str::<Vec<Value>>(text)
+            .map_err(|_| "Stored engine history is not a message array.".to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -673,6 +691,91 @@ impl WorkspaceStore {
         self.write_conversation(&copy).is_ok()
     }
 
+    /// Resolve a fork boundary: the number of engine messages a fork of
+    /// `from_id` at `boundary_message_id` would share — every message
+    /// before the boundary, which is excluded itself. Errors when the
+    /// conversation or the boundary message does not exist, so callers can
+    /// validate before creating anything (the ACP bridge checks this
+    /// before asking the renderer to create the child chat).
+    pub fn resolve_fork_boundary(
+        &self,
+        from_id: &str,
+        boundary_message_id: &str,
+    ) -> Result<usize, String> {
+        if !is_valid_id(from_id) {
+            return Err(format!("No such conversation: {from_id}"));
+        }
+        let Some(source) = self.read_conversation(from_id) else {
+            return Err(format!("No such conversation: {from_id}"));
+        };
+        let messages = engine_message_rows(&source)?;
+        messages
+            .iter()
+            .position(|message| {
+                message
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(|id| id == boundary_message_id)
+                    .unwrap_or(false)
+            })
+            .ok_or_else(|| "That message is not in the conversation.".to_string())
+    }
+
+    /// Fork a conversation at a message boundary (AgentCore ConversationStore
+    /// fork semantics): the new conversation `to_id` shares every engine
+    /// message BEFORE `boundary_message_id` — the boundary message itself is
+    /// excluded — and then continues independently. The source conversation
+    /// is never mutated. Transcript blocks are carried over up to the user
+    /// turn that corresponds to the shared prefix.
+    pub fn fork_conversation(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        boundary_message_id: &str,
+    ) -> Result<ConversationFork, String> {
+        if from_id == to_id {
+            return Err("Cannot fork a conversation onto itself.".into());
+        }
+        if !is_valid_id(to_id) {
+            return Err("Invalid conversation id.".into());
+        }
+        let shared_count = self.resolve_fork_boundary(from_id, boundary_message_id)?;
+        let source = self
+            .read_conversation(from_id)
+            .ok_or_else(|| format!("No such conversation: {from_id}"))?;
+        let messages = engine_message_rows(&source)?;
+        let shared: Vec<Value> = messages[..shared_count].to_vec();
+        // Blocks are the UI projection of the engine transcript: keep every
+        // block up to (not including) the user block that follows the last
+        // shared user message, mirroring the renderer's fork-at-turn slice.
+        let shared_users = shared
+            .iter()
+            .filter(|message| message.get("role") == Some(&json!("user")))
+            .count();
+        let mut blocks = Vec::new();
+        let mut users_seen = 0usize;
+        for block in &source.blocks {
+            if block.get("kind") == Some(&json!("user")) {
+                if users_seen >= shared_users {
+                    break;
+                }
+                users_seen += 1;
+            }
+            blocks.push(block.clone());
+        }
+        let engine_messages = serde_json::to_string(&shared).map_err(|error| error.to_string())?;
+        self.write_conversation(&ConversationFile {
+            version: 1,
+            id: to_id.to_string(),
+            saved_at: now_ms(),
+            blocks,
+            engine_messages: Some(engine_messages),
+        })?;
+        Ok(ConversationFork {
+            shared_messages: shared_count,
+        })
+    }
+
     pub fn read_permission_rules(&self) -> BTreeMap<String, Vec<PermissionRule>> {
         let mut out = BTreeMap::new();
         let Some(file) = read_json(&self.permissions_file()) else {
@@ -1047,6 +1150,158 @@ mod tests {
         };
         store.write_conversation(&conversation).unwrap();
         assert_eq!(store.read_conversation("s-1"), Some(conversation));
+    }
+
+    #[test]
+    fn fork_shares_the_prefix_and_both_conversations_continue_independently() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        // Six engine messages u1,a1,u2,a2,u3,a3 with stable ids, plus the
+        // matching transcript blocks.
+        let mut messages = Vec::new();
+        let mut blocks = Vec::new();
+        for index in 0..6 {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            messages.push(json!({
+                "id": format!("m-{index}"),
+                "role": role,
+                "content": format!("message {index}"),
+            }));
+            blocks.push(json!({"kind": role, "turnId": format!("t{}", index / 2)}));
+        }
+        let source = ConversationFile {
+            version: 1,
+            id: "conv-a".into(),
+            saved_at: 111,
+            blocks,
+            engine_messages: Some(serde_json::to_string(&messages).unwrap()),
+        };
+        store.write_conversation(&source).unwrap();
+
+        // Fork at message 3: the child shares messages[0..3] — everything
+        // strictly before the boundary.
+        let fork = store
+            .fork_conversation("conv-a", "conv-b", "m-3")
+            .expect("fork succeeds");
+        assert_eq!(fork.shared_messages, 3);
+
+        let parent = store.read_conversation("conv-a").expect("parent survives");
+        let child = store.read_conversation("conv-b").expect("child exists");
+        // The parent is completely untouched.
+        assert_eq!(parent.saved_at, 111);
+        assert_eq!(parent.blocks.len(), 6);
+        let parent_rows: Vec<Value> =
+            serde_json::from_str(parent.engine_messages.as_deref().unwrap()).unwrap();
+        assert_eq!(parent_rows.len(), 6);
+        // The child holds exactly the shared prefix.
+        let child_rows: Vec<Value> =
+            serde_json::from_str(child.engine_messages.as_deref().unwrap()).unwrap();
+        assert_eq!(child_rows.len(), 3);
+        assert_eq!(child_rows[0]["id"], json!("m-0"));
+        assert_eq!(child_rows[2]["id"], json!("m-2"));
+        // Blocks carried over up to the second user turn (m-0, m-2 are the
+        // shared user messages; the third user block onward is dropped).
+        assert_eq!(child.blocks.len(), 4);
+        assert_eq!(child.blocks[0]["kind"], json!("user"));
+        assert_eq!(child.blocks[3]["kind"], json!("assistant"));
+
+        // Both continue independently: extending one never leaks into the other.
+        let mut parent_next = parent.clone();
+        let mut parent_rows: Vec<Value> =
+            serde_json::from_str(parent_next.engine_messages.as_deref().unwrap()).unwrap();
+        parent_rows.push(json!({"id": "m-6", "role": "assistant", "content": "parent only"}));
+        parent_next.engine_messages = Some(serde_json::to_string(&parent_rows).unwrap());
+        store.write_conversation(&parent_next).unwrap();
+
+        let mut child_next = child.clone();
+        let mut child_rows: Vec<Value> =
+            serde_json::from_str(child_next.engine_messages.as_deref().unwrap()).unwrap();
+        child_rows.push(json!({"id": "m-c6", "role": "assistant", "content": "child only"}));
+        child_next.engine_messages = Some(serde_json::to_string(&child_rows).unwrap());
+        store.write_conversation(&child_next).unwrap();
+
+        let parent_after: Vec<Value> = serde_json::from_str(
+            store
+                .read_conversation("conv-a")
+                .unwrap()
+                .engine_messages
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        let child_after: Vec<Value> = serde_json::from_str(
+            store
+                .read_conversation("conv-b")
+                .unwrap()
+                .engine_messages
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parent_after.len(), 7);
+        assert_eq!(child_after.len(), 4);
+        assert_eq!(
+            parent_after.last().unwrap()["content"],
+            json!("parent only")
+        );
+        assert_eq!(child_after.last().unwrap()["content"], json!("child only"));
+        assert!(parent_after.iter().all(|row| row["id"] != json!("m-c6")));
+        assert!(child_after.iter().all(|row| row["id"] != json!("m-6")));
+    }
+
+    #[test]
+    fn fork_rejects_unknown_boundaries_and_self_forks() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        let messages = vec![
+            json!({"id": "m-0", "role": "user", "content": "first"}),
+            json!({"id": "m-1", "role": "assistant", "content": "second"}),
+        ];
+        let source = ConversationFile {
+            version: 1,
+            id: "conv-a".into(),
+            saved_at: 5,
+            blocks: vec![json!({"kind": "user", "turnId": "t0"})],
+            engine_messages: Some(serde_json::to_string(&messages).unwrap()),
+        };
+        store.write_conversation(&source).unwrap();
+
+        // Unknown boundary message.
+        assert_eq!(
+            store
+                .fork_conversation("conv-a", "conv-b", "m-999")
+                .unwrap_err(),
+            "That message is not in the conversation."
+        );
+        // The boundary can be resolved without forking (bridge pre-check).
+        assert_eq!(
+            store.resolve_fork_boundary("conv-a", "m-999").unwrap_err(),
+            "That message is not in the conversation."
+        );
+        assert_eq!(store.resolve_fork_boundary("conv-a", "m-1").unwrap(), 1);
+        // Missing source conversation.
+        assert_eq!(
+            store
+                .fork_conversation("conv-x", "conv-b", "m-0")
+                .unwrap_err(),
+            "No such conversation: conv-x"
+        );
+        // Forking onto itself.
+        assert_eq!(
+            store.fork_conversation("conv-a", "conv-a", "m-1").unwrap_err(),
+            "Cannot fork a conversation onto itself."
+        );
+        // A failed fork never created the child.
+        assert!(store.read_conversation("conv-b").is_none());
+
+        // Forking at the first message shares nothing: an empty continuation.
+        let fork = store.fork_conversation("conv-a", "conv-c", "m-0").unwrap();
+        assert_eq!(fork.shared_messages, 0);
+        let child = store.read_conversation("conv-c").unwrap();
+        let rows: Vec<Value> =
+            serde_json::from_str(child.engine_messages.as_deref().unwrap()).unwrap();
+        assert!(rows.is_empty());
+        assert!(child.blocks.is_empty());
     }
 
     #[test]

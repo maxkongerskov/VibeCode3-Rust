@@ -27,7 +27,11 @@ use crate::backend::{
     BackendError, ChatRequest, StreamDelta,
 };
 use crate::checkpoints::CheckpointStore;
-use crate::compaction::{active_messages, compact_history, estimate_tokens, trigger_tokens};
+use crate::compaction::{
+    active_messages, apply_compaction, compact_history, estimate_tokens, prepare_tokens,
+    retention_tokens, safe_cut_index, summarize_with_model, trigger_tokens, CompactionResult,
+    HeldCompactionSummary,
+};
 use crate::conversation::{iso8601_from_reference, ChatImagePayload, ChatMessage, PortableHistory, Role};
 use crate::journal::{self, TurnJournal};
 use crate::interaction::{ApprovalPrompt, InteractionDesk};
@@ -188,6 +192,13 @@ struct SessionState {
     scope: String,
     resumable_turn_id: Option<String>,
     compacting: bool,
+    /// Held pre-generated compaction summary (Swift `heldCompaction`),
+    /// swapped in at trigger time while its prefix fingerprint matches.
+    held_compaction: Option<HeldCompactionSummary>,
+    /// Token of the in-flight background prepare (Swift
+    /// `backgroundCompactionToken`); a mismatched token abandons the
+    /// result. `Some` also marks "a prepare is running".
+    compaction_prepare_token: Option<String>,
 }
 
 pub struct HarnessSession {
@@ -229,6 +240,11 @@ pub struct HarnessSession {
     /// bootstrap). `None` — the VibeCode2 sidecar default — makes
     /// `exit_plan_mode` auto-approve.
     plan_approval_reviewer: Mutex<Option<Arc<dyn crate::planmode::PlanApprovalReviewer>>>,
+    /// Handle of the in-flight prepare-ahead compaction summary task (Swift
+    /// `backgroundCompactionTask`). Only used to await or abort it; the
+    /// authoritative in-flight marker is `SessionState
+    /// .compaction_prepare_token`.
+    background_compaction: Mutex<Option<tokio::task::JoinHandle<()>>>,
     state: Mutex<SessionState>,
 }
 
@@ -426,6 +442,8 @@ impl HarnessSession {
             scope,
             resumable_turn_id,
             compacting: false,
+            held_compaction: None,
+            compaction_prepare_token: None,
         };
 
         let jobs = Arc::new(crate::jobs::BackgroundJobs::new());
@@ -468,6 +486,7 @@ impl HarnessSession {
             mcp_holder,
             browser_driver: Mutex::new(None),
             plan_approval_reviewer: Mutex::new(None),
+            background_compaction: Mutex::new(None),
             state: Mutex::new(state),
         }))
     }
@@ -819,6 +838,13 @@ impl HarnessSession {
         }
         Self::block_active_resume(&mut state);
         self.refresh_scope(&mut state);
+        // A model/backend change moves the summarizer and the budgets; the
+        // held summary and any in-flight prepare are stale (Swift
+        // handleModelSet's resetBackgroundCompaction).
+        state.compaction_prepare_token = None;
+        state.held_compaction = None;
+        drop(state);
+        self.abandon_background_compaction_task();
         Ok(())
     }
 
@@ -985,6 +1011,10 @@ impl HarnessSession {
         });
         state.resumable_turn_id = None;
         drop(state);
+        // The resumed safe point rewrites the conversation; any held
+        // pre-generated summary is from the pre-interruption history
+        // (Swift handleTurnResume's resetBackgroundCompaction).
+        self.reset_background_compaction();
 
         let session = Arc::clone(self);
         let task_turn_id = new_turn_id.clone();
@@ -1033,6 +1063,10 @@ impl HarnessSession {
                 state.messages.clone(),
             )
         };
+        // A manual compact rewrites the boundary; any held pre-generated
+        // summary is stale from here on (Swift handleContextCompact's
+        // resetBackgroundCompaction).
+        self.reset_background_compaction();
         let result = compact_history(
             &self.client,
             &backend,
@@ -1064,6 +1098,204 @@ impl HarnessSession {
             self.emit(EventMessage::SessionHistory { messages: json });
         }
         Ok(())
+    }
+
+    // -- prepare-ahead background compaction (Swift Sidecar's
+    //    scheduleBackgroundCompactionIfNeeded / finishBackgroundCompaction /
+    //    applyBackgroundCompactionIfDue) ------------------------------------
+
+    /// The held pre-generated compaction summary, if a background prepare
+    /// finished and has not been applied yet (desk/test surface).
+    pub fn held_compaction_summary(&self) -> Option<HeldCompactionSummary> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.held_compaction.clone())
+    }
+
+    /// Abort an in-flight prepare task and forget its handle (Swift
+    /// `backgroundCompactionTask?.cancel()`). Only touches the handle slot —
+    /// never call while holding the state lock; the token check makes a
+    /// racing store from an aborted task harmless anyway.
+    fn abandon_background_compaction_task(&self) {
+        if let Ok(mut slot) = self.background_compaction.lock() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Swift `resetBackgroundCompaction`: abandon any in-flight prepare and
+    /// drop the held summary. Called whenever the conversation is rewritten
+    /// (manual compact, model change, resume, checkpoint rewind) or the
+    /// session closes. Never call while holding the state lock.
+    fn reset_background_compaction(&self) {
+        self.abandon_background_compaction_task();
+        if let Ok(mut state) = self.state.lock() {
+            state.compaction_prepare_token = None;
+            state.held_compaction = None;
+        }
+    }
+
+    /// Swift `scheduleBackgroundCompactionIfNeeded`: pre-generate a summary
+    /// in the background once the active context reaches 60% of the
+    /// compaction trigger. The held summary is swapped in at trigger time
+    /// while its prefix fingerprint still matches, so the expensive
+    /// summarization happens between turns instead of inside one.
+    fn schedule_background_compaction_if_needed(self: &Arc<Self>) {
+        // Snapshot the conversation first; the claim lock re-checks the
+        // guards so a turn that starts in between still wins.
+        let (backend, model_id, context_length, messages, held, turn_running) =
+            match self.state.lock() {
+                Ok(state) => (
+                    state.backend.clone(),
+                    state.model.id.clone(),
+                    state.model.context_length.unwrap_or(32_768).max(2048),
+                    state.messages.clone(),
+                    state.held_compaction.clone(),
+                    state.active_turn.is_some() || state.compacting,
+                ),
+                Err(_) => return,
+            };
+        if turn_running {
+            return;
+        }
+        // An existing held summary whose prefix is intact and whose growth
+        // is still within budget remains usable — do not re-prepare.
+        if held
+            .as_ref()
+            .map(|summary| summary.is_valid_for(&messages, context_length))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let active = active_messages(&messages);
+        if estimate_tokens(active) < prepare_tokens(context_length) {
+            return;
+        }
+        let Some(cut) = safe_cut_index(active, 6, retention_tokens(context_length)) else {
+            return;
+        };
+        if cut == 0 || cut >= active.len() {
+            return;
+        }
+        let active_start_id = active.first().map(|message| message.id.clone());
+        let prefix_last_id = active[cut - 1].id.clone();
+        let prefix = active[..cut].to_vec();
+
+        let token = Uuid::new_v4().to_string();
+        {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.active_turn.is_some() || state.compacting {
+                return;
+            }
+            // One prepare at a time: an in-flight token blocks re-prepares.
+            if state.compaction_prepare_token.is_some() {
+                return;
+            }
+            state.compaction_prepare_token = Some(token.clone());
+        }
+
+        let session = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            // Model summary only — the extractive fail-open belongs to the
+            // fresh path at trigger time (Swift finishBackgroundCompaction
+            // guards on a non-empty summary).
+            let summary = summarize_with_model(
+                &session.client,
+                &backend,
+                &model_id,
+                context_length,
+                &prefix,
+            )
+            .await
+            .filter(|text| !text.trim().is_empty());
+            // Swift finishBackgroundCompaction: store only when the token
+            // still matches and the summarized prefix is still intact.
+            let Ok(mut state) = session.state.lock() else {
+                return;
+            };
+            if state.compaction_prepare_token.as_deref() != Some(token.as_str()) {
+                return;
+            }
+            state.compaction_prepare_token = None;
+            let Some(summary) = summary else {
+                return;
+            };
+            let active = active_messages(&state.messages);
+            if cut > 0
+                && active.len() > cut
+                && active.first().map(|message| message.id.as_str()) == active_start_id.as_deref()
+                && active[cut - 1].id == prefix_last_id
+            {
+                state.held_compaction = Some(HeldCompactionSummary {
+                    active_start_id,
+                    prefix_count: cut,
+                    prefix_last_id,
+                    summary,
+                    dropped_count: cut,
+                });
+            }
+        });
+        // Overwrite any dead (finished, unawaited) handle; the token is the
+        // authoritative in-flight marker.
+        if let Ok(mut slot) = self.background_compaction.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    /// Swift `applyBackgroundCompactionIfDue`'s `await task.value`: wait for
+    /// an in-flight prepare so its summary can be used instead of a fresh
+    /// one.
+    async fn await_background_compaction(&self) {
+        let handle = match self.background_compaction.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+
+    /// Take the held summary when it is still valid for this conversation,
+    /// consuming it either way (Swift clears `heldCompaction` before the
+    /// fresh path).
+    fn take_held_compaction_if_valid(
+        &self,
+        messages: &[ChatMessage],
+        context_length: i64,
+    ) -> Option<HeldCompactionSummary> {
+        let mut state = self.state.lock().ok()?;
+        let held = state.held_compaction.take()?;
+        held.is_valid_for(messages, context_length).then_some(held)
+    }
+
+    /// Compaction at the trigger point (Swift `applyBackgroundCompactionIfDue`):
+    /// swap in the held pre-generated summary without re-summarizing while
+    /// its prefix fingerprint still matches; otherwise summarize fresh,
+    /// failing open to the extractive summary.
+    async fn compaction_at_trigger(
+        &self,
+        messages: &mut Vec<ChatMessage>,
+        backend: &BackendConfig,
+        model_id: &str,
+        context_length: i64,
+    ) -> Option<CompactionResult> {
+        self.await_background_compaction().await;
+        if let Some(held) = self.take_held_compaction_if_valid(messages, context_length) {
+            return Some(apply_compaction(messages, held.prefix_count, &held.summary));
+        }
+        compact_history(
+            &self.client,
+            backend,
+            model_id,
+            context_length,
+            messages,
+            None,
+        )
+        .await
     }
 
     fn snapshot_from_state(&self, state: &SessionState) -> TurnSnapshot {
@@ -1191,6 +1423,11 @@ impl HarnessSession {
                 rewound_messages = PortableHistory::encode(&messages).ok();
             }
         }
+        // A rewind rewrites the conversation; the held summary's prefix
+        // fingerprint belongs to the pre-rewind history.
+        if rewind {
+            self.reset_background_compaction();
+        }
         let message = report.message();
         self.emit(EventMessage::Info { message });
         Ok((report.turn_id, rewound_messages))
@@ -1219,6 +1456,8 @@ impl HarnessSession {
             state.pending_steers.clear();
             state.resumable_turn_id = None;
         }
+        // Swift handleSessionClose/shutdown: no prepare outlives the chat.
+        self.reset_background_compaction();
         self.interaction.cancel_all();
         // Session-scoped MCP pool teardown (Swift MCPSessionHolder.release
         // on app quit). Async release when a runtime is running; without
@@ -1609,6 +1848,11 @@ impl HarnessSession {
                 });
             }
         }
+        // Swift runTurn ends with scheduleBackgroundCompactionIfNeeded:
+        // once the active context reaches 60% of the trigger, pre-generate
+        // the next summary in the background so the swap at trigger time
+        // costs no turn time.
+        self.schedule_background_compaction_if_needed();
     }
 
     async fn run_loop(
@@ -1681,16 +1925,18 @@ impl HarnessSession {
             // Proactive compaction before the request when active context grows
             // past the trigger. The persisted transcript keeps its inactive
             // prefix; the boundary marker selects the active context.
+            // Prepare-ahead: an in-flight background summary is awaited and
+            // a valid held one swapped in without re-summarizing (Swift
+            // applyBackgroundCompactionIfDue); otherwise summarize fresh.
             if estimate_tokens(active_messages(messages)) >= trigger_tokens(context_length) {
-                if let Some(result) = compact_history(
-                    &self.client,
-                    &snapshot.backend,
-                    &snapshot.model.id,
-                    context_length,
-                    messages,
-                    None,
-                )
-                .await
+                if let Some(result) = self
+                    .compaction_at_trigger(
+                        messages,
+                        &snapshot.backend,
+                        &snapshot.model.id,
+                        context_length,
+                    )
+                    .await
                 {
                     *messages = result.messages;
                     self.emit(EventMessage::ContextCompacted {

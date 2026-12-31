@@ -1065,6 +1065,23 @@ pub async fn handle_workspace(
             };
             Ok(json!(store.copy_conversation(from, to)))
         }
+        "workspace:conversation:fork" => {
+            // AgentCore ConversationStore fork semantics: the child shares
+            // every engine message before the boundary message and then
+            // continues independently; the source is never mutated.
+            let (Some(from), Some(to), Some(boundary)) =
+                (arg_str(args, 0), arg_str(args, 1), arg_str(args, 2))
+            else {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "Forking needs a source chat, a new chat id and a message id."
+                }));
+            };
+            match store.fork_conversation(from, to, boundary) {
+                Ok(fork) => Ok(json!({"ok": true, "sharedMessages": fork.shared_messages})),
+                Err(error) => Ok(json!({"ok": false, "error": error})),
+            }
+        }
         "workspace:session:export" => {
             let Some(id) = arg_str(args, 0) else {
                 return Ok(json!({"ok": false, "error": "No such session."}));
