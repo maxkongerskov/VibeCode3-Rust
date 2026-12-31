@@ -2732,6 +2732,7 @@ mod tests {
             skill_gate: gate,
             subagent: crate::subagents::SubagentInputs::default(),
             subagent_depth: 0,
+            browser: crate::browser::BrowserContext::default(),
         };
         (store, runtime)
     }
