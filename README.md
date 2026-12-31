@@ -154,8 +154,11 @@ These return explicit errors/defaults in this build — they never pretend to wo
   handlers for the events; the harness cannot produce them.
 - **Tests**: the JS module suite is ported (384 tests); still not covered: the
   Electron-main IPC tests (that layer is intentionally absent), sidecar-roundtrip
-  (no sidecar exists), the live/benchmark suites, and the Seatbelt fence integration
-  path (claimed, security-relevant, not yet driven by a sandboxed test).
+  (no sidecar exists), and the live-model JS suites. The performance/benchmark
+  story is now covered natively by `vibe-bench` (see
+  [docs/benchmarks/performance.md](./docs/benchmarks/performance.md)); the
+  Seatbelt fence integration path (claimed, security-relevant) is driven by
+  sandboxed tests in `crates/vibe-harness/tests/safety.rs`.
 
 See [docs/evidence/audit-prep.md](./docs/evidence/audit-prep.md) for the full claims
 audit: 54 capability claims mapped to evidence, with quality labels and prioritized
@@ -167,6 +170,7 @@ and the parity roadmap.
 ```bash
 npm install
 npm run check            # protocol + typecheck + Rust tests
+npm run bench            # performance suite (loopback-mocked, no real model)
 npm run web:build        # renderer bundle only
 npm run dev              # cargo tauri dev (Rust + Vite dev server)
 npm run build            # signed-locally (ad-hoc) .app + .dmg

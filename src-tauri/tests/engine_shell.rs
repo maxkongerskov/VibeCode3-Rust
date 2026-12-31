@@ -307,6 +307,7 @@ mod shell {
                 }),
             ),
             browser_drivers: Default::default(),
+            bench_probe: None,
             mcp_tasks: McpTaskRunner::new(
                 http,
                 Arc::new(|_record| {}),

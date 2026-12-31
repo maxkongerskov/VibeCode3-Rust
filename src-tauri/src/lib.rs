@@ -138,7 +138,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use vibe_harness::mcp_oauth::McpOAuthCoordinator;
 use vibe_workspace::WorkspaceStore;
 
-use crate::state::{AppState, EnginePool};
+use crate::state::{AppState, EnginePool, StartupProbe};
 
 fn resolve_store_dir(app: &AppHandle) -> PathBuf {
     if let Ok(raw) = std::env::var("VIBECODE3_STORE_DIR") {
@@ -162,6 +162,10 @@ async fn vibe_invoke(
     method: String,
     args: Option<Vec<Value>>,
 ) -> Result<Value, String> {
+    // First-IPC mark for the opt-in startup probe (no-op when unset).
+    if let Some(probe) = &state.bench_probe {
+        probe.mark("first-ipc");
+    }
     let args = args.unwrap_or_default();
     // The app manages one `Arc<AppState>` (shared with the automation
     // scheduler); deref to the inner state for the handlers below. Managing
@@ -180,9 +184,24 @@ async fn vibe_invoke(
 }
 
 pub fn run() {
+    // Opt-in startup probe: `BENCH startup <label> <ms>` marks on stdout
+    // when VIBECODE3_BENCH_STARTUP=1 (see crates/vibe-bench). The probe
+    // starts at process main — everything downstream is measured from it.
+    let bench_probe = StartupProbe::from_env();
+    if let Some(probe) = &bench_probe {
+        probe.mark("main");
+    }
+    let window_probe = bench_probe.clone();
+    let setup_probe = bench_probe.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
+            // Config windows are built by Tauri immediately before this hook
+            // runs (tauri's app::setup creates them from tauri.conf.json,
+            // then invokes this closure) — so this mark is "all windows exist".
+            if let Some(probe) = &setup_probe {
+                probe.mark("windows-created");
+            }
             let store_dir = resolve_store_dir(app.handle());
             let _ = fs::create_dir_all(&store_dir);
             let store = Arc::new(WorkspaceStore::new(store_dir.clone()));
@@ -202,12 +221,14 @@ pub fn run() {
                 Arc::new(remote::AppSink { app: app.handle().clone() }),
             );
             let task_http = http.clone();
+            let state_probe = setup_probe.clone();
             let state = Arc::new(AppState {
                 store,
                 pool: Arc::new(Mutex::new(EnginePool::new(6))),
                 http,
                 remote,
                 browser_drivers: browser::DriverRegistry::default(),
+                bench_probe: state_probe,
                 mcp_tasks: {
                     // The TS registerMcpTaskIpc wiring: a window event sink
                     // for `mcp:task:update` and the mcp-oauth token file as
@@ -253,9 +274,26 @@ pub fn run() {
                 });
             }
             app.manage(state);
+            if let Some(probe) = &setup_probe {
+                probe.mark("setup-complete");
+            }
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(move |window, event| {
+            // Window-on-screen marks for the opt-in startup probe: the first
+            // builder-level window event observed on macOS is Focused(true)
+            // (window on screen and key); a creation-time Resized never
+            // arrives. One-shot marks — later events are no-ops.
+            if let Some(probe) = &window_probe {
+                probe.mark("window-event");
+            }
+            if let tauri::WindowEvent::Focused(focused) = event {
+                if *focused {
+                    if let Some(probe) = &window_probe {
+                        probe.mark("window-focused");
+                    }
+                }
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 // Hidden browser-driver windows are destroyed by their own
                 // shutdown path — they must not be mistaken for the user

@@ -1,0 +1,387 @@
+{
+  "environment": {
+    "arch": "arm64",
+    "cpu": "Apple M3 Ultra",
+    "hostname": "Maxs-Mac-Studio",
+    "macos_version": "27.3",
+    "os": "Darwin 27.3.0",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)"
+  },
+  "generated_at": "2026-12-31T10:15:52.793Z",
+  "groups": {
+    "bundle": {
+      "app_bundle": {
+        "files": 7,
+        "main_binary_bytes": 24275584,
+        "path": "/Users/maxkongerskov/Projects/VibeCode3-Rust-performance/target/release/bundle/macos/VibeCode3.app",
+        "total_kib": 23772
+      },
+      "dmg": {
+        "bytes": 8481595,
+        "path": "/Users/maxkongerskov/Projects/VibeCode3-Rust-performance/target/release/bundle/dmg/VibeCode3_0.0.1_aarch64.dmg"
+      },
+      "raw_release_binary": {
+        "bytes": 24275584,
+        "path": "/Users/maxkongerskov/Projects/VibeCode3-Rust-performance/target/release/vibecode3"
+      },
+      "vibecode2_reference": {
+        "app_bundle_kib": 276544,
+        "app_bundle_source": "measured from the VibeCode2 reference dist on 2026-12-31",
+        "dmg_bytes": 137054564,
+        "dmg_source": "VibeCode2 dist/latest-mac.json (documented in the VibeCode2 repo)",
+        "electron_framework_bytes": 207124352,
+        "electron_framework_source": "Electron Framework binary, VibeCode2 reference dist",
+        "swift_sidecar_bytes": 15920320,
+        "swift_sidecar_source": "Resources/sidecar/vibecode2-headless, VibeCode2 reference dist"
+      }
+    },
+    "compaction": {
+      "apply_boundary_10k_ms": {
+        "max_ms": 0.070625,
+        "mean_ms": 0.0270917,
+        "median_ms": 0.022625,
+        "min_ms": 0.020999999999999998,
+        "n": 30,
+        "p95_ms": 0.042874999999999996
+      },
+      "extractive_fallback_10k_ms": {
+        "max_ms": 0.149834,
+        "mean_ms": 0.08637643333333332,
+        "median_ms": 0.076021,
+        "min_ms": 0.07225,
+        "n": 30,
+        "p95_ms": 0.112792
+      },
+      "prepare_ahead_saves_ms": {
+        "mean": 379.0357497999999,
+        "median": 378.67166699999996,
+        "note": "median/mean synchronous-at-trigger minus prepare-ahead trigger-turn latency"
+      },
+      "script": {
+        "context_window": 32768,
+        "normal_turn_mock": {
+          "first_byte_delay_ms": 25,
+          "inter_chunk_delay_ms": 2
+        },
+        "prefix_tokens": 10000,
+        "prepare_tokens": 15728,
+        "seed_tokens": 25800,
+        "summarize_mock": {
+          "chunks": 20,
+          "first_byte_delay_ms": 120,
+          "inter_chunk_delay_ms": 10
+        },
+        "trigger_tokens": 26214
+      },
+      "summarize_10k_prefix_loopback_ms": {
+        "max_ms": 1.258459,
+        "mean_ms": 0.5705667999999999,
+        "median_ms": 0.386708,
+        "min_ms": 0.341167,
+        "n": 5,
+        "p95_ms": 1.258459
+      },
+      "summarize_10k_prefix_paced_ms": {
+        "max_ms": 386.001708,
+        "mean_ms": 381.9528168,
+        "median_ms": 383.177334,
+        "min_ms": 376.856042,
+        "n": 5,
+        "p95_ms": 386.001708
+      },
+      "trigger_turn_prepare_ahead_ms": {
+        "max_ms": 137.017459,
+        "mean_ms": 135.1409418,
+        "median_ms": 135.513,
+        "min_ms": 133.21129200000001,
+        "n": 5,
+        "p95_ms": 137.017459
+      },
+      "trigger_turn_synchronous_ms": {
+        "max_ms": 521.663666,
+        "mean_ms": 514.1766915999999,
+        "median_ms": 514.184667,
+        "min_ms": 507.48974999999996,
+        "n": 5,
+        "p95_ms": 521.663666
+      }
+    },
+    "memory": {
+      "across_compaction": {
+        "active_token_reduction": 14129,
+        "active_tokens_after": 11944,
+        "active_tokens_before": 26073,
+        "note": "RSS includes allocator retention; the active-context token drop is the semantic compaction win",
+        "rss_after_kib": {
+          "kib": 42240,
+          "mib": 41.3
+        },
+        "rss_before_kib": {
+          "kib": 42240,
+          "mib": 41.3
+        },
+        "rss_delta_kib": 0,
+        "seed_tokens": 25800
+      },
+      "method": {
+        "context_window": 32768,
+        "peak_sampling_interval_ms": 20,
+        "rss_source": "ps -o rss= (kernel-reported, KiB)",
+        "settle_delay_ms": 150
+      },
+      "rss_baseline_kib": {
+        "kib": 7824,
+        "mib": 7.6
+      },
+      "tool_heavy_turn": {
+        "active_tokens_after": 606756,
+        "peak_over_before_kib": 17136,
+        "rss_after_kib": {
+          "kib": 39904,
+          "mib": 39.0
+        },
+        "rss_before_kib": {
+          "kib": 22752,
+          "mib": 22.2
+        },
+        "rss_peak_kib": {
+          "kib": 39888,
+          "mib": 39.0
+        },
+        "tools": 6
+      },
+      "turn_rss": {
+        "after_10_turns": {
+          "active_tokens": 4310,
+          "delta_over_baseline_kib": 12816,
+          "history_json_bytes": 20154,
+          "rss": {
+            "kib": 20640,
+            "mib": 20.2
+          }
+        },
+        "after_1_turns": {
+          "active_tokens": 431,
+          "delta_over_baseline_kib": 12816,
+          "history_json_bytes": 2016,
+          "rss": {
+            "kib": 20640,
+            "mib": 20.2
+          }
+        },
+        "after_50_turns": {
+          "active_tokens": 21550,
+          "delta_over_baseline_kib": 13552,
+          "history_json_bytes": 100795,
+          "rss": {
+            "kib": 21376,
+            "mib": 20.9
+          }
+        }
+      }
+    },
+    "provider_latency": {
+      "paced_reasoning_full_turn_ms": {
+        "max_ms": 208.894209,
+        "mean_ms": 194.4182388,
+        "median_ms": 194.223875,
+        "min_ms": 188.252625,
+        "n": 30,
+        "p95_ms": 198.960916
+      },
+      "paced_tool_call_full_turn_ms": {
+        "max_ms": 244.245625,
+        "mean_ms": 239.6975514333334,
+        "median_ms": 239.0073125,
+        "min_ms": 236.365292,
+        "n": 30,
+        "p95_ms": 243.67625
+      },
+      "reasoning_only_first_token_cold_ms": {
+        "max_ms": 21.119625,
+        "mean_ms": 18.016701333333334,
+        "median_ms": 18.020729000000003,
+        "min_ms": 15.242125,
+        "n": 30,
+        "p95_ms": 20.846166999999998
+      },
+      "reasoning_only_first_token_ms": {
+        "max_ms": 24.263625,
+        "mean_ms": 20.624354033333336,
+        "median_ms": 20.1600625,
+        "min_ms": 17.281000000000002,
+        "n": 30,
+        "p95_ms": 23.871833
+      },
+      "reasoning_only_full_turn_ms": {
+        "max_ms": 32.417375,
+        "mean_ms": 27.262448599999992,
+        "median_ms": 27.506979,
+        "min_ms": 23.016125,
+        "n": 30,
+        "p95_ms": 31.00475
+      },
+      "script": {
+        "context_window": 32768,
+        "note": "timings are taken at the harness event sink — what the Tauri shell relays to the UI",
+        "paced": {
+          "first_byte_delay_ms": 40,
+          "inter_chunk_delay_ms": 2
+        },
+        "reasoning_only": {
+          "delays_ms": [
+            0,
+            0
+          ],
+          "reasoning_chunks": 16,
+          "text_chunks": 24
+        }
+      },
+      "tool_call_first_tool_started_ms": {
+        "max_ms": 23.460542,
+        "mean_ms": 21.925643033333333,
+        "median_ms": 22.1270625,
+        "min_ms": 20.455041,
+        "n": 30,
+        "p95_ms": 23.116583
+      },
+      "tool_call_full_turn_ms": {
+        "max_ms": 419.552291,
+        "mean_ms": 80.84493886666664,
+        "median_ms": 69.148458,
+        "min_ms": 65.01233300000001,
+        "n": 30,
+        "p95_ms": 73.18195800000001
+      },
+      "tool_round_trip_read_file_ms": {
+        "max_ms": 237.67179099999998,
+        "mean_ms": 20.7211194,
+        "median_ms": 13.296521,
+        "min_ms": 11.826333,
+        "n": 30,
+        "p95_ms": 15.247666
+      },
+      "tool_round_trip_run_shell_ms": {
+        "max_ms": 144.39625,
+        "mean_ms": 23.172091666666674,
+        "median_ms": 18.972958499999997,
+        "min_ms": 16.912083000000003,
+        "n": 30,
+        "p95_ms": 20.91825
+      }
+    },
+    "startup": {
+      "app": {
+        "binary": "/Users/maxkongerskov/Projects/VibeCode3-Rust-performance/target/release/bundle/macos/VibeCode3.app/Contents/MacOS/VibeCode3",
+        "first-ipc_ms": {
+          "max_ms": 377.0,
+          "mean_ms": 365.8,
+          "median_ms": 366.0,
+          "min_ms": 358.0,
+          "n": 5,
+          "p95_ms": 377.0
+        },
+        "main_ms": {
+          "max_ms": 0.0,
+          "mean_ms": 0.0,
+          "median_ms": 0.0,
+          "min_ms": 0.0,
+          "n": 5,
+          "p95_ms": 0.0
+        },
+        "runs": 5,
+        "runs_with_first_ipc": 5,
+        "setup-complete_ms": {
+          "max_ms": 275.0,
+          "mean_ms": 261.4,
+          "median_ms": 261.0,
+          "min_ms": 252.0,
+          "n": 5,
+          "p95_ms": 275.0
+        },
+        "spawn_to_first_ipc_ms": {
+          "max_ms": 382.0,
+          "mean_ms": 373.0,
+          "median_ms": 374.0,
+          "min_ms": 364.0,
+          "n": 5,
+          "p95_ms": 382.0
+        },
+        "spawn_to_first_line_ms": {
+          "max_ms": 10.0,
+          "mean_ms": 7.2,
+          "median_ms": 7.0,
+          "min_ms": 5.0,
+          "n": 5,
+          "p95_ms": 10.0
+        },
+        "status": "ok",
+        "window-event_ms": {
+          "max_ms": 311.0,
+          "mean_ms": 299.6,
+          "median_ms": 300.0,
+          "min_ms": 291.0,
+          "n": 5,
+          "p95_ms": 311.0
+        },
+        "window-focused_ms": {
+          "max_ms": 311.0,
+          "mean_ms": 299.6,
+          "median_ms": 300.0,
+          "min_ms": 291.0,
+          "n": 5,
+          "p95_ms": 311.0
+        },
+        "windows-created_ms": {
+          "max_ms": 273.0,
+          "mean_ms": 260.2,
+          "median_ms": 260.0,
+          "min_ms": 251.0,
+          "n": 5,
+          "p95_ms": 273.0
+        }
+      },
+      "harness_session_new_ms": {
+        "max_ms": 0.535083,
+        "mean_ms": 0.2896708333333334,
+        "median_ms": 0.26939599999999997,
+        "min_ms": 0.196083,
+        "n": 30,
+        "p95_ms": 0.51575
+      },
+      "method": {
+        "marks": [
+          "main: probe created at run() entry (process main)",
+          "windows-created: top of the setup hook — Tauri builds config windows immediately before it",
+          "setup-complete: Tauri setup returned, state managed",
+          "window-event / window-focused: first builder-level window event — Focused(true) in every run (window on screen and key); creation-time Resized was not observed on macOS",
+          "first-ipc: first vibe_invoke handled (renderer JS alive — window with mounted UI)",
+          "spawn_to_first_line: exec → first probe line (loader + runtime)"
+        ],
+        "note": "probe is env-gated (VIBECODE3_BENCH_STARTUP=1); zero cost in normal runs",
+        "store": "isolated temp store per run"
+      },
+      "workspace_store_open_ms": {
+        "max_ms": 0.28454199999999996,
+        "mean_ms": 0.19986950000000003,
+        "median_ms": 0.18747950000000002,
+        "min_ms": 0.145875,
+        "n": 30,
+        "p95_ms": 0.276375
+      }
+    }
+  },
+  "options": {
+    "groups": [
+      "provider",
+      "compaction",
+      "memory",
+      "startup",
+      "bundle"
+    ],
+    "heavy_iterations": 5,
+    "iterations": 30,
+    "warmup": 5
+  },
+  "suite": "vibe-bench"
+}
