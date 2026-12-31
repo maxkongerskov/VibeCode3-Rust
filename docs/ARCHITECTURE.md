@@ -38,6 +38,8 @@ src-tauri  (Tauri v2 shell, single process)
         │    engine.rs        HarnessSession, turn loop, events, policy gate
         │    backend.rs       URL policy, OpenAI-compatible streaming client
         │    tools.rs         18 built-ins + plan state
+        │    cron.rs          cron suite over <store>/scheduledTasks (one JSON per task)
+        │    planmode.rs      enter/exit_plan_mode + host plan-approval reviewer
         │    permissions.rs   modes, rules, confinement, risk heuristics
         │    interaction.rs   approvals/questions/patch review oneshot desk
         │    checkpoints.rs   per-turn file snapshots + restore

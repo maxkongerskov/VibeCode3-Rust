@@ -387,8 +387,19 @@ pub fn authorize(input: &PolicyInput<'_>) -> PolicyDecision {
     }
 
     if input.mode == ExecutionMode::Plan {
+        // Schedule mutations carry their own Swift deny copy
+        // (`ToolAuthorization.scheduleConfirmCardTools` →
+        // `afterPlanApproveAsk`); `cron_list` short-circuits to allow
+        // before the plan gate even though it registers `.mutates`, and
+        // the plan-mode verbs are read-only so exit can still run.
+        if matches!(tool, "cron_create" | "cron_update" | "cron_delete") {
+            return PolicyDecision::Deny(crate::cron::PLAN_MODE_BLOCKED.into());
+        }
         let read_only = input.permission == ToolPermissionKind::ReadOnly
-            || matches!(tool, "create_plan" | "update_todo" | "revise_plan" | "ask_user")
+            || matches!(
+                tool,
+                "create_plan" | "update_todo" | "revise_plan" | "ask_user" | "cron_list"
+            )
             || (tool == "run_shell"
                 && input
                     .args
@@ -586,6 +597,55 @@ mod tests {
         let question = json!({"question": "Which?"});
         assert_eq!(
             authorize(&input("ask_user", ToolPermissionKind::ReadOnly, &question, ExecutionMode::Ask, workspace)),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn plan_mode_blocks_cron_mutations_with_the_swift_copy() {
+        let workspace = Path::new("/tmp/workspace");
+        let create = json!({"name": "n", "prompt": "p", "frequency": "daily"});
+        for tool in ["cron_create", "cron_update", "cron_delete"] {
+            assert_eq!(
+                authorize(&input(tool, ToolPermissionKind::Mutates, &create, ExecutionMode::Plan, workspace)),
+                PolicyDecision::Deny(crate::cron::PLAN_MODE_BLOCKED.into())
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mode_still_allows_cron_list_and_plan_mode_verbs() {
+        let workspace = Path::new("/tmp/workspace");
+        // Swift's authorization pipeline short-circuits cron_list to allow
+        // in every mode — it registers `.mutates` but never shows a card.
+        assert_eq!(
+            authorize(&input("cron_list", ToolPermissionKind::Mutates, &json!({}), ExecutionMode::Plan, workspace)),
+            PolicyDecision::Allow
+        );
+        for (tool, args) in [
+            ("enter_plan_mode", json!({})),
+            ("exit_plan_mode", json!({"plan": "1. do it"})),
+        ] {
+            assert_eq!(
+                authorize(&input(tool, ToolPermissionKind::ReadOnly, &args, ExecutionMode::Plan, workspace)),
+                PolicyDecision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn ask_mode_confirms_cron_mutations_and_full_access_skips_the_card() {
+        let workspace = Path::new("/tmp/workspace");
+        let create = json!({"name": "n", "prompt": "p", "frequency": "daily"});
+        // Swift confirm-card family: Ask wants a confirmation before the
+        // tool body runs.
+        assert!(matches!(
+            authorize(&input("cron_create", ToolPermissionKind::Mutates, &create, ExecutionMode::Ask, workspace)),
+            PolicyDecision::Ask { .. }
+        ));
+        // Full access never cards (Swift: `!= .full` check).
+        assert_eq!(
+            authorize(&input("cron_create", ToolPermissionKind::Mutates, &create, ExecutionMode::Full, workspace)),
             PolicyDecision::Allow
         );
     }
