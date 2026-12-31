@@ -94,6 +94,38 @@ never evicted). `engine:start`:
 `capabilities.inspect`, `settings.update`, `checkpoint.list`, `checkpoint.restore` and `close`
 work. Commands that are not ported return explicit errors (see README).
 
+### Compaction
+
+Active context is the slice from the last `[Compacted: ...]` system message onward; the full
+transcript (including inactive prefix) stays persisted for history/rewind. `compact_history`
+picks a cut that never orphans tool results, summarizes the prefix with the session's own model
+(tool-free, temperature 0.2, bounded transcript render) and fails open to a deterministic
+extractive summary. An optional focus line is preserved inside the boundary text. Manual
+`context.compact` runs between turns; the loop compacts proactively when the token estimate
+crosses the per-window trigger before a request.
+
+### Recovery
+
+`TurnJournal` writes a JSONL journal per turn under
+`<store>/recovery-<sha256(sessionId)>/turns/<turnId>.jsonl` plus a safe-point snapshot with a
+SHA-256 receipt. `session.start` reconciles journals whose owning pid is dead (appending an
+explicit `turn.interrupted` boundary) and offers `resumableTurnId` only when the requested turn
+is the latest journal, the turn.start scope hash matches (session id, workspace, backend,
+model, permission, effort, rules, settings), the snapshot digest matches its receipt, the last
+event is the safe point followed only by `turn.interrupted`, and the session runs sandboxed.
+Any effect after the safe point (tool dispatch, approval, steer, resume.block, checkpoint
+restore, compaction) permanently blocks resume — human inspection required. `turn.resume`
+consumes the old point (`turn.resumed` marker) and continues the saved conversation without
+replaying the user message.
+
+### Background jobs
+
+`BackgroundJobs` owns shell jobs (`run_shell {background:true}`, spawned under the same
+sandbox profile) and subagent registrations. Snapshots expose live output while running;
+completion publishes a `background.job.completed` wake event plus a pending-completion queue.
+`get_task_output` / `wait_tasks` (wait_all/wait_any) / `kill_task` / `list_background_jobs`
+are first-class tools; `jobs.list` / `jobs.kill` are session IPC.
+
 ### Turn loop
 
 ```text
@@ -205,14 +237,15 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
 ## 10. Parity roadmap (next phases)
 
 **P1 — Engine parity (highest priority)**
-1. Anthropic native Messages transport; OpenAI Responses API; provider compatibility overrides.
-2. Thinking/effort mapping per model family + truthful `thinkingSupported`.
-3. Manual compaction + safe-point resume/turn journal recovery matrix.
-4. Hooks dispatch; MCP stdio/HTTP/SSE + OAuth tasks; background shell jobs + wake events.
-5. Browser/computer-use tools + policies; execute_code; project_diagnostics tool; git commit/PR;
+1. ~~Anthropic/Gemini/Responses transports; thinking/effort~~ done.
+2. ~~Manual compaction + safe-point resume/turn journal recovery~~ done
+   (remaining: full interruption matrix qualification).
+3. Hooks dispatch; MCP stdio/HTTP/SSE + OAuth tasks.
+4. Browser/computer-use tools + policies; execute_code; project_diagnostics tool; git commit/PR;
    subagents/task; memory search/consolidation.
-6. Full tool semantics alignment (SEARCH/REPLACE whitespace/`...` cascade, hunk ledger/diff cards,
+5. Full tool semantics alignment (SEARCH/REPLACE whitespace/`...` cascade, hunk ledger/diff cards,
    read-before-edit edge cases, large output budgets).
+6. Provider compatibility overrides; prompt-cache keys; list-models enrichment parity.
 
 **P2 — Workspace/UI parity**
 1. Remote control gateways; automation due scheduler tick; MCP task IPC/events.

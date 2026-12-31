@@ -99,12 +99,10 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 
 These return explicit errors/defaults in this build — they never pretend to work:
 
-- **Providers**: Anthropic native Messages transport; OpenAI Responses API; thinking/effort
-  parameter application (effort is accepted/stored but `thinkingSupported` is reported `false`).
-- **Engine**: manual compaction (`context.compact` → `invalid_state`), `turn.resume` recovery,
-  hooks, MCP servers/OAuth/tasks, browser tools, computer-use tools, background shell jobs
-  (`jobs.list` is empty; background `run_shell` returns an error), `execute_code`,
-  `project_diagnostics` tool, turn journal/recovery snapshots.
+- **Engine**: hooks dispatch, MCP servers/OAuth/tasks, browser tools, computer-use tools,
+  `execute_code`, `project_diagnostics` tool, subagents/`task` tool, git commit/PR tools,
+  provider compatibility overrides, prompt-cache keys per transport, list-models enrichment
+  parity (LM Studio/Ollama native APIs).
 - **Workspace/UI**: remote control gateways, background automation scheduler ticks (run-now and
   complete work), MCP OAuth/tasks, folder selection in attachment picker (file picker works;
   dropped folders/paths work), synchronous `putSessionSync` (async fallback is used),
