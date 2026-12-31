@@ -673,6 +673,7 @@ pub fn all_registered_schemas() -> Vec<ToolSchema> {
                 "query": string_prop("Keyword to match in tool names and descriptions."),
                 "limit": int_prop("Max matches to return. Default 8.")
             }), &["query"]),
+        },
         // AgentCore CronTools schemas, verbatim (descriptions unescaped
         // from Swift line continuations). Offered like VibeCode2 offers
         // them: in the catalog, never withheld.
