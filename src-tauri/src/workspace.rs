@@ -8,11 +8,15 @@ use std::io::Write;
 use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_dialog::DialogExt;
+use vibe_harness::mcp_oauth::{
+    McpOAuthConfig, McpOAuthCoordinator, McpAuthorizationStart, OAUTH_CALLBACK_TIMEOUT_SECS,
+};
 use vibe_harness::permissions::lexical_normalize;
 use vibe_protocol::PermissionRule;
 use vibe_workspace::project::{
@@ -32,6 +36,7 @@ use vibe_workspace::worktree::{
     revert_worktree_file, worktree_branch, worktree_dir, WorktreeHandle,
 };
 
+use crate::engine::DEFAULT_CHAT_KEY;
 use crate::state::AppState;
 use crate::remote;
 
@@ -41,6 +46,50 @@ fn arg<'a>(args: &'a [Value], index: usize) -> Option<&'a Value> {
 
 fn arg_str<'a>(args: &'a [Value], index: usize) -> Option<&'a str> {
     arg(args, index).and_then(Value::as_str)
+}
+
+/// TS protocol `MAX_USER_ATTACHMENTS` — the pick dialog's per-request cap.
+const MAX_USER_ATTACHMENTS: usize = 4;
+
+enum DialogKind {
+    Files,
+    Folders,
+}
+
+/// Collect the picked paths from one Tauri file/folder dialog. `None` from the
+/// dialog (cancelled) reads as an empty selection, matching the TS handler's
+/// `canceled || filePaths.length === 0` branch.
+fn dialog_paths<R: tauri::Runtime>(
+    builder: tauri_plugin_dialog::FileDialogBuilder<R>,
+    kind: DialogKind,
+) -> Vec<String> {
+    let picked = match kind {
+        DialogKind::Files => builder.blocking_pick_files(),
+        DialogKind::Folders => builder.blocking_pick_folders(),
+    };
+    picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|file| file.into_path().ok())
+        .map(|path| path.to_string_lossy().to_string())
+        .collect()
+}
+
+/// Shared tail of the TS `workspace:pick-attachments` handler: at most
+/// `MAX_USER_ATTACHMENTS` attachments are prepared, and a larger selection
+/// gets an explicit error row appended.
+fn prepare_picked_attachments(paths: Vec<String>, root: &Path, store_dir: &Path) -> Vec<Value> {
+    let over_limit = paths.len() > MAX_USER_ATTACHMENTS;
+    let mut results = Vec::new();
+    for path in paths.into_iter().take(MAX_USER_ATTACHMENTS) {
+        results.push(prepare_attachment(AttachmentSource::Path(path), root, store_dir));
+    }
+    if over_limit {
+        results.push(json!({
+            "error": format!("Attach up to {MAX_USER_ATTACHMENTS} items at once.")
+        }));
+    }
+    results
 }
 
 fn normalize_abs(raw: &str) -> Option<String> {
@@ -406,6 +455,246 @@ fn dispatch_automation(state: &AppState, app: &AppHandle, id: &str) -> Value {
         json!({"automation": next, "runId": run_id, "sessionId": target.id}),
     );
     json!({"ok": true, "runId": run_id})
+}
+
+// ───────────────────── MCP OAuth IPC (src/main/mcp-oauth.ts) ─────────────────────
+//
+// The TS main kept its own OAuth scaffold: metadata discovery, dynamic
+// client registration, a loopback callback server and a token file under the
+// store dir. The Rust harness ports the flow itself (PKCE, callback server,
+// token exchange, refresh) from AgentCore's Swift files and exposes it per
+// session as `HarnessSession::mcp_oauth()`. This wiring ports the
+// TS-main-specific halves — discovery, registration and the browser open —
+// in the shell and drives the session's coordinator for the rest.
+
+/// TS mcp-oauth.ts fallback client id (`let clientId = 'vibecode2'`); the
+/// registration client_name is the ported TS value too.
+const MCP_OAUTH_FALLBACK_CLIENT_ID: &str = "vibecode2";
+const MCP_OAUTH_CLIENT_NAME: &str = "VibeCode2";
+
+/// The OAuth endpoints the TS main discovered for a server.
+#[derive(Debug)]
+struct McpOAuthMetadata {
+    authorization_endpoint: String,
+    token_endpoint: String,
+    registration_endpoint: Option<String>,
+}
+
+/// Resolve the coordinator for an OAuth IPC call. The renderer passes no
+/// chat key (the bridge sends `[id, url]`), so the session is looked up
+/// like an engine command would: the default chat key first, then the most
+/// recently used session — the active chat. When no engine session is open,
+/// every session this shell starts shares the same store dir (and therefore
+/// the same `<store>/engine/mcp_credentials.json`), so a store-rooted
+/// coordinator keeps status and begin reachable before the first start,
+/// exactly like the TS main's always-available token file.
+fn mcp_oauth_coordinator(state: &AppState, chat_key: Option<&str>) -> Arc<McpOAuthCoordinator> {
+    if let Ok(pool) = state.pool.lock() {
+        if let Some(key) = chat_key.filter(|key| !key.is_empty() && key.len() <= 200) {
+            if let Some(session) = pool.sessions.get(key) {
+                return Arc::clone(session.mcp_oauth());
+            }
+        }
+        if let Some(session) = pool.sessions.get(DEFAULT_CHAT_KEY) {
+            return Arc::clone(session.mcp_oauth());
+        }
+        let active = pool
+            .sessions
+            .iter()
+            .max_by_key(|(key, _)| pool.last_used.get(*key).copied().unwrap_or(0))
+            .map(|(_, session)| Arc::clone(session));
+        if let Some(session) = active {
+            return Arc::clone(session.mcp_oauth());
+        }
+    }
+    Arc::new(McpOAuthCoordinator::new(
+        vibe_harness::mcp_oauth::McpTokenStore::default_path(state.store.store_path()),
+    ))
+}
+
+/// TS `mcp:oauth:status`: read the token store for `(id, url)`. The TS file
+/// also kept the token endpoint for refresh; the harness's Swift-format
+/// credential does not (the endpoints arrive at refresh time), so
+/// `canRefresh` here means "a refresh token is stored".
+fn mcp_oauth_status_value(
+    coordinator: &McpOAuthCoordinator,
+    raw_id: Option<&str>,
+    raw_url: Option<&str>,
+) -> Value {
+    let id = raw_id.map(str::trim).unwrap_or_default();
+    let url = raw_url.map(str::trim).filter(|url| !url.is_empty()).unwrap_or_default();
+    let key = McpOAuthCoordinator::token_key(id, url);
+    let credential = coordinator.token_store().load(&key);
+    let expires_at = credential
+        .as_ref()
+        .and_then(|credential| credential.expires_at)
+        .map(|secs| (secs * 1000.0).round() as u64);
+    let can_refresh = credential
+        .as_ref()
+        .and_then(|credential| credential.refresh_token.as_deref())
+        .is_some();
+    json!({
+        "signedIn": coordinator.is_authenticated(id, url),
+        "expiresAt": expires_at,
+        "canRefresh": can_refresh
+    })
+}
+
+async fn fetch_json_object(client: &reqwest::Client, url: &str, timeout: Duration) -> Option<serde_json::Map<String, Value>> {
+    let response = client.get(url).timeout(timeout).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<Value>().await.ok()?.as_object().cloned()
+}
+
+/// TS mcp-oauth.ts discovery: `<origin>/.well-known/oauth-authorization-server`
+/// first; on failure `<origin>/.well-known/oauth-protected-resource` → its
+/// first `authorization_servers` entry → that server's metadata. Errors keep
+/// the TS wording.
+async fn discover_mcp_oauth_metadata(
+    client: &reqwest::Client,
+    raw_url: &str,
+) -> Result<McpOAuthMetadata, String> {
+    let url = reqwest::Url::parse(raw_url)
+        .map_err(|_| "MCP OAuth needs an http(s) server URL.".to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        // The begin handler already rejects non-http(s) inputs; the guard
+        // here keeps the helper honest on its own.
+        return Err("MCP OAuth needs an http(s) server URL.".to_string());
+    }
+    let origin = url.origin().ascii_serialization();
+    let timeout = Duration::from_secs(10);
+    let direct = fetch_json_object(
+        client,
+        &format!("{origin}/.well-known/oauth-authorization-server"),
+        timeout,
+    )
+    .await;
+    let metadata = match direct {
+        Some(metadata) => Some(metadata),
+        None => {
+            let protected = fetch_json_object(
+                client,
+                &format!("{origin}/.well-known/oauth-protected-resource"),
+                timeout,
+            )
+            .await;
+            let server = protected
+                .as_ref()
+                .and_then(|meta| meta.get("authorization_servers"))
+                .and_then(Value::as_array)
+                .and_then(|list| list.first())
+                .and_then(Value::as_str)
+                .map(|server| server.trim_end_matches('/').to_string());
+            match server {
+                Some(server) => {
+                    fetch_json_object(
+                        client,
+                        &format!("{server}/.well-known/oauth-authorization-server"),
+                        timeout,
+                    )
+                    .await
+                }
+                None => None,
+            }
+        }
+    };
+    let Some(metadata) = metadata else {
+        return Err("Could not discover OAuth metadata for this MCP server.".to_string());
+    };
+    let endpoint = |key: &str| metadata.get(key).and_then(Value::as_str).map(str::to_string);
+    let (Some(authorization_endpoint), Some(token_endpoint)) =
+        (endpoint("authorization_endpoint"), endpoint("token_endpoint"))
+    else {
+        return Err("OAuth metadata is missing authorization/token endpoints.".to_string());
+    };
+    Ok(McpOAuthMetadata {
+        authorization_endpoint,
+        token_endpoint,
+        registration_endpoint: endpoint("registration_endpoint"),
+    })
+}
+
+/// TS dynamic client registration: POST the client metadata with the live
+/// loopback redirect URI; any failure falls back to the static client id.
+async fn register_oauth_client(
+    client: &reqwest::Client,
+    registration_endpoint: &str,
+    redirect_uri: &str,
+) -> Option<String> {
+    let response = client
+        .post(registration_endpoint)
+        .timeout(Duration::from_secs(10))
+        .header("content-type", "application/json")
+        .json(&json!({
+            "client_name": MCP_OAUTH_CLIENT_NAME,
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response
+        .json::<Value>()
+        .await
+        .ok()?
+        .get("client_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Swap the `client_id` query parameter of an already-built authorize URL
+/// for the id dynamic registration issued. TS assembled its authorize URL
+/// only after registration; the harness coordinator builds it while arming
+/// the flow, so the swap reproduces TS's final URL and order.
+fn rebuild_authorize_url_with_client(raw: &str, client_id: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw).ok()?;
+    let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    let mut replaced = false;
+    url.query_pairs_mut().clear();
+    for (key, value) in pairs {
+        if key == "client_id" {
+            if !replaced {
+                url.query_pairs_mut().append_pair("client_id", client_id);
+                replaced = true;
+            }
+            continue;
+        }
+        url.query_pairs_mut().append_pair(&key, &value);
+    }
+    if !replaced {
+        url.query_pairs_mut().append_pair("client_id", client_id);
+    }
+    Some(url.to_string())
+}
+
+/// Open an http(s) URL in the system browser — the TS main used
+/// `shell.openExternal` for the authorize URL. Only http(s) URLs are ever
+/// opened: the URL comes from the server's discovery metadata and the
+/// loopback redirect, never straight from the renderer. (The TS flow
+/// ignored a failed open and then waited forever for a redirect; failing
+/// the flow here is the honest version.)
+fn open_in_browser(raw_url: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(raw_url)
+        .map_err(|_| "Could not open the sign-in page: invalid URL.".to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("Could not open the sign-in page: only http(s) URLs are opened.".into());
+    }
+    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let status = Command::new(program)
+        .arg(url.as_str())
+        .status()
+        .map_err(|error| format!("Could not open the sign-in page in a browser: {error}"))?;
+    if !status.success() {
+        return Err("Could not open the sign-in page in a browser.".into());
+    }
+    Ok(())
 }
 
 pub async fn handle_workspace(
@@ -919,22 +1208,50 @@ pub async fn handle_workspace(
             let Some(root) = command_root(state, arg(args, 0)) else {
                 return Ok(json!([{"error": "Open a chat before attaching files."}]));
             };
-            let picked = app
-                .dialog()
-                .file()
-                .set_title("Attach files or folders")
-                .blocking_pick_files();
-            let Some(paths) = picked else { return Ok(json!([])) };
-            let mut results = Vec::new();
-            for file in paths.into_iter().take(4) {
-                let Ok(path) = file.into_path() else { continue };
-                results.push(prepare_attachment(
-                    AttachmentSource::Path(path.to_string_lossy().to_string()),
-                    &root,
-                    store.store_path(),
-                ));
+            // VibeCode2's Electron dialog selected files AND folders in one
+            // dialog (`openFile` + `openDirectory` + `multiSelections`).
+            // Tauri's dialog cannot mix the two selection modes, so this
+            // adaptation splits them while keeping every outcome reachable:
+            //
+            // - arg 1 may name the mode explicitly (`"files"` or `"folders"`);
+            // - when it is absent — exactly what today's renderer sends — the
+            //   file dialog opens first and, if it comes back empty or
+            //   cancelled, a folder dialog follows, so attaching a folder stays
+            //   reachable from the same Attach button with no renderer change.
+            //
+            // Every picked path, file or folder, runs through the same
+            // `prepare_attachment` pipeline; folders expand through the
+            // existing `expand_dropped_folder` branch.
+            let explicit_mode = arg_str(args, 1).map(str::trim).filter(|mode| !mode.is_empty());
+            if let Some(mode) = explicit_mode {
+                if mode != "files" && mode != "folders" {
+                    return Ok(json!([{"error": "Invalid attachment picker mode."}]));
+                }
             }
-            Ok(Value::Array(results))
+            let paths: Vec<String> = if explicit_mode == Some("folders") {
+                dialog_paths(
+                    app.dialog().file().set_title("Attach folders"),
+                    DialogKind::Folders,
+                )
+            } else {
+                let files = dialog_paths(
+                    app.dialog().file().set_title("Attach files or folders"),
+                    DialogKind::Files,
+                );
+                if !files.is_empty() || explicit_mode == Some("files") {
+                    files
+                } else {
+                    dialog_paths(
+                        app.dialog().file().set_title("Attach folders"),
+                        DialogKind::Folders,
+                    )
+                }
+            };
+            Ok(Value::Array(prepare_picked_attachments(
+                paths,
+                &root,
+                store.store_path(),
+            )))
         }
         "workspace:dropped-attachment" => {
             let Some(root) = command_root(state, arg(args, 0)) else {
@@ -1137,8 +1454,93 @@ pub async fn handle_workspace(
                 "durationMs": 0
             }))
         }
-        "mcp:oauth:status" => Ok(json!({"signedIn": false, "expiresAt": null})),
-        "mcp:oauth:begin" => Ok(json!({"ok": false, "error": "MCP OAuth is not yet available in the Rust harness port."})),
+        "mcp:oauth:status" => {
+            // TS mcp-oauth.ts: status is a plain token-store read for
+            // (server id, server url) — no engine session required.
+            let coordinator = mcp_oauth_coordinator(state, arg_str(args, 2));
+            Ok(mcp_oauth_status_value(&coordinator, arg_str(args, 0), arg_str(args, 1)))
+        }
+        "mcp:oauth:begin" => {
+            // Port of the TS mcp:oauth:begin handler: discover the server's
+            // OAuth metadata, arm the Authorization Code + PKCE flow on the
+            // active session's coordinator, dynamically register the client
+            // when the server offers it, open the authorize URL in the
+            // system browser, then await the loopback callback and token
+            // exchange. The TS handler kept the invoke pending for the whole
+            // browser flow; this one does too, bounded by the harness's
+            // 300 s callback timeout. The authorize URL is returned in the
+            // reply for the renderer's records — the shell already opened
+            // it, which is the only way the flow completes without a
+            // renderer change.
+            let server_id = arg_str(args, 0).map(str::trim).unwrap_or_default();
+            let raw_url = arg_str(args, 1).map(str::trim).unwrap_or_default();
+            if server_id.is_empty() || !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+                return Ok(json!({"ok": false, "error": "MCP OAuth needs an http(s) server URL."}));
+            }
+            let coordinator = mcp_oauth_coordinator(state, arg_str(args, 2));
+            let metadata = match discover_mcp_oauth_metadata(&state.http, raw_url).await {
+                Ok(metadata) => metadata,
+                Err(error) => return Ok(json!({"ok": false, "error": error})),
+            };
+            // The coordinator takes the OAuth endpoints statically (Swift
+            // parity — no discovery below the shell); the discovered
+            // endpoints are what the TS main assembled into its flow.
+            let config = McpOAuthConfig {
+                client_id: MCP_OAUTH_FALLBACK_CLIENT_ID.to_string(),
+                authorization_url: metadata.authorization_endpoint.clone(),
+                token_url: metadata.token_endpoint.clone(),
+                scopes: Vec::new(),
+                client_secret: None,
+                callback_port: None,
+            };
+            let mut pending = match coordinator
+                .begin_authorization(server_id, raw_url, &config)
+                .await
+            {
+                // The harness dedups concurrent flows (Swift parity);
+                // a stored, still-valid token answers ok directly.
+                Ok(McpAuthorizationStart::AlreadyAuthenticated(_)) => {
+                    return Ok(json!({"ok": true, "url": Value::Null, "signedIn": true}));
+                }
+                Ok(McpAuthorizationStart::Pending(pending)) => pending,
+                Err(error) => return Ok(json!({"ok": false, "error": error.to_string()})),
+            };
+            // TS order: callback server up, then dynamic registration with
+            // the live redirect URI, then the authorize URL carries the
+            // issued client id.
+            if let Some(registration_endpoint) = metadata.registration_endpoint.as_deref() {
+                if let Some(client_id) =
+                    register_oauth_client(&state.http, registration_endpoint, &pending.redirect_uri)
+                        .await
+                {
+                    pending.config.client_id = client_id.clone();
+                    if let Some(url) = rebuild_authorize_url_with_client(&pending.authorize_url, &client_id) {
+                        pending.authorize_url = url;
+                    }
+                }
+            }
+            let authorize_url = pending.authorize_url.clone();
+            if let Err(error) = open_in_browser(&authorize_url) {
+                return Ok(json!({"ok": false, "error": error}));
+            }
+            match coordinator
+                .complete_authorization(pending, OAUTH_CALLBACK_TIMEOUT_SECS)
+                .await
+            {
+                Ok(_) => Ok(json!({"ok": true, "url": authorize_url})),
+                Err(error) => Ok(json!({"ok": false, "error": error.to_string()})),
+            }
+        }
+        // mcp:task:start/cancel/list/clear stay stubs on purpose. The TS
+        // feature is real (src/main/mcp-tasks.ts: a task-capable MCP tool
+        // runner — stdio JSON-RPC child processes or streamable-HTTP
+        // servers, `tools/call` with `task: {ttl}`, `tasks/get` /
+        // `tasks/result` / `tasks/cancel` polling, MAX_TASKS=30 and
+        // `mcp:task:update` events). The Rust harness has no counterpart:
+        // vibe-harness's MCP support is a per-session client pool used
+        // inside turns, with no task registry, no long-running task
+        // polling and no task events. Porting it means building that
+        // runner as a new subsystem, not wiring an existing hook.
         "mcp:task:start" => Ok(json!({"ok": false, "error": "MCP tasks are not yet available in the Rust harness port."})),
         "mcp:task:cancel" => Ok(json!(false)),
         "mcp:task:list" => Ok(json!([])),
@@ -1176,5 +1578,262 @@ pub async fn run_automation_scheduler(state: Arc<AppState>, app: AppHandle) {
         for id in due_ids {
             let _ = dispatch_automation(state, &app, &id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loopback_mock::MockServer;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn picked_attachments_prepare_files_and_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::write(root.join("hello.txt"), "hi there").unwrap();
+        let folder = root.join("notes");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.txt"), "note a").unwrap();
+        fs::write(folder.join("b.txt"), "note b").unwrap();
+
+        let results = prepare_picked_attachments(
+            vec![
+                root.join("hello.txt").to_string_lossy().to_string(),
+                folder.to_string_lossy().to_string(),
+            ],
+            root,
+            root,
+        );
+        assert_eq!(results.len(), 2, "results: {results:?}");
+        assert_eq!(results[0]["kind"], json!("file"));
+        assert_eq!(results[0]["label"], json!("hello.txt"));
+        assert_eq!(results[0]["content"], json!("hi there"));
+        // Folders flow through the expand_dropped_folder branch: a listing,
+        // not the directory's bytes.
+        assert_eq!(results[1]["kind"], json!("folder"));
+        assert_eq!(results[1]["name"], json!("notes"));
+        assert_eq!(results[1]["label"], json!("notes"));
+        let content = results[1]["content"].as_str().expect("folder content");
+        assert!(content.contains("a.txt") && content.contains("b.txt"), "content: {content}");
+        assert_eq!(results[1]["detail"], json!("Folder listing"));
+    }
+
+    #[test]
+    fn picked_attachments_cap_selection_with_error_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let paths: Vec<String> = (0..5)
+            .map(|index| {
+                let path = root.join(format!("file{index}.txt"));
+                fs::write(&path, "x").unwrap();
+                path.to_string_lossy().to_string()
+            })
+            .collect();
+
+        let results = prepare_picked_attachments(paths, root, root);
+        assert_eq!(results.len(), MAX_USER_ATTACHMENTS + 1);
+        let prepared = &results[..MAX_USER_ATTACHMENTS];
+        assert!(prepared
+            .iter()
+            .all(|result| result.get("error").is_none()));
+        assert_eq!(
+            results[MAX_USER_ATTACHMENTS],
+            json!({"error": "Attach up to 4 items at once."})
+        );
+    }
+
+    #[test]
+    fn picked_attachments_empty_selection_is_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(prepare_picked_attachments(Vec::new(), dir.path(), dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn oauth_metadata_discovery_direct_and_via_protected_resource() {
+        let server = MockServer::spawn(Arc::new(|method, path, _body| {
+            if path == "/.well-known/oauth-authorization-server" {
+                return Some((
+                    200,
+                    json!({
+                        "authorization_endpoint": "https://auth.example/authorize",
+                        "token_endpoint": "https://auth.example/token"
+                    })
+                    .to_string(),
+                ));
+            }
+            let _ = method;
+            None
+        }));
+        let client = reqwest::Client::new();
+        let metadata = discover_mcp_oauth_metadata(&client, &server.origin())
+            .await
+            .expect("direct discovery");
+        assert_eq!(metadata.authorization_endpoint, "https://auth.example/authorize");
+        assert_eq!(metadata.token_endpoint, "https://auth.example/token");
+        assert!(metadata.registration_endpoint.is_none());
+
+        // Indirect: no authorization-server doc at the origin, but the
+        // protected-resource doc names one. The server's own origin is only
+        // known after spawn, so the handler reads it from a shared slot.
+        let server_origin = Arc::new(Mutex::new(String::new()));
+        let origin_slot = Arc::clone(&server_origin);
+        let server = MockServer::spawn(Arc::new(move |_method, path, _body| match path {
+            "/.well-known/oauth-authorization-server" => Some((404, String::new())),
+            "/.well-known/oauth-protected-resource" => Some((
+                200,
+                json!({"authorization_servers": [origin_slot.lock().unwrap().clone()]}).to_string(),
+            )),
+            "/as/.well-known/oauth-authorization-server" => Some((
+                200,
+                json!({
+                    "authorization_endpoint": "https://auth.example/authorize",
+                    "token_endpoint": "https://auth.example/token",
+                    "registration_endpoint": "https://auth.example/register"
+                })
+                .to_string(),
+            )),
+            _ => None,
+        }));
+        *server_origin.lock().unwrap() = format!("{}/as", server.origin());
+        let metadata = discover_mcp_oauth_metadata(&client, &server.origin())
+            .await
+            .expect("indirect discovery");
+        assert_eq!(metadata.authorization_endpoint, "https://auth.example/authorize");
+        assert_eq!(metadata.token_endpoint, "https://auth.example/token");
+        assert_eq!(metadata.registration_endpoint.as_deref(), Some("https://auth.example/register"));
+    }
+
+    #[tokio::test]
+    async fn oauth_metadata_discovery_errors_match_ts_wording() {
+        // No metadata anywhere: the TS error line.
+        let server = MockServer::spawn(Arc::new(|_method, _path, _body| None));
+        let client = reqwest::Client::new();
+        let error = discover_mcp_oauth_metadata(&client, &server.origin())
+            .await
+            .expect_err("unreachable server");
+        assert_eq!(error, "Could not discover OAuth metadata for this MCP server.");
+
+        // Metadata exists but lacks the endpoints.
+        let server = MockServer::spawn(Arc::new(|_method, _path, _body| {
+            Some((200, json!({"authorization_endpoint": "https://auth.example/authorize"}).to_string()))
+        }));
+        let error = discover_mcp_oauth_metadata(&client, &server.origin())
+            .await
+            .expect_err("incomplete metadata");
+        assert_eq!(error, "OAuth metadata is missing authorization/token endpoints.");
+
+        // A non-http(s) input never reaches the network.
+        let error = discover_mcp_oauth_metadata(&client, "ftp://example")
+            .await
+            .expect_err("invalid url");
+        assert_eq!(error, "MCP OAuth needs an http(s) server URL.");
+    }
+
+    #[tokio::test]
+    async fn oauth_registration_posts_the_ts_client_body() {
+        let seen_bodies: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies = Arc::clone(&seen_bodies);
+        let server = MockServer::spawn(Arc::new(move |method, path, body| {
+            if method == "POST" && path == "/register" {
+                let mut seen = bodies.lock().unwrap();
+                seen.push((path.to_string(), body.to_string()));
+                return Some((200, json!({"client_id": "issued-7"}).to_string()));
+            }
+            None
+        }));
+        let client = reqwest::Client::new();
+        let redirect_uri = "http://127.0.0.1:49152/callback";
+        let issued = register_oauth_client(
+            &client,
+            &format!("{}/register", server.origin()),
+            redirect_uri,
+        )
+        .await;
+        assert_eq!(issued.as_deref(), Some("issued-7"));
+        let seen = seen_bodies.lock().unwrap();
+        let posted: Value = serde_json::from_str(&seen[0].1).expect("registration body is JSON");
+        // The TS registration body, verbatim.
+        assert_eq!(
+            posted,
+            json!({
+                "client_name": "VibeCode2",
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_registration_failure_falls_back_to_none() {
+        let server = MockServer::spawn(Arc::new(|_method, _path, _body| Some((500, String::new()))));
+        let client = reqwest::Client::new();
+        assert!(
+            register_oauth_client(&client, &format!("{}/register", server.origin()), "http://127.0.0.1:1/callback")
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn authorize_url_client_id_swap() {
+        let url = "https://auth.example/authorize?response_type=code&client_id=vibecode2&redirect_uri=http%3A%2F%2F127.0.0.1%3A49152%2Fcallback&state=st&code_challenge=ch&code_challenge_method=S256";
+        let swapped = rebuild_authorize_url_with_client(url, "issued-7").expect("rebuild");
+        let parsed = reqwest::Url::parse(&swapped).expect("valid url");
+        let pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("response_type".into(), "code".into()),
+                ("client_id".into(), "issued-7".into()),
+                ("redirect_uri".into(), "http://127.0.0.1:49152/callback".into()),
+                ("state".into(), "st".into()),
+                ("code_challenge".into(), "ch".into()),
+                ("code_challenge_method".into(), "S256".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn oauth_status_reads_the_token_store_like_the_ts_handler() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let coordinator = McpOAuthCoordinator::new(dir.path().join("mcp_credentials.json"));
+        // Signed out with no stored credential.
+        let signed_out = mcp_oauth_status_value(&coordinator, Some("server"), Some("https://server.example/mcp"));
+        assert_eq!(signed_out["signedIn"], json!(false));
+        assert_eq!(signed_out["expiresAt"], Value::Null);
+        assert_eq!(signed_out["canRefresh"], json!(false));
+
+        // Store a credential the way the coordinator's token exchange does.
+        let key = McpOAuthCoordinator::token_key("server", "https://server.example/mcp");
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or_default()
+            + 3600.0;
+        coordinator
+            .token_store()
+            .save(
+                &key,
+                &vibe_harness::mcp_oauth::McpOAuthCredential::new(
+                    "vibecode2",
+                    "token-1",
+                    Some("refresh-1".into()),
+                    vec![],
+                    Some(expires_at),
+                ),
+            )
+            .expect("save credential");
+        let signed_in = mcp_oauth_status_value(&coordinator, Some("server"), Some("https://server.example/mcp"));
+        assert_eq!(signed_in["signedIn"], json!(true));
+        assert_eq!(signed_in["canRefresh"], json!(true));
+        let expires_ms = signed_in["expiresAt"].as_u64().expect("expiresAt ms");
+        assert!((expires_ms as f64 - expires_at * 1000.0).abs() < 5.0, "seconds → ms");
+
+        // An empty id (the TS `key('', url)` lookup) reports signed out.
+        let empty = mcp_oauth_status_value(&coordinator, Some(""), None);
+        assert_eq!(empty["signedIn"], json!(false));
     }
 }
