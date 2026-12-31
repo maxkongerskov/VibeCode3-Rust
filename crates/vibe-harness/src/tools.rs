@@ -163,6 +163,16 @@ pub struct ToolRuntime {
     pub turn_id: String,
     pub plan: Arc<Mutex<Option<Plan>>>,
     pub hooks: Arc<crate::hooks::HookDispatcher>,
+    /// Conversation (engine session) id — the per-conversation key for
+    /// conversation-scoped state like the skill tool gate (Swift
+    /// `ToolContext.conversationID`; children inherit their parent's key).
+    pub conversation_id: String,
+    /// Settings-disabled tool names (Swift `ToolContext.disabledToolNames`).
+    pub disabled_tools: Arc<HashSet<String>>,
+    /// In-session skill allowlist gate (AgentCore `SkillToolGate.shared`).
+    /// The engine installs the process-shared gate; tests build isolated
+    /// ones so parallel cases never cross.
+    pub skill_gate: Arc<crate::skillgate::SkillToolGate>,
     /// MCP pool connected at turn start, when user-configured servers
     /// exist. Namespaced `server__tool` calls route here.
     pub mcp: Option<Arc<crate::mcp::McpPool>>,
@@ -784,6 +794,13 @@ async fn tool_write_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancellat
     if let Err(error) = fs::write(&resolved, content) {
         return ToolOutcome::error(format!("write_file: could not write {raw_path}: {error}"));
     }
+    // Note on protocol `hunk.recorded`: the renderer folds that event into
+    // diff cards, but no emitter exists anywhere — verified across the trees.
+    // VibeCode2's sidecar only carries the generated `HunkRecordedEvent`
+    // struct (sidecar/Sources/VibeCode2Protocol/Generated.swift), AgentCore
+    // declares `AgentEvent.hunkRecorded` with no producer, and this harness
+    // only has the vibe-protocol struct. Parity means staying silent here
+    // too: the `hunk_id=` text marker below is the only surfaced signal.
     let mut outcome = ToolOutcome::ok(format!(
         "Wrote {bytes} bytes to {raw_path}. hunk_id={}",
         Uuid::new_v4()
@@ -1976,7 +1993,16 @@ fn tool_load_skill(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
             skill.name
         ));
     }
-    ToolOutcome::ok(skills::format_loaded_skill(skill, arg_opt_str(args, "args")))
+    let message = skills::format_loaded_skill(skill, arg_opt_str(args, "args"));
+    // Last successful load wins. Failed loads above return without
+    // recording. Empty allowed-tools clears the in-session gate (not
+    // persisted) — AgentCore LoadSkillTool → SkillToolGate.record.
+    runtime.skill_gate.record(
+        &skill.allowed_tools,
+        &runtime.conversation_id,
+        Some(&skill.name),
+    );
+    ToolOutcome::ok(message)
 }
 
 async fn tool_ask_user(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
@@ -2213,6 +2239,24 @@ pub async fn execute_tool(
     runtime: &ToolRuntime,
     cancel: &CancellationToken,
 ) -> ToolOutcome {
+    // Skill allowlist gate (AgentCore `SkillToolGate` via
+    // `ToolRegistry.skillAllowlistDenial`): fail closed before argument
+    // parsing, PreToolUse hooks, and the tool body — in Swift this check is
+    // the first thing `ToolRegistry.execute` does. The Settings-disabled
+    // check that precedes it in `AgentLoop.dispatchOne` runs upstream here
+    // in `authorize`, before `execute_tool` is reached. Namespaced MCP tools
+    // are exempt: Swift routes them through the pool in `dispatchOne`
+    // before the registry, so the gate never sees them.
+    if !crate::mcp::is_mcp_tool_name(name) {
+        if let Some(denial) = runtime.skill_gate.denial_result(
+            name,
+            &runtime.conversation_id,
+            &runtime.disabled_tools,
+        ) {
+            return ToolOutcome::error(denial);
+        }
+    }
+
     let mut args: Value = if arguments.trim().is_empty() {
         json!({})
     } else {
@@ -2359,6 +2403,9 @@ pub(crate) mod test_support {
             sink: Arc::new(crate::engine::NoopEventSink),
             turn_id: Uuid::new_v4().to_string(),
             plan: Arc::new(Mutex::new(None)),
+            conversation_id: "test-conversation".into(),
+            disabled_tools: Arc::new(HashSet::new()),
+            skill_gate: Arc::new(crate::skillgate::SkillToolGate::new()),
             subagent: crate::subagents::SubagentInputs::default(),
             subagent_depth: 0,
         };
@@ -2516,6 +2563,9 @@ mod tests {
             sink: Arc::new(crate::engine::NoopEventSink),
             turn_id: "turn-1".into(),
             plan: Arc::new(Mutex::new(None)),
+            conversation_id: "test-conversation".into(),
+            disabled_tools: Arc::new(HashSet::new()),
+            skill_gate: Arc::new(crate::skillgate::SkillToolGate::new()),
             subagent: crate::subagents::SubagentInputs::default(),
             subagent_depth: 0,
         };
@@ -2594,5 +2644,214 @@ mod tests {
         assert_eq!(updated, "one\nthree\n");
         let bad = apply_hunks_to_lines("one\nNOPE\n", &files[0].hunks);
         assert!(bad.is_err());
+    }
+
+    // ─────────────────────── skill tool gate (SkillToolGate) ────────────────
+
+    /// A runtime over caller-owned fixtures with real on-disk SKILL.md
+    /// discovery, an explicit conversation key, and a caller-chosen gate —
+    /// the pieces `test_support::harness` hardcodes away.
+    fn skill_gate_env(
+        workspace: &Path,
+        conversation_id: &str,
+        gate: Arc<crate::skillgate::SkillToolGate>,
+    ) -> (tempfile::TempDir, ToolRuntime) {
+        let store = tempfile::tempdir().expect("engine store tempdir");
+        let runtime = ToolRuntime {
+            jobs: Arc::new(crate::jobs::BackgroundJobs::new()),
+            hooks: Arc::new(crate::hooks::HookDispatcher::empty()),
+            mcp: None,
+            workspace: workspace.to_path_buf(),
+            project_root: workspace.to_path_buf(),
+            main_checkout: None,
+            store_dir: store.path().to_path_buf(),
+            permission: ExecutionMode::Full,
+            sandbox_on: false,
+            read_paths: Arc::new(Mutex::new(HashSet::new())),
+            skills: Arc::new(crate::skills::discover(workspace, None)),
+            checkpoints: crate::checkpoints::CheckpointStore::new(store.path(), workspace),
+            interaction: Arc::new(crate::interaction::InteractionDesk::new()),
+            sink: Arc::new(crate::engine::NoopEventSink),
+            turn_id: Uuid::new_v4().to_string(),
+            plan: Arc::new(Mutex::new(None)),
+            conversation_id: conversation_id.to_string(),
+            disabled_tools: Arc::new(HashSet::new()),
+            skill_gate: gate,
+            subagent: crate::subagents::SubagentInputs::default(),
+            subagent_depth: 0,
+        };
+        (store, runtime)
+    }
+
+    fn write_skill_fixture(root: &Path, frontmatter: &str, body: &str) {
+        let name = frontmatter
+            .split("name: ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("skill");
+        let skill_dir = root.join(format!(".vibecoder/skills/{name}"));
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\n{frontmatter}---\n\n{body}"),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn skill_gate_restricts_dispatch_after_successful_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_skill_fixture(
+            root,
+            "name: gated\ndescription: Only readers\nallowed-tools: read_file, grep_code\n",
+            "Use only the readers.\n",
+        );
+
+        let gate = Arc::new(crate::skillgate::SkillToolGate::new());
+        let (_store, runtime) = skill_gate_env(root, "conversation-a", Arc::clone(&gate));
+        let cancel = CancellationToken::new();
+
+        // Unrestricted before any load.
+        let free = execute_tool(
+            "write_file",
+            r#"{"path":"free.txt","content":"x"}"#,
+            &runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!free.is_error, "{}", free.content);
+
+        // Failed loads do not arm the gate (last successful load wins).
+        let missing = execute_tool("load_skill", r#"{"skill":"nope"}"#, &runtime, &cancel).await;
+        assert!(missing.is_error);
+        assert!(missing.content.contains("unknown skill 'nope'"));
+        let still_free = execute_tool(
+            "write_file",
+            r#"{"path":"still-free.txt","content":"x"}"#,
+            &runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!still_free.is_error, "{}", still_free.content);
+
+        // A successful load_skill arms the gate...
+        let loaded = execute_tool("load_skill", r#"{"skill":"gated"}"#, &runtime, &cancel).await;
+        assert!(!loaded.is_error, "{}", loaded.content);
+        assert!(loaded.content.contains("# Skill: gated"));
+
+        // ...allowed tools still run...
+        let read = execute_tool(
+            "read_file",
+            r#"{"path":".vibecoder/skills/gated/SKILL.md"}"#,
+            &runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!read.is_error, "{}", read.content);
+
+        // ...and disallowed tools get Swift's exact denial, before the body
+        // could touch anything.
+        let denied = execute_tool(
+            "write_file",
+            r#"{"path":"blocked.txt","content":"x"}"#,
+            &runtime,
+            &cancel,
+        )
+        .await;
+        assert!(denied.is_error);
+        assert_eq!(
+            denied.content,
+            "Error: tool `write_file` is not permitted by the loaded skill allowlist (allowed: grep_code, load_skill, read_file)."
+        );
+        assert!(!root.join("blocked.txt").exists());
+
+        // The gate denies before unknown-tool resolution (Swift
+        // ToolRegistry.execute consults the gate before the registry).
+        let bogus = execute_tool("made_up_tool", "{}", &runtime, &cancel).await;
+        assert_eq!(
+            bogus.content,
+            "Error: tool `made_up_tool` is not permitted by the loaded skill allowlist (allowed: grep_code, load_skill, read_file)."
+        );
+
+        // load_skill itself stays available so another skill can replace it.
+        let again = execute_tool("load_skill", r#"{"skill":"gated"}"#, &runtime, &cancel).await;
+        assert!(!again.is_error, "{}", again.content);
+    }
+
+    #[tokio::test]
+    async fn skill_gate_replaces_set_and_clears_on_empty_allowed_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_skill_fixture(root, "name: lock-a\ndescription: a\nallowed-tools: read_file\n", "A.\n");
+        write_skill_fixture(root, "name: lock-b\ndescription: b\nallowed-tools: grep_code\n", "B.\n");
+        // Empty allowed-tools value → no allowlist → clears the gate.
+        write_skill_fixture(root, "name: open\ndescription: c\nallowed-tools:\n", "C.\n");
+
+        let gate = Arc::new(crate::skillgate::SkillToolGate::new());
+        let (_store, runtime) = skill_gate_env(root, "conversation-a", Arc::clone(&gate));
+        let cancel = CancellationToken::new();
+
+        let first = execute_tool("load_skill", r#"{"skill":"lock-a"}"#, &runtime, &cancel).await;
+        assert!(!first.is_error, "{}", first.content);
+
+        // The next successful load replaces the set wholesale.
+        let second = execute_tool("load_skill", r#"{"skill":"lock-b"}"#, &runtime, &cancel).await;
+        assert!(!second.is_error, "{}", second.content);
+        let denied = execute_tool("read_file", r#"{"path":"notes.txt"}"#, &runtime, &cancel).await;
+        assert_eq!(
+            denied.content,
+            "Error: tool `read_file` is not permitted by the loaded skill allowlist (allowed: grep_code, load_skill)."
+        );
+
+        // A skill with empty allowed-tools clears the in-session gate.
+        let open = execute_tool("load_skill", r#"{"skill":"open"}"#, &runtime, &cancel).await;
+        assert!(!open.is_error, "{}", open.content);
+        let free = execute_tool(
+            "write_file",
+            r#"{"path":"notes.txt","content":"hi"}"#,
+            &runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!free.is_error, "{}", free.content);
+    }
+
+    #[tokio::test]
+    async fn skill_gate_is_per_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_skill_fixture(
+            root,
+            "name: locked\ndescription: Only read_file\nallowed-tools: read_file\n",
+            "Readers only.\n",
+        );
+
+        // Two runtimes share one gate but key different conversations.
+        let gate = Arc::new(crate::skillgate::SkillToolGate::new());
+        let (_store_a, runtime_a) = skill_gate_env(root, "conversation-a", Arc::clone(&gate));
+        let (_store_b, runtime_b) = skill_gate_env(root, "conversation-b", Arc::clone(&gate));
+        let cancel = CancellationToken::new();
+
+        let loaded = execute_tool("load_skill", r#"{"skill":"locked"}"#, &runtime_a, &cancel).await;
+        assert!(!loaded.is_error, "{}", loaded.content);
+
+        let denied = execute_tool(
+            "write_file",
+            r#"{"path":"a.txt","content":"x"}"#,
+            &runtime_a,
+            &cancel,
+        )
+        .await;
+        assert!(denied.is_error);
+
+        let unrestricted = execute_tool(
+            "write_file",
+            r#"{"path":"b.txt","content":"x"}"#,
+            &runtime_b,
+            &cancel,
+        )
+        .await;
+        assert!(!unrestricted.is_error, "{}", unrestricted.content);
     }
 }

@@ -603,6 +603,12 @@ fn child_runtime(parent: &ToolRuntime) -> ToolRuntime {
         turn_id: parent.turn_id.clone(),
         plan: Arc::new(Mutex::new(None)),
         hooks: Arc::clone(&parent.hooks),
+        // Children keep the parent's conversation identity (Swift
+        // SubAgentRunner: `conversationID: parentConversationID ?? convo.id`)
+        // so the skill tool gate and disabled set stay shared.
+        conversation_id: parent.conversation_id.clone(),
+        disabled_tools: Arc::clone(&parent.disabled_tools),
+        skill_gate: Arc::clone(&parent.skill_gate),
         mcp: parent.mcp.clone(),
         subagent: parent.subagent.clone(),
         subagent_depth: 1,
