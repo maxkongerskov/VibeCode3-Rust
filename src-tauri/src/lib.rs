@@ -9,6 +9,7 @@ pub mod engine;
 pub mod models;
 pub mod remote;
 pub mod state;
+pub mod updater;
 pub mod workspace;
 
 #[cfg(test)]
@@ -182,6 +183,10 @@ async fn vibe_invoke(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // Updater: endpoint + minisign pubkey come from `plugins > updater`
+        // in tauri.conf.json (endpoint may be overridden at runtime via
+        // VIBECODE3_UPDATE_ENDPOINT; see updater.rs).
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let store_dir = resolve_store_dir(app.handle());
             let _ = fs::create_dir_all(&store_dir);
@@ -274,7 +279,11 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![vibe_invoke])
+        .invoke_handler(tauri::generate_handler![
+            vibe_invoke,
+            updater::check_for_updates,
+            updater::install_update
+        ])
         .run(tauri::generate_context!())
         .expect("error while running VibeCode3");
 }

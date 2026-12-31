@@ -32,7 +32,8 @@ src-tauri  (Tauri v2 shell, single process)
   ├─ state.rs      AppState: WorkspaceStore + EnginePool + reqwest Client
   ├─ engine.rs     engine pool, session lifecycle, protocol event emission
   ├─ workspace.rs  workspace/store/worktree/project IPC
-  └─ models.rs     /v1/models probe + local model catalog enrichment
+  ├─ models.rs     /v1/models probe + local model catalog enrichment
+  └─ updater.rs    tauri-plugin-updater: check/install commands + status views
         │
         ├─ crates/vibe-harness   (pure Rust; no Tauri dependency)
         │    engine.rs        HarnessSession, turn loop, events, policy gate
@@ -70,12 +71,16 @@ invoke('vibe_invoke', { method: '<channel name>', args: [ ... ] })
 ```
 
 Rust validates every payload again. The single dispatcher routes `engine:*` to `engine.rs` and
-everything else to `workspace.rs`. Events are broadcast with Tauri's event system:
+everything else to `workspace.rs`. Two commands deliberately bypass the dispatcher —
+`check_for_updates` and `install_update` (`updater.rs`) — because the updater owns its own
+status shape and must answer even when the workspace state is unavailable. Events are broadcast
+with Tauri's event system:
 
 | Event | Payload |
 |---|---|
 | `engine:event` | `{ chatKey, message: EventMessage }` (protocol/v0 shape, camelCase `type` tag) |
 | `engine:exit` | `{ chatKey, code, signal, reason }` (only for idle-session eviction in this build) |
+| `updater:progress` | `{ downloadedBytes, contentLength }` while an update download streams |
 | `workspace:automation:due` | `{ automation, runId, sessionId }` (run-now; scheduler tick not ported) |
 
 The renderer event subscriptions mirror the old preload (`onEvent`, `onExit`, etc.) and return
@@ -309,7 +314,7 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
 2. Synchronous final checkpoint strategy on window close; folder attachment picker; document text
    extraction adapter (PDF/doc) for pasted/dropped files; export/copy parity polish.
 3. Port JS unit/smoke suites into this repo or a shared test package; add real-app smoke automation.
-4. Signing/notarization/updater; app icon/branding pass; cross-platform sandbox plan.
+4. ~~Signing/notarization/updater~~ scaffolded on `port/packaging` (Developer ID signing, minisign-verified updater, DMG polish, update manifest publishing — see [PACKAGING.md](./PACKAGING.md)); remaining: notarization credentials in CI, update hosting decision, app icon/branding pass, cross-platform sandbox plan.
 
 **P3 — Qualification**
 1. Cross-model live local runs, long-context compaction, interruption/recovery matrix.

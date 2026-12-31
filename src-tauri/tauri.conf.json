@@ -42,6 +42,22 @@
     ],
     "category": "DeveloperTool",
     "shortDescription": "Assistant-first desktop agent with an in-process Rust harness",
-    "longDescription": "VibeCode3-Rust is a Tauri desktop shell over VibeCode2's assistant-first experience and a native Rust port of its agent harness. No sidecar process."
+    "longDescription": "VibeCode3-Rust is a Tauri desktop shell over VibeCode2's assistant-first experience and a native Rust port of its agent harness. No sidecar process.",
+    "createUpdaterArtifacts": true,
+    "macOS": {
+      "minimumSystemVersion": "14.0",
+      "dmg": {
+        "background": "./dmg/background.png",
+        "windowSize": { "width": 660, "height": 400 },
+        "appPosition": { "x": 180, "y": 170 },
+        "applicationFolderPosition": { "x": 480, "y": 170 }
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ1Nzc1NjA3OEFGRjE0MTkKUldRWkZQK0tCMVozMVFmcTNRYld3bFJXNHF1Ui9UazRRTHRtcGp1dHlaNTRvT2UvNkVVY2Z2UkEK"
+    }
   }
 }

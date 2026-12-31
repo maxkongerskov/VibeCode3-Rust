@@ -145,7 +145,11 @@ These return explicit errors/defaults in this build — they never pretend to wo
   unknown-type error).
 - **Workspace/UI**: synchronous `putSessionSync` (async fallback is used), PDF text extraction
   when `pdftotext` is absent (doc/rtf/html via macOS `textutil` works), code signing /
-  notarization / updater. MCP task IPC (`mcp:task:*`) and the Settings MCP health probe
+  notarization / updater — now scaffolded on `port/packaging` (Developer ID signing via
+  `VIBECODE3_SIGN_IDENTITY`, tauri-plugin-updater with minisign verification, DMG polish,
+  `latest-mac.json` publish script; see [docs/PACKAGING.md](./docs/PACKAGING.md) — notarization
+  credentials and the update hosting location are still external inputs). MCP task IPC
+  (`mcp:task:*`) and the Settings MCP health probe
   (`workspace:mcp:probe`) are both ported (task runner with polling/TTL/progress events; probe
   over the harness stdio client).
 - **Protocol dead surface** (never emitted, noted in `protocol/v0/protocol.json`): the
@@ -159,7 +163,10 @@ These return explicit errors/defaults in this build — they never pretend to wo
 
 See [docs/evidence/audit-prep.md](./docs/evidence/audit-prep.md) for the full claims
 audit: 54 capability claims mapped to evidence, with quality labels and prioritized
-fixes. See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for boundaries, invariants
+fixes. See [docs/evidence/packaging.md](./docs/evidence/packaging.md) for the
+packaging/signing/updater receipt of 2026-12-31 (Developer ID signing verified;
+notarization + a live hosted update swap honestly NOT RUN).
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for boundaries, invariants
 and the parity roadmap.
 
 ## Commands
@@ -169,8 +176,9 @@ npm install
 npm run check            # protocol + typecheck + Rust tests
 npm run web:build        # renderer bundle only
 npm run dev              # cargo tauri dev (Rust + Vite dev server)
-npm run build            # signed-locally (ad-hoc) .app + .dmg
+npm run build            # .app + .dmg (+ signed updater artifact with a minisign key)
 npm run verify           # assert bundle is native Tauri with no sidecar
+npm run publish:update   # build + write dist/latest-mac.json update manifest (docs/PACKAGING.md)
 npm run protocol:gen     # regenerate TS + Rust protocol types from protocol/v0/protocol.json
 ```
 

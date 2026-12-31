@@ -471,6 +471,43 @@ export interface RemoteControlResultView {
   error?: string
 }
 
+export interface UpdateStatusView {
+  /** False when no endpoint is configured (config + env both empty). */
+  configured: boolean
+  /** True when the manifest advertises a newer version than this build. */
+  available: boolean
+  currentVersion: string
+  version?: string
+  /** `pub_date` from the raw manifest, passed through verbatim. */
+  date?: string
+  notes?: string
+  /** Human-readable failure reason when the check could not complete. */
+  error?: string
+}
+
+export interface UpdateProgressView {
+  downloadedBytes: number
+  contentLength: number | null
+}
+
+/**
+ * In-app auto-update channel over tauri-plugin-updater. Absent from the V2
+ * Electron preload, so it is an optional bridge surface; the Tauri bridge
+ * always provides it. The endpoint is config/env-driven and the downloaded
+ * package is minisign-verified against the pinned `plugins > updater > pubkey`.
+ */
+export interface UpdaterBridge {
+  /** Check the channel without downloading. Always resolves; failures ride in the payload. */
+  check(): Promise<UpdateStatusView>
+  /**
+   * Download + verify + install + relaunch. Re-checks first. On success the
+   * app restarts into the new build, so the promise never resolves.
+   */
+  install(): Promise<void>
+  /** Byte-level download progress; returns an unsubscribe function. */
+  onProgress?(listener: (progress: UpdateProgressView) => void): () => void
+}
+
 export type McpTaskStatusView = 'running' | 'completed' | 'failed' | 'cancelled'
 
 export interface McpTaskView {
@@ -557,6 +594,8 @@ export interface VibeBridge {
   readonly platform: string
   readonly engine: EngineBridge
   readonly workspace: WorkspaceBridge
+  /** In-app auto-update channel (Tauri-only; absent from the Electron preload). */
+  readonly updater?: UpdaterBridge
   /** Resolve the real filesystem path of a dropped/pasted File (Electron webUtils). */
   pathForFile?(file: File): string
 }
