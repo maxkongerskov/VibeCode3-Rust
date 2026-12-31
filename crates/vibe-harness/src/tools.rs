@@ -2244,6 +2244,7 @@ pub(crate) mod test_support {
         let store = tempfile::tempdir().expect("engine store tempdir");
         let runtime = ToolRuntime {
             jobs: Arc::new(BackgroundJobs::new()),
+            hooks: Arc::new(crate::hooks::HookDispatcher::empty()),
             workspace: workspace.to_path_buf(),
             project_root: workspace.to_path_buf(),
             main_checkout: None,
@@ -2397,6 +2398,7 @@ mod tests {
         let store = dir.path().join(".store");
         let runtime = ToolRuntime {
             jobs: Arc::new(BackgroundJobs::new()),
+            hooks: Arc::new(crate::hooks::HookDispatcher::empty()),
             workspace: dir.path().to_path_buf(),
             project_root: dir.path().to_path_buf(),
             main_checkout: None,
