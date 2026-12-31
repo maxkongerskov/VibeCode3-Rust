@@ -113,13 +113,16 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 
 These return explicit errors/defaults in this build — they never pretend to work:
 
-- **Engine**: browser tools, computer-use tools, the LLM memory consolidator (the memory
+- **Engine**: browser tools, the LLM memory consolidator. Ported already: the memory
   backend, `memory`/`memory_search`/`memory_get` tools, the extractive dream, the `task`
-  subagent tool with explore/plan/general-purpose toolsets, and MCP OAuth — PKCE, token
+  subagent tool with explore/plan/general-purpose toolsets, MCP OAuth — PKCE, token
   store at `<store>/engine/mcp_credentials.json` (0600), loopback callback server, 401
-  refresh, cross-turn session-shared pools — are all ported; `consolidate` runs
-  extractive-only; custom markdown agents fall back to general-purpose), list-models
-  enrichment parity (LM Studio/Ollama native APIs), tool allowlist gating after
+  refresh, cross-turn session-shared pools — and the cua-driver computer-use policy layer
+  (per-app allow/deny gate on `cua_driver` MCP tool calls, audit JSONL at
+  `<store>/engine/cua-audit.jsonl`, the packed `cua-driver` skill, the harness prompt's
+  computer-use line, and `settings.update.computerUse`). Not ported: `consolidate` runs
+  extractive-only (LLM consolidator), custom markdown agents fall back to general-purpose,
+  list-models enrichment parity (LM Studio/Ollama native APIs), tool allowlist gating after
   `load_skill`.
 - **Workspace/UI**: remote control gateways, MCP OAuth/tasks UI (the harness hooks are
   exposed via `session.mcp_oauth()`; the Settings surface is not yet wired), folder

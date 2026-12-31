@@ -10,6 +10,7 @@ pub mod checkpoints;
 pub mod compaction;
 pub mod compatibility;
 pub mod conversation;
+pub mod cua;
 pub mod editblock;
 pub mod engine;
 pub mod execute_code;

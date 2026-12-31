@@ -28,6 +28,66 @@ pub struct DiscoveredSkill {
     pub allowed_tools: Vec<String>,
 }
 
+/// Name of VibeCode's own packed computer-use skill (Swift
+/// `EngineSkills.cuaDriverSkill.name`). Named `cua-driver` so it also
+/// pre-empts a legacy full-registry skill of the same name from the user's
+/// home; a project skill with the same name still wins.
+pub const CUA_DRIVER_SKILL_NAME: &str = "cua-driver";
+
+/// The packed cua-driver skill body, ported verbatim from Swift
+/// `EngineSkills.cuaDriverSkill.body` (derived from the cua-driver skill
+/// pack, MIT, tuned for the packed `apps`/`computer` MCP tools).
+pub const CUA_DRIVER_SKILL_BODY: &str = r#"# cua-driver (packed MCP)
+
+Use this when the user asks you to operate or automate a real Mac app through cua_driver.
+
+1. Select the app and bring it visibly to the front with `apps`
+   (`{"select":PID,"focus":true}` or `{"launch":"Name","focus":true}`), then observe with
+   `computer({})`. Do not leave the target app behind other windows; you should be able to see
+   the window change as you act. If `focus:true` is refused, tell the user visible control is blocked.
+2. Include `"view": N` on every action call. Batch up to 12 known actions in `actions`.
+   Prefer `{"click":{"point":[x,y]}}` using coordinates from the returned screenshot when the
+   target is visually clear — this drives the visible agent cursor like a human. Use
+   `{"click":{"row":N}}` or `{"click":{"name":"Exact label"}}` when a point is ambiguous or the
+   window is newly opened/focused. Text: click/type at the field point or `insert` after focusing it.
+3. Keyboard: `key` only supports enter, tab, escape, space, backspace, delete, home, end,
+   pageup, pagedown, up, down, left, right. For shortcuts like New Note use an exact menu path:
+   `{"menu":["File","New Note"]}`. `shortcut` only supports find, select_all, save, undo.
+4. Pixel points: use `[x,y]` from the screenshot returned by that same view. Never multiply by
+   Retina/screen scale, add window offsets, or reuse coordinates from an older view. For a
+   smaller image request `max_width`/`format`, and trust the returned frame.
+5. Never click an element whose row says `enabled=false`. Pick an enabled button/name or menu.
+6. On failure, change strategy instead of repeating:
+   - `element_disabled` -> use `click: {name}` or `menu`; if background delivery is refused,
+     retry only when foreground input is allowed.
+   - `point outside the latest action frame` -> take a fresh `computer({})` and use its returned
+     coordinates, or switch to row/name/menu.
+   - unsupported key -> use `menu` with the exact app menu path.
+7. Verify at checkpoints with a fresh read (set `image_only` when you only need the tree or
+   `query` to filter rows). Keep context small; do not dump full AX trees repeatedly.
+8. Never run `cua-driver` via `run_shell` (CLI calls hang in the sandbox). Use only the
+   `cua_driver__*` MCP tools. If they are not in your tool list, Computer Use is disabled for
+   this chat — tell the user to enable Settings → Computer.
+9. Stay in the GUI for GUI-only tasks; do not try AppleScript in a sandboxed shell unless the
+   user explicitly permits non-GUI automation. Stop when the requested postcondition is verified.
+"#;
+
+/// The built-in packed cua-driver skill (Swift `EngineSkills.cuaDriverSkill`
+/// with `source: .bundled`, `fileURL: nil`). `file_path` is empty like the
+/// Swift's nil URL — `format_loaded_skill` then renders the `bundled:<name>`
+/// source AgentCore's `formatSkillMessage` shows.
+pub fn packed_cua_driver_skill() -> DiscoveredSkill {
+    DiscoveredSkill {
+        name: CUA_DRIVER_SKILL_NAME.to_string(),
+        description: "Drive a native GUI app through the cua_driver MCP tools (apps, computer) using fresh views, row/name actions, menus, and returned-frame coordinates.".to_string(),
+        body: CUA_DRIVER_SKILL_BODY.to_string(),
+        file_path: PathBuf::new(),
+        scope: SkillScope::Bundled,
+        model_invocable: true,
+        managed: false,
+    }
+}
+
 const ROOT_SEGMENTS: &[&[&str]] = &[
     &[".vibecoder", "skills"],
     &[".grok", "skills"],
@@ -276,6 +336,33 @@ pub fn parse_allowed_tools(raw: &str) -> Vec<String> {
 /// Discover model-visible skills in precedence order: worktree, project,
 /// user-home roots, then the built-in packed CUA skill.
 pub fn discover(project_root: &Path, worktree_root: Option<&Path>) -> Vec<DiscoveredSkill> {
+    discover_with_cua(project_root, worktree_root, false)
+}
+
+/// [`discover`], with the packed cua-driver skill injected for sessions
+/// whose `cua_driver` MCP server is enabled (Swift `EngineSkills.discover`
+/// appends `cuaDriverSkill` after the project scan; `extraIndex` then
+/// filters it by `includeCua`). The packed skill lands between the project
+/// and user-home scans, mirroring the Swift precedence exactly:
+/// - a project skill named `cua-driver` wins (it is discovered first);
+/// - the packed body pre-empts a legacy full-registry copy in the user's
+///   home (the name is already taken when the home scan runs).
+pub fn discover_with_cua(
+    project_root: &Path,
+    worktree_root: Option<&Path>,
+    include_cua: bool,
+) -> Vec<DiscoveredSkill> {
+    discover_in(project_root, worktree_root, home_dir(), include_cua)
+}
+
+/// Test seam for [`discover_with_cua`]: the home roots come from the
+/// caller, so precedence tests never touch the real `$HOME`.
+fn discover_in(
+    project_root: &Path,
+    worktree_root: Option<&Path>,
+    home: Option<PathBuf>,
+    include_cua: bool,
+) -> Vec<DiscoveredSkill> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -298,7 +385,14 @@ pub fn discover(project_root: &Path, worktree_root: Option<&Path>) -> Vec<Discov
         }
     }
 
-    if let Some(home) = home_dir() {
+    // Built-in cua-driver skill (Swift inserts it right here in
+    // `EngineSkills.discover`, after the project scan and before the home
+    // scan, so project skills still win and legacy home copies don't).
+    if include_cua && seen.insert(CUA_DRIVER_SKILL_NAME.to_string()) {
+        out.push(packed_cua_driver_skill());
+    }
+
+    if let Some(home) = home.as_ref() {
         for segments in ROOT_SEGMENTS {
             let mut dir = home.clone();
             for segment in *segments {
@@ -374,7 +468,14 @@ pub fn format_loaded_skill(skill: &DiscoveredSkill, args: Option<&str>) -> Strin
     if let Some(args) = args.filter(|args| !args.trim().is_empty()) {
         header.push_str(&format!("\nArguments: {}\n", args.trim()));
     }
-    header.push_str(&format!("\nSource: {}\n\n---\n\n", skill.file_path.display()));
+    // A packed (built-in) skill has no file; AgentCore's
+    // `formatSkillMessage` renders nil URLs as `bundled:<name>`.
+    let source = if skill.file_path.as_os_str().is_empty() {
+        format!("bundled:{}", skill.name)
+    } else {
+        skill.file_path.display().to_string()
+    };
+    header.push_str(&format!("\nSource: {}\n\n---\n\n", source));
     header.push_str(&skill.body);
     header
 }
@@ -507,6 +608,82 @@ mod tests {
             session_tool_allowlist(&[String::new(), " \t ".to_string()]),
             None
         );
+    }
+
+    // ── packed cua-driver skill (Swift EngineSkills.cuaDriverSkill) ──
+
+    #[test]
+    fn packed_cua_skill_discovered_only_for_cua_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // The home seam keeps the real $HOME (which may hold a legacy
+        // cua-driver skill) out of the test.
+        let empty_home = temp.path().join("home");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        // CUA disabled (the default discovery path): no packed skill.
+        let without = discover_in(&project, None, Some(empty_home.clone()), false);
+        assert!(!without.iter().any(|skill| skill.name == CUA_DRIVER_SKILL_NAME));
+        // CUA enabled: the packed skill appears with the verbatim body.
+        let with = discover_in(&project, None, Some(empty_home), true);
+        let packed = with
+            .iter()
+            .find(|skill| skill.name == CUA_DRIVER_SKILL_NAME)
+            .expect("packed cua-driver skill discovered");
+        assert_eq!(packed.body, CUA_DRIVER_SKILL_BODY);
+        assert_eq!(packed.scope, SkillScope::Bundled);
+        assert!(packed.model_invocable);
+        assert!(!packed.managed);
+        // Body text ported verbatim: distinctive lines survive intact.
+        assert!(packed.body.contains("# cua-driver (packed MCP)"));
+        assert!(packed.body.contains("Never run `cua-driver` via `run_shell`"));
+        assert!(packed.body.contains("Stop when the requested postcondition is verified."));
+        // The loaded rendering shows the bundled source, like AgentCore's
+        // formatSkillMessage nil-URL path.
+        let loaded = format_loaded_skill(packed, None);
+        assert!(loaded.contains("Source: bundled:cua-driver"));
+        assert!(loaded.contains(CUA_DRIVER_SKILL_BODY));
+    }
+
+    #[test]
+    fn project_cua_skill_wins_and_user_home_copy_is_pre_empted() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let home = temp.path().join("home");
+        fs::create_dir_all(project.join(".vibecoder/skills/cua-driver")).unwrap();
+        fs::write(
+            project.join(".vibecoder/skills/cua-driver/SKILL.md"),
+            "---\nname: cua-driver\ndescription: Project-local override\n---\nProject body.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".vibecoder/skills/cua-driver")).unwrap();
+        fs::write(
+            home.join(".vibecoder/skills/cua-driver/SKILL.md"),
+            "---\nname: cua-driver\ndescription: Legacy full-registry copy\n---\nLegacy body.\n",
+        )
+        .unwrap();
+
+        // A project skill named cua-driver wins over the packed body.
+        let skills = discover_in(&project, None, Some(home.clone()), true);
+        assert_eq!(skills.iter().filter(|s| s.name == "cua-driver").count(), 1);
+        let winner = skills.iter().find(|s| s.name == "cua-driver").unwrap();
+        assert_eq!(winner.body, "Project body.\n");
+        assert_eq!(winner.scope, SkillScope::Project);
+        assert!(winner.managed);
+
+        // Without a project copy the packed skill pre-empts the user's
+        // legacy home copy of the same name.
+        let bare = temp.path().join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        let skills = discover_in(&bare, None, Some(home), true);
+        assert_eq!(skills.iter().filter(|s| s.name == "cua-driver").count(), 1);
+        let packed = skills.iter().find(|s| s.name == "cua-driver").unwrap();
+        assert_eq!(packed.body, CUA_DRIVER_SKILL_BODY);
+        assert_eq!(packed.scope, SkillScope::Bundled);
+        // And with CUA disabled, the legacy home copy is the only one.
+        let skills = discover_in(&bare, None, Some(temp.path().join("home")), false);
+        let legacy = skills.iter().find(|s| s.name == "cua-driver").unwrap();
+        assert_eq!(legacy.body, "Legacy body.\n");
     }
 }
 

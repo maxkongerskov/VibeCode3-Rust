@@ -148,6 +148,15 @@ impl EnginePrefs {
             },
         }
     }
+
+    /// True when the session's MCP prefs include an enabled `cua_driver`
+    /// server — the exact computation of Swift `Sidecar.hasCua`
+    /// (`engine.mcp.contains { $0.id == "cua_driver" && $0.enabled }`).
+    fn has_cua_driver(&self) -> bool {
+        self.mcp
+            .iter()
+            .any(|server| server.id == crate::cua::CUA_SERVER_ID && server.enabled)
+    }
 }
 
 struct ActiveTurn {
@@ -229,6 +238,11 @@ struct TurnSnapshot {
     /// the policy on every tool call; the harness snapshots it at turn
     /// start like every other setting (see the `browser` module docs).
     browser: BrowserSettings,
+    /// Per-app computer-use policy threaded into the cua gate
+    /// (Swift `EnginePreferences.computerUse`).
+    computer_use: ComputerUseSettings,
+    /// Swift `Sidecar.hasCua` — an enabled `cua_driver` server is present.
+    has_cua_driver: bool,
 }
 
 fn absolute_workspace(path: &Path) -> PathBuf {
@@ -253,13 +267,17 @@ fn bool_from_toggles(toggles: &[vibe_protocol::ToolToggle], catalog: &[(&str, &s
     Ok(next)
 }
 
-fn discover_session_skills(workspace: &Path, project_root: &Path) -> Vec<DiscoveredSkill> {
+fn discover_session_skills(
+    workspace: &Path,
+    project_root: &Path,
+    has_cua_driver: bool,
+) -> Vec<DiscoveredSkill> {
     let main = if workspace != project_root {
         Some(workspace)
     } else {
         None
     };
-    skills::discover(project_root, main)
+    skills::discover_with_cua(project_root, main, has_cua_driver)
 }
 
 fn session_backend_valid(backend: &BackendConfig) -> Result<(), EngineError> {
@@ -515,7 +533,11 @@ impl HarnessSession {
             Ok(state) => (state.prefs.clone(), state.model.clone()),
             Err(_) => (EnginePrefs::defaults(), ModelSpec { id: "unknown".into(), display_name: None, context_length: None, parameter_count_b: None, supports_tools: None, supports_thinking: None, supports_vision: None, family: None, quantization: None, compatibility: None }),
         };
-        let discovered = discover_session_skills(&self.workspace, &self.project_root);
+        let discovered = discover_session_skills(
+            &self.workspace,
+            &self.project_root,
+            prefs.has_cua_driver(),
+        );
         let mut tools: Vec<ToolState> = tool_catalog()
             .into_iter()
             // Sidecar EnginePreferences.report: the browser verbs are in
@@ -640,7 +662,11 @@ impl HarnessSession {
             .map_err(EngineError::BadRequest)?;
         // Persist skill toggles on disk so they survive a relaunch.
         if let Some(switches) = patch.skills.as_ref() {
-            let discovered = discover_session_skills(&self.workspace, &self.project_root);
+            let discovered = discover_session_skills(
+                &self.workspace,
+                &self.project_root,
+                next.has_cua_driver(),
+            );
             for toggle in switches {
                 let id = toggle.id.trim().to_lowercase();
                 if id.is_empty() {
@@ -992,7 +1018,8 @@ impl HarnessSession {
             .filter(|(_, enabled)| !**enabled)
             .map(|(name, _)| name.clone())
             .collect();
-        let skills = discover_session_skills(&self.workspace, &self.project_root);
+        let has_cua_driver = state.prefs.has_cua_driver();
+        let skills = discover_session_skills(&self.workspace, &self.project_root, has_cua_driver);
         let sandbox_on = self.sandbox && state.permission != ExecutionMode::Full;
         TurnSnapshot {
             backend: state.backend.clone(),
@@ -1014,6 +1041,8 @@ impl HarnessSession {
                 .map(crate::mcp::McpServerConfig::from)
                 .collect(),
             browser: state.prefs.browser.clone(),
+            computer_use: state.prefs.computer_use.clone(),
+            has_cua_driver,
         }
     }
 
@@ -1250,10 +1279,26 @@ impl HarnessSession {
         // NOT torn down at turn end (`mcpPoolIsSessionShared` in Swift) —
         // release happens on session close / config change (the holder
         // reconnects when the fingerprint changes).
+        //
+        // The cua policy rides along (Swift put the encoded policy + audit
+        // path in the proxy env): an enabled cua_driver server gets its
+        // calls enforced against the session's `computerUse` settings,
+        // audited to <store>/engine/cua-audit.jsonl.
+        let cua_config = if snapshot.has_cua_driver {
+            Some(crate::cua::CuaPolicyConfig {
+                policy: snapshot.computer_use.clone(),
+                audit_path: self.store_dir.join("engine").join("cua-audit.jsonl"),
+            })
+        } else {
+            None
+        };
         let mcp_pool = if snapshot.mcp_servers.is_empty() {
             None
         } else {
-            self.mcp_holder.acquire(snapshot.mcp_servers.clone()).await.0
+            self.mcp_holder
+                .acquire_with_cua(snapshot.mcp_servers.clone(), cua_config)
+                .await
+                .0
         };
 
         let runtime = ToolRuntime {
@@ -1468,7 +1513,10 @@ impl HarnessSession {
             model: &model,
             permission: snapshot.permission,
             sandbox_on: snapshot.sandbox_on,
-            has_cua_driver: false,
+            // Swift Sidecar: hasCua = engine.mcp contains an enabled
+            // cua_driver server; the harness prompt's computer-use line
+            // follows it.
+            has_cua_driver: snapshot.has_cua_driver,
             skills: &snapshot.skills,
             host_prompt: None,
             profile: None,
@@ -2094,17 +2142,11 @@ fn apply_settings_patch(
         prefs.memory = memory.clone();
     }
     if let Some(computer_use) = patch.computer_use.as_ref() {
-        if computer_use.apps.len() > 60 {
-            return Err("at most 60 computer-use app rules".into());
-        }
-        if computer_use.default_app_access != vibe_protocol::ComputerUseAccess::Allow
-            || !computer_use.apps.is_empty()
-        {
-            return Err(
-                "Computer Use policy is not yet available in the Rust harness port.".into(),
-            );
-        }
-        prefs.computer_use = computer_use.clone();
+        // Ported Swift EnginePreferences.validatedComputerUse: bounded,
+        // deduplicated, trimmed rules; the access enum is constrained by
+        // the protocol decode. The policy is enforced live by the cua
+        // gate on the `cua_driver` server's tool calls.
+        prefs.computer_use = crate::cua::validate_computer_use(computer_use)?;
     }
     let _ = (workspace, project_root);
     Ok(())
@@ -2212,6 +2254,93 @@ mod tests {
         .unwrap();
         apply_settings_patch(&mut prefs, &off, Path::new("/tmp"), Path::new("/tmp")).unwrap();
         assert!(!prefs.memory.enabled);
+    }
+
+    #[test]
+    fn settings_patch_accepts_computer_use_and_rejects_invalid() {
+        // The patch path that used to reject computerUse now stores the
+        // validated policy (Swift validatedComputerUse).
+        let patch: EngineSettings = serde_json::from_value(serde_json::json!({
+            "computerUse": {"defaultAppAccess": "deny", "apps": [
+                {"app": "  Calculator  ", "access": "allow"},
+                {"app": "calculator", "access": "deny"},
+                {"app": "Notes.app", "access": "deny"}
+            ]}
+        }))
+        .unwrap();
+        let mut prefs = EnginePrefs::defaults();
+        apply_settings_patch(&mut prefs, &patch, Path::new("/tmp"), Path::new("/tmp")).unwrap();
+        assert_eq!(
+            prefs.computer_use.default_app_access,
+            vibe_protocol::ComputerUseAccess::Deny
+        );
+        assert_eq!(prefs.computer_use.apps.len(), 2, "deduped case-insensitively");
+        assert_eq!(prefs.computer_use.apps[0].app, "Calculator");
+        assert_eq!(prefs.computer_use.apps[0].access, vibe_protocol::ComputerUseAccess::Allow);
+        assert_eq!(prefs.computer_use.apps[1].app, "Notes.app");
+
+        // Plain default-allow with rules is accepted too.
+        let allowlist: EngineSettings = serde_json::from_value(serde_json::json!({
+            "computerUse": {"defaultAppAccess": "allow", "apps": [
+                {"app": "Safari", "access": "deny"}
+            ]}
+        }))
+        .unwrap();
+        apply_settings_patch(&mut prefs, &allowlist, Path::new("/tmp"), Path::new("/tmp")).unwrap();
+        assert_eq!(prefs.computer_use.default_app_access, vibe_protocol::ComputerUseAccess::Allow);
+        assert_eq!(prefs.computer_use.apps.len(), 1);
+
+        // Over the app budget fails with the Swift message.
+        let too_many: EngineSettings = serde_json::from_value(serde_json::json!({
+            "computerUse": {"defaultAppAccess": "allow", "apps": (0..61).map(|i|
+                serde_json::json!({"app": format!("App{i}"), "access": "allow"})).collect::<Vec<_>>()}
+        }))
+        .unwrap();
+        let error =
+            apply_settings_patch(&mut prefs, &too_many, Path::new("/tmp"), Path::new("/tmp"))
+                .unwrap_err();
+        assert_eq!(error, "at most 60 computer-use app rules");
+
+        // Control characters in an app name fail validation.
+        let bad_name: EngineSettings = serde_json::from_value(serde_json::json!({
+            "computerUse": {"defaultAppAccess": "allow", "apps": [
+                {"app": "bad\u{1}name", "access": "allow"}
+            ]}
+        }))
+        .unwrap();
+        let error =
+            apply_settings_patch(&mut prefs, &bad_name, Path::new("/tmp"), Path::new("/tmp"))
+                .unwrap_err();
+        assert_eq!(error, "computer-use app rule must name an app (1–200 characters)");
+    }
+
+    #[test]
+    fn has_cua_driver_requires_exactly_the_enabled_cua_server() {
+        // Swift Sidecar.hasCua: engine.mcp.contains { $0.id == "cua_driver" && $0.enabled }.
+        let mut prefs = EnginePrefs::defaults();
+        assert!(!prefs.has_cua_driver());
+
+        let servers = |ids: &[(&str, bool)]| {
+            ids.iter()
+                .map(|(id, enabled)| vibe_protocol::MCPServerSpec {
+                    id: id.to_string(),
+                    transport: vibe_protocol::MCPServerTransport::Stdio,
+                    command: Some("/bin/true".into()),
+                    args: None,
+                    url: None,
+                    env: None,
+                    enabled: *enabled,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        prefs.mcp = servers(&[("github", true), ("cua_driver", false)]);
+        assert!(!prefs.has_cua_driver(), "a disabled cua_driver does not count");
+        prefs.mcp = servers(&[("github", true), ("cua_driver", true)]);
+        assert!(prefs.has_cua_driver());
+        // The id match is exact, like the Swift.
+        prefs.mcp = servers(&[("CUA_Driver", true), ("cua", true)]);
+        assert!(!prefs.has_cua_driver());
     }
 
     #[test]
