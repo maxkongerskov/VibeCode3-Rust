@@ -8,6 +8,7 @@ pub mod backend;
 pub mod checkpoints;
 pub mod compaction;
 pub mod conversation;
+pub mod editblock;
 pub mod engine;
 pub mod interaction;
 pub mod jobs;

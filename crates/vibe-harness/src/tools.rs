@@ -22,6 +22,7 @@ use uuid::Uuid;
 use vibe_protocol::{ExecutionMode, PatchDecision};
 
 use crate::checkpoints::CheckpointStore;
+use crate::editblock;
 use crate::engine::EventSink;
 use crate::interaction::{unified_diff_preview, InteractionDesk};
 use crate::permissions::{
@@ -240,7 +241,7 @@ pub fn tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "edit_file".into(),
-            description: "Edit a file by applying one or more SEARCH/REPLACE blocks. Format: <<<<<<< SEARCH\ntext to find\n=======\ntext to replace\n>>>>>>> REPLACE. Existing files require a prior read_file. By default all blocks must succeed or nothing is written; set partial_ok=true to apply successful blocks. Existing files require a prior read_file.".into(),
+            description: "Edit a file by applying one or more SEARCH/REPLACE blocks. Format: <<<<<<< SEARCH\ntext to find\n=======\ntext to replace\n>>>>>>> REPLACE. The SEARCH section must match the file's current text — exactly, OR with uniform leading-whitespace tolerance, OR with `...` markers on their own lines to skip unchanged regions. For new file creation, leave SEARCH empty (just the markers). By default all blocks must succeed or nothing is written; set partial_ok=true to apply successful blocks even when others fail; set replace_all=true when SEARCH matches multiple times. Existing files require a prior read_file.".into(),
             parameters: object(json!({
                 "path": string_prop("File to edit (relative to project root, or absolute)."),
                 "edits": string_prop("One or more SEARCH/REPLACE blocks in plain text."),
@@ -671,110 +672,34 @@ async fn tool_write_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancellat
 
 // ─────────────────────────────── edit_file ───────────────────────────────
 
-struct EditBlock {
-    filename: Option<String>,
-    search: String,
-    replace: String,
+/// Port of AgentCore `EditFileTool.ensureDefaultFilename`: when the edits
+/// payload starts directly with a SEARCH marker, prepend the tool's
+/// `path` so the parser's filename lookback finds it. This is what lets
+/// single-file edits skip the filename header inside `edits`.
+fn ensure_default_filename(edits_text: &str, default_path: &str) -> String {
+    if edits_text.trim_start().starts_with("<<<<<") {
+        format!("{default_path}\n{edits_text}")
+    } else {
+        edits_text.to_string()
+    }
 }
 
-fn parse_edit_blocks(edits: &str) -> Result<Vec<EditBlock>, String> {
-    let mut blocks = Vec::new();
-    let normalized_edits = edits.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized_edits.split('\n').collect();
-    let mut index = 0;
-    let mut pending_filename: Option<String> = None;
-    while index < lines.len() {
-        let line = lines[index];
-        let trimmed = line.trim();
-        if trimmed.starts_with("<<<<<<<") && trimmed.to_ascii_uppercase().contains("SEARCH") {
-            let filename = if index > 0 {
-                let previous = lines[index - 1].trim();
-                if !previous.is_empty() && !previous.starts_with("<<<<<<<") {
-                    Some(previous.to_string())
-                } else {
-                    pending_filename.take()
-                }
-            } else {
-                pending_filename.take()
-            };
-            index += 1;
-            let mut search_lines = Vec::new();
-            while index < lines.len() && lines[index].trim() != "=======" {
-                if lines[index].trim_start().starts_with(">>>>>>>") {
-                    return Err("SEARCH block is missing the ======= divider.".into());
-                }
-                search_lines.push(lines[index]);
-                index += 1;
-            }
-            if index >= lines.len() {
-                return Err("SEARCH block is missing the ======= divider.".into());
-            }
-            index += 1; // skip =======
-            let mut replace_lines = Vec::new();
-            while index < lines.len()
-                && !(lines[index].trim().starts_with(">>>>>>>") && lines[index].trim().to_ascii_uppercase().contains("REPLACE"))
-            {
-                replace_lines.push(lines[index]);
-                index += 1;
-            }
-            if index >= lines.len() {
-                return Err("SEARCH block is missing the >>>>>>> REPLACE marker.".into());
-            }
-            index += 1;
-            blocks.push(EditBlock {
-                filename,
-                search: search_lines.join("\n"),
-                replace: replace_lines.join("\n"),
-            });
-            pending_filename = None;
-        } else {
-            if !trimmed.is_empty() && !trimmed.starts_with("<<<<<<<") {
-                pending_filename = Some(trimmed.to_string());
-            }
-            index += 1;
-        }
-    }
-    Ok(blocks)
-}
-
-fn apply_edit_blocks(
-    original: &str,
-    blocks: &[EditBlock],
-    replace_all: bool,
-) -> (String, Vec<String>) {
-    let mut content = original.to_string();
-    let mut failures = Vec::new();
-    for (index, block) in blocks.iter().enumerate() {
-        if block.search.is_empty() {
-            // Empty SEARCH appends to the file (or creates new-file content).
-            if !content.is_empty() && !content.ends_with('\n') {
-                content.push('\n');
-            }
-            content.push_str(&block.replace);
-            continue;
-        }
-        let occurrences = content.matches(&block.search).count();
-        if occurrences == 0 {
-            failures.push(format!(
-                "block {}: SEARCH text was not found in the file",
-                index + 1
-            ));
-            continue;
-        }
-        if occurrences > 1 && !replace_all {
-            failures.push(format!(
-                "block {}: SEARCH text matched {occurrences} regions; add surrounding lines or set replace_all=true",
-                index + 1
-            ));
-            continue;
-        }
-        if replace_all {
-            content = content.replace(&block.search, &block.replace);
-        } else if let Some(position) = content.find(&block.search) {
-            content.replace_range(position..position + block.search.len(), &block.replace);
-        }
-    }
-    (content, failures)
+/// Aider-style per-block failure report (port of AgentCore
+/// `EditFileTool.buildFailureReport`).
+fn edit_failure_report(failures: &[(usize, String)], total: usize) -> String {
+    let header = format!(
+        "{} of {} SEARCH/REPLACE block{} failed to match.\n\n",
+        failures.len(),
+        total,
+        if total == 1 { "" } else { "s" }
+    );
+    let body = failures
+        .iter()
+        .map(|(index, reason)| format!("Block {}:\n{}", index + 1, reason))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let footer = "\n\nRetry only the failed block(s) with corrected SEARCH text — the SEARCH section must match an existing region of the file.";
+    format!("{header}{body}{footer}")
 }
 
 async fn tool_edit_file(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
@@ -792,7 +717,10 @@ async fn tool_edit_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
     if let Err(error) = confined_write(runtime, raw_path, &resolved) {
         return ToolOutcome::error(format!("edit_file: {error}"));
     }
-    let blocks = match parse_edit_blocks(edits) {
+    // `path` doubles as the default filename for blocks that omit their
+    // own header — port of AgentCore's `ensureDefaultFilename`.
+    let normalised_edits = ensure_default_filename(edits, raw_path);
+    let blocks = match editblock::find_blocks(&normalised_edits) {
         Ok(blocks) => blocks,
         Err(error) => {
             return ToolOutcome::error(format!(
@@ -819,14 +747,14 @@ async fn tool_edit_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
     }
     let canonical = canonical_for_confinement(&resolved);
     let existed = resolved.exists();
-    let (original, created_content) = if existed {
+    let original = if existed {
         if !has_read(runtime, &canonical) {
             return ToolOutcome::error(format!(
                 "edit_file: read-before-edit required. Call `read_file` on {raw_path} before editing an existing file."
             ));
         }
         match fs::read_to_string(&resolved) {
-            Ok(text) => (text.clone(), text),
+            Ok(text) => text,
             Err(error) => {
                 return ToolOutcome::error(format!(
                     "edit_file: failed to read {raw_path} — {error}"
@@ -836,59 +764,23 @@ async fn tool_edit_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
     } else {
         if !blocks
             .iter()
-            .all(|block| block.search.trim().is_empty())
+            .all(|block| block.original.trim().is_empty())
         {
             return ToolOutcome::error(format!(
                 "edit_file: {raw_path} does not exist. To create a new file, every block's SEARCH section must be empty (just the markers)."
             ));
         }
-        let created = blocks
-            .iter()
-            .map(|block| block.replace.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        (String::new(), created)
+        String::new()
     };
 
-    let (new_content, failures) = apply_edit_blocks(&original, &blocks, replace_all);
+    // Apply the three-tier cascade (editblock.rs). Strict mode is
+    // all-or-nothing; partial_ok keeps the successful blocks' edits.
+    let (content, failures) = editblock::apply_blocks(&original, &blocks, replace_all, partial_ok);
     if !failures.is_empty() && !partial_ok {
         return ToolOutcome::error(format!(
-            "edit_file: no changes written to {raw_path} — {}\n{}",
-            failures.join("; "),
-            blocks
-                .iter()
-                .map(|block| format!("SEARCH:\n{}\nREPLACE:\n{}", block.search, block.replace))
-                .collect::<Vec<_>>()
-                .join("\n---\n")
+            "edit_file: no changes written to {raw_path} — {}\n\nAll blocks must succeed, or set partial_ok=true to apply successful blocks only.",
+            edit_failure_report(&failures, blocks.len())
         ));
-    }
-    let mut content = if failures.is_empty() {
-        new_content
-    } else {
-        created_content
-    };
-    // If partial_ok had failures, apply only the successful blocks in order.
-    if !failures.is_empty() && partial_ok {
-        let mut partial = original.clone();
-        for block in &blocks {
-            if block.search.is_empty() {
-                if !partial.is_empty() && !partial.ends_with('\n') {
-                    partial.push('\n');
-                }
-                partial.push_str(&block.replace);
-                continue;
-            }
-            let occurrences = partial.matches(&block.search).count();
-            if occurrences == 0 || (occurrences > 1 && !replace_all) {
-                continue;
-            }
-            if replace_all {
-                partial = partial.replace(&block.search, &block.replace);
-            } else if let Some(position) = partial.find(&block.search) {
-                partial.replace_range(position..position + block.search.len(), &block.replace);
-            }
-        }
-        content = partial;
     }
     if existed && content == original {
         return ToolOutcome::error(format!(
@@ -911,15 +803,11 @@ async fn tool_edit_file(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
     let failed_suffix = if failures.is_empty() {
         String::new()
     } else {
-        format!("\nSome blocks failed:\n{}", failures.join("\n"))
+        format!("\n\n{}", edit_failure_report(&failures, blocks.len()))
     };
     let mut outcome = ToolOutcome::ok(format!(
         "{action} {normalized_path} ({} block(s) applied). hunk_id={}{}",
-        if failures.is_empty() {
-            blocks.len()
-        } else {
-            blocks.len().saturating_sub(failures.len())
-        },
+        blocks.len() - failures.len(),
         Uuid::new_v4(),
         failed_suffix
     ));
@@ -2119,21 +2007,120 @@ mod tests {
 
     #[test]
     fn edit_blocks_apply_strict_and_replace_all() {
-        let blocks = parse_edit_blocks(
+        let blocks = editblock::find_blocks(
             "notes.txt\n<<<<<<< SEARCH\nhello\n=======\nhi\n>>>>>>> REPLACE\n",
         )
         .unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].filename.as_deref(), Some("notes.txt"));
-        let (next, failures) = apply_edit_blocks("hello world\n", &blocks, false);
+        let (next, failures) = editblock::apply_blocks("hello\nworld\n", &blocks, false, false);
         assert!(failures.is_empty());
-        assert_eq!(next, "hi world\n");
+        assert_eq!(next, "hi\nworld\n");
         // Ambiguous match is refused unless replace_all is true.
-        let (_, failures) = apply_edit_blocks("hello hello\n", &blocks, false);
+        let (next, failures) = editblock::apply_blocks("hello\nhello\n", &blocks, false, false);
         assert_eq!(failures.len(), 1);
-        let (next, failures) = apply_edit_blocks("hello hello\n", &blocks, true);
+        assert_eq!(next, "hello\nhello\n"); // strict: nothing written
+        let (next, failures) = editblock::apply_blocks("hello\nhello\n", &blocks, true, false);
         assert!(failures.is_empty());
-        assert_eq!(next, "hi hi\n");
+        assert_eq!(next, "hi\nhi\n");
+    }
+
+    #[test]
+    fn edit_file_default_filename_prefixes_bare_markers() {
+        assert_eq!(
+            ensure_default_filename("<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n", "notes.txt"),
+            "notes.txt\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n"
+        );
+        assert_eq!(
+            ensure_default_filename("notes.txt\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n", "other.txt"),
+            "notes.txt\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_file_tool_end_to_end_write_strict_failure_and_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "mod m {\n    fn a() {\n        x += 1\n    }\n}\n").unwrap();
+        let store = dir.path().join(".store");
+        let runtime = ToolRuntime {
+            jobs: Arc::new(BackgroundJobs::new()),
+            workspace: dir.path().to_path_buf(),
+            project_root: dir.path().to_path_buf(),
+            main_checkout: None,
+            store_dir: store.clone(),
+            permission: ExecutionMode::Full,
+            sandbox_on: false,
+            read_paths: Arc::new(Mutex::new(HashSet::new())),
+            skills: Arc::new(Vec::new()),
+            checkpoints: CheckpointStore::new(&store, dir.path()),
+            interaction: Arc::new(InteractionDesk::new()),
+            sink: Arc::new(crate::engine::NoopEventSink),
+            turn_id: "turn-1".into(),
+            plan: Arc::new(Mutex::new(None)),
+        };
+        let cancel = CancellationToken::new();
+
+        // Read-before-edit is still enforced before anything else.
+        let outcome = tool_edit_file(
+            &runtime,
+            &json!({"path": "notes.txt", "edits": "<<<<<<< SEARCH\nx += 1\n=======\nx += 2\n>>>>>>> REPLACE\n"}),
+            &cancel,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(outcome.content.contains("read-before-edit required"));
+
+        // Headerless edits: `path` becomes the default filename, and the
+        // outdented SEARCH matches the indented file through the
+        // whitespace tier of the cascade.
+        let file = dir.path().join("notes.txt");
+        runtime
+            .read_paths
+            .lock()
+            .unwrap()
+            .insert(canonical_for_confinement(&file));
+        let outcome = tool_edit_file(
+            &runtime,
+            &json!({"path": "notes.txt", "edits": "<<<<<<< SEARCH\nfn a() {\n    x += 1\n}\n=======\nfn a() {\n    y += 1\n}\n>>>>>>> REPLACE\n"}),
+            &cancel,
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert_eq!(outcome.mutated_paths, vec!["notes.txt".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "mod m {\n    fn a() {\n        y += 1\n    }\n}\n"
+        );
+
+        // Strict mode: a bad block writes nothing and reports the
+        // Aider-style diagnostic with the nearest matching chunk.
+        let outcome = tool_edit_file(
+            &runtime,
+            &json!({"path": "notes.txt", "edits": "notes.txt\n<<<<<<< SEARCH\nzzz\n=======\nqqq\n>>>>>>> REPLACE\n"}),
+            &cancel,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(outcome.content.contains("no changes written to notes.txt"));
+        assert!(outcome.content.contains("SearchReplaceNoExactMatch"));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "mod m {\n    fn a() {\n        y += 1\n    }\n}\n"
+        );
+
+        // New-file creation via empty SEARCH.
+        let outcome = tool_edit_file(
+            &runtime,
+            &json!({"path": "fresh.txt", "edits": "<<<<<<< SEARCH\n=======\nline one\nline two\n>>>>>>> REPLACE\n"}),
+            &cancel,
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.contains("Created fresh.txt"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("fresh.txt")).unwrap(),
+            "line one\nline two\n"
+        );
     }
 
     #[test]
