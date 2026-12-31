@@ -57,15 +57,25 @@ struct SnapshotFile {
     iteration: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TurnJournal {
     turn_id: String,
     directory: PathBuf,
     path: PathBuf,
     snapshot_path: PathBuf,
+    /// Swift `incomplete`: one failed critical append poisons the journal
+    /// for the rest of the turn. A lost `tool.start`/decision row must not
+    /// be recoverable by logging a later safe point — resume would replay
+    /// a stale snapshot after real effects — so the stale snapshot is
+    /// deleted and further rows are refused.
+    poisoned: std::sync::atomic::AtomicBool,
 }
 
 impl TurnJournal {
+    /// Durable poison boundary row: its presence in a journal file refuses
+    /// resume even in a later process that cannot see the in-memory flag.
+    const CORRUPTED_EVENT: &'static str = "journal.corrupted";
+
     pub fn create(
         store_dir: &Path,
         session_id: &str,
@@ -83,6 +93,7 @@ impl TurnJournal {
             directory,
             path,
             snapshot_path,
+            poisoned: std::sync::atomic::AtomicBool::new(false),
         };
         journal.append(json!({
             "event": "turn.start",
@@ -118,6 +129,7 @@ impl TurnJournal {
             directory,
             path,
             snapshot_path,
+            poisoned: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -134,21 +146,69 @@ impl TurnJournal {
         Ok(())
     }
 
+    /// True once a critical append has failed (or a safe point could not
+    /// be written): the journal refuses further rows and its snapshot is
+    /// gone, so this turn can never be offered for resume.
+    pub fn poisoned(&self) -> bool {
+        self.poisoned.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Poison the journal (Swift `incomplete = true` + snapshot discard):
+    /// append the durable `journal.corrupted` boundary row (best effort —
+    /// if even this fails, the deleted snapshot alone blocks resume) and
+    /// delete the stale safe-point snapshot.
+    fn poison(&self, reason: &str) {
+        self.poisoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.append(json!({
+            "event": Self::CORRUPTED_EVENT,
+            "turnId": self.turn_id,
+            "reason": reason,
+            "at": now_ms()
+        }));
+        let _ = fs::remove_file(&self.snapshot_path);
+    }
+
+    /// Append a row whose loss cannot be recovered later (tool effects,
+    /// decisions, safe points). A failure poisons the journal — Swift:
+    /// "A missed tool or decision cannot be recovered by logging a later
+    /// safe point" — and once poisoned every further append is refused
+    /// while the snapshot stays deleted.
+    fn append_critical(&self, row: Value) -> Result<(), String> {
+        if self.poisoned() {
+            let _ = fs::remove_file(&self.snapshot_path);
+            return Err("journal is corrupted; further recovery rows are refused".into());
+        }
+        if let Err(error) = self.append(row) {
+            self.poison(&error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn write_safe_point(&self, messages: &[ChatMessage], iteration: u64) -> bool {
+        if self.poisoned() {
+            let _ = fs::remove_file(&self.snapshot_path);
+            return false;
+        }
         let snapshot = SnapshotFile {
             messages: messages.to_vec(),
             iteration,
         };
         let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+            self.poison("safe-point snapshot could not be serialized");
             return false;
         };
         if atomic_write(&self.snapshot_path, &bytes).is_err() {
+            // Swift poisons on `safe_point.failed` too and discards the
+            // stale snapshot; the marker row lands best-effort.
             let _ = self.append(json!({
                 "event": "safe_point.failed",
                 "turnId": self.turn_id,
                 "iteration": iteration,
                 "at": now_ms()
             }));
+            self.poison("safe-point snapshot write failed");
             return false;
         }
         let digest = sha256_hex(&bytes);
@@ -158,7 +218,7 @@ impl TurnJournal {
             .and_then(|name| name.to_str())
             .unwrap_or("snapshot.json");
         let ok = self
-            .append(json!({
+            .append_critical(json!({
                 "event": "safe_point",
                 "turnId": self.turn_id,
                 "iteration": iteration,
@@ -174,7 +234,7 @@ impl TurnJournal {
     }
 
     pub fn record_approval_requested(&self, id: &str, tool: &str) {
-        let _ = self.append(json!({
+        let _ = self.append_critical(json!({
             "event": "approval.requested",
             "turnId": self.turn_id,
             "id": id,
@@ -184,7 +244,7 @@ impl TurnJournal {
     }
 
     pub fn record_approval_settled(&self, id: &str, decision: &str) {
-        let _ = self.append(json!({
+        let _ = self.append_critical(json!({
             "event": "approval.settled",
             "turnId": self.turn_id,
             "id": id,
@@ -194,7 +254,7 @@ impl TurnJournal {
     }
 
     pub fn record_patch_requested(&self, id: &str, path: &str, file_count: usize) {
-        let _ = self.append(json!({
+        let _ = self.append_critical(json!({
             "event": "patch.requested",
             "turnId": self.turn_id,
             "id": id,
@@ -205,7 +265,7 @@ impl TurnJournal {
     }
 
     pub fn record_patch_settled(&self, id: &str, decision: &str) {
-        let _ = self.append(json!({
+        let _ = self.append_critical(json!({
             "event": "patch.settled",
             "turnId": self.turn_id,
             "id": id,
@@ -215,7 +275,7 @@ impl TurnJournal {
     }
 
     pub fn record_tool_started(&self, id: &str, tool: &str) {
-        let _ = self.append(json!({
+        let _ = self.append_critical(json!({
             "event": "tool.start",
             "turnId": self.turn_id,
             "callId": id,
@@ -225,7 +285,7 @@ impl TurnJournal {
     }
 
     pub fn record_tool_result(&self, id: &str, tool: &str, is_error: bool, mutated_paths: &[String]) {
-        let _ = self.append(json!({
+        let _ = self.append_critical(json!({
             "event": "tool.result",
             "turnId": self.turn_id,
             "callId": id,
@@ -237,7 +297,7 @@ impl TurnJournal {
     }
 
     pub fn block_resume(&self) {
-        let _ = self.append(json!({
+        let _ = self.append_critical(json!({
             "event": "resume.blocked",
             "turnId": self.turn_id,
             "at": now_ms()
@@ -246,7 +306,7 @@ impl TurnJournal {
 
     pub fn mark_resumed(&self, new_turn_id: &str) -> bool {
         let ok = self
-            .append(json!({
+            .append_critical(json!({
                 "event": "turn.resumed",
                 "turnId": self.turn_id,
                 "resumedBy": new_turn_id,
@@ -258,7 +318,7 @@ impl TurnJournal {
     }
 
     pub fn finish(&self, reason: &str, outcome: &str) {
-        let _ = self.append(json!({
+        let _ = self.append_critical(json!({
             "event": "turn.finish",
             "turnId": self.turn_id,
             "reason": reason,
@@ -343,6 +403,7 @@ pub fn reconcile_unfinished(store_dir: &Path, session_id: &str) {
     if names.contains(&"turn.finish")
         || names.contains(&"turn.interrupted")
         || names.contains(&"turn.resumed")
+        || names.contains(&"journal.corrupted")
     {
         return;
     }
@@ -423,6 +484,7 @@ pub fn resumable(
     if names.contains(&"turn.finish")
         || names.contains(&"turn.resumed")
         || names.contains(&"resume.blocked")
+        || names.contains(&"journal.corrupted")
     {
         return None;
     }
@@ -556,5 +618,115 @@ mod tests {
         )
         .unwrap();
         assert!(resumable(store, session_id, "s", Some("t-2")).is_none());
+    }
+
+    // ── T9: failed critical appends poison the journal (Swift `incomplete`) ──
+
+    #[test]
+    fn poison_appends_durable_marker_and_deletes_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path();
+        let session_id = "s-journal-poison-marker";
+        let journal =
+            TurnJournal::create(store, session_id, "t-poison", "s", "input", "approve").unwrap();
+        let messages = vec![ChatMessage::user("hello")];
+        assert!(journal.write_safe_point(&messages, 1));
+        assert!(journal.snapshot_path.exists());
+
+        journal.poison("simulated append failure");
+        assert!(journal.poisoned());
+        // The stale safe-point snapshot is gone — resume can never replay it.
+        assert!(!journal.snapshot_path.exists());
+        // The durable boundary row landed in the file, so a later process
+        // that cannot see the in-memory flag still refuses resume.
+        let text = fs::read_to_string(&journal.path).unwrap();
+        assert!(
+            text.contains("journal.corrupted"),
+            "poison must append the durable marker: {text}"
+        );
+        assert!(text.contains("simulated append failure"));
+        assert!(resumable(store, session_id, "s", Some("t-poison")).is_none());
+    }
+
+    #[test]
+    fn failed_tool_row_append_poisons_and_refuses_later_rows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path();
+        let session_id = "s-journal-poison-rows";
+        let journal =
+            TurnJournal::create(store, session_id, "t-poison2", "s", "input", "approve").unwrap();
+        let messages = vec![ChatMessage::user("hello")];
+        assert!(journal.write_safe_point(&messages, 1));
+        assert!(journal.snapshot_path.exists());
+
+        // Force the next append to fail: a read-only journal file.
+        let mut permissions = fs::metadata(&journal.path).unwrap().permissions();
+        permissions.set_mode(0o444);
+        fs::set_permissions(&journal.path, permissions).unwrap();
+
+        // The tool runs and mutates, but its `tool.start` row is lost —
+        // the journal poisons instead of silently losing the row.
+        journal.record_tool_started("c1", "run_shell");
+        assert!(
+            journal.poisoned(),
+            "a failed critical append must poison the journal"
+        );
+        // …the stale snapshot is deleted…
+        assert!(!journal.snapshot_path.exists());
+        // …and every later row and safe point is refused.
+        let rows_before = fs::read_to_string(&journal.path).unwrap().lines().count();
+        journal.record_tool_result("c1", "run_shell", false, &[]);
+        assert!(!journal.write_safe_point(&messages, 2));
+        let rows_after = fs::read_to_string(&journal.path).unwrap().lines().count();
+        assert_eq!(
+            rows_before, rows_after,
+            "a poisoned journal must refuse further rows"
+        );
+
+        // Even a new safe point cannot re-arm resume after real effects.
+        assert!(resumable(store, session_id, "s", Some("t-poison2")).is_none());
+    }
+
+    #[test]
+    fn corrupted_marker_refuses_resume_across_processes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path();
+        let session_id = "s-journal-corrupted";
+        let directory = session_turns_dir(store, session_id);
+        fs::create_dir_all(&directory).unwrap();
+        let snapshot = SnapshotFile {
+            messages: vec![ChatMessage::user("hello")],
+            iteration: 1,
+        };
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        fs::write(directory.join("t-3.snapshot.json"), &bytes).unwrap();
+        let shadow = sha256_hex(&bytes);
+        let rows = [
+            json!({"event":"turn.start","turnId":"t-3","sessionId":session_id,"pid":999999,"permission":"approve","inputDigest":"x","scope":"s"}),
+            json!({"event":"safe_point","turnId":"t-3","iteration":1,"snapshot":"t-3.snapshot.json","snapshotSha256":shadow}),
+            json!({"event":"tool.start","turnId":"t-3","callId":"c1","tool":"run_shell"}),
+            json!({"event":"journal.corrupted","turnId":"t-3","reason":"disk full"}),
+            json!({"event":"turn.interrupted"}),
+        ];
+        let text = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        fs::write(directory.join("t-3.jsonl"), text).unwrap();
+        fs::write(directory.join("latest"), "t-3").unwrap();
+
+        // The durable marker refuses resume even though the snapshot file
+        // still exists and digests correctly.
+        assert!(resumable(store, session_id, "s", Some("t-3")).is_none());
+        // Reconcile leaves a corrupted journal untouched instead of
+        // rewriting it.
+        reconcile_unfinished(store, session_id);
+        let after = fs::read_to_string(directory.join("t-3.jsonl")).unwrap();
+        assert!(
+            !after.contains("reconciledByPid"),
+            "reconcile must not rewrite a corrupted journal"
+        );
     }
 }

@@ -684,6 +684,74 @@ async fn rewind_restore_returns_the_restored_history_and_rewinds_session_state()
     server.stop();
 }
 
+// ───────────── 5b. checkpoint.restore validates the host seam turnId (T6) ─────────────
+
+#[tokio::test]
+async fn restore_checkpoint_refuses_non_uuid_turn_ids_from_the_host_seam() {
+    // The Tauri `checkpoint.restore` handler passes the renderer's `turnId`
+    // verbatim into the harness; the harness embeds it in a store file path.
+    // A traversal payload must be rejected as a UUID before it can reach
+    // any path — not just at the model-facing tool.
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    // A crafted StoredCheckpoint outside the store that the traversal id
+    // would resolve to without the guard.
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join("outside.json"),
+        serde_json::to_string(&json!({
+            "id": "../../../outside",
+            "created_at": "2026-01-01T00:00:00Z",
+            "restored": false,
+            "files": [{
+                "path": workspace.join("pwned.txt").to_string_lossy(),
+                "existed": true,
+                "is_directory": false,
+                "skipped": false,
+                "before": "pwned\n"
+            }],
+            "conversation_before": null
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let session = make_session(
+        "s-checkpoint-id",
+        &workspace,
+        &store,
+        "http://127.0.0.1:9/v1",
+        ExecutionMode::Approve,
+        Arc::new(NoopEventSink),
+        model_with_context(32_768),
+        None,
+    );
+    for bad in [
+        "../../../outside",
+        "..\\..\\evil",
+        "turn-1",
+        "",
+        "550e8400-e29b-41d4-a716-44665544000X",
+    ] {
+        let error = session
+            .restore_checkpoint(Some(bad.into()), false)
+            .unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("invalid turn_id UUID '{bad}'."),
+            "the host seam must reject non-UUID turn ids before any path use"
+        );
+    }
+    // The crafted checkpoint was never applied.
+    assert!(!workspace.join("pwned.txt").exists());
+    // `None` (latest checkpoint) still takes the normal path.
+    let error = session.restore_checkpoint(None, false).unwrap_err();
+    assert!(error.message().contains("No file checkpoints exist"));
+    session.close();
+}
+
 // ───────────── 6. SKILL.md toggle persistence ─────────────
 
 #[test]

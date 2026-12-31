@@ -891,16 +891,31 @@ impl HarnessSession {
             .ok()
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_else(|| "approve".into());
-        let journal = TurnJournal::create(
+        // T9: a turn whose recovery journal could not be created runs with
+        // no crash recovery. That must not be silent: sandboxed sessions
+        // rely on the journal for resume, so its creation failure is a hard
+        // error; unsandboxed sessions degrade with an immediate Info event.
+        let journal = match TurnJournal::create(
             &self.store_dir,
             &self.id,
             &turn_id,
             &state.scope,
             &text,
             &permission_label,
-        )
-        .ok()
-        .map(Arc::new);
+        ) {
+            Ok(journal) => Some(Arc::new(journal)),
+            Err(error) => {
+                if self.sandbox {
+                    return Err(EngineError::Internal(format!(
+                        "could not create the recovery journal for this turn: {error}"
+                    )));
+                }
+                self.emit(EventMessage::Info {
+                    message: "Could not create the recovery journal for this turn. Review changes before retrying an interrupted turn.".into(),
+                });
+                None
+            }
+        };
         state.active_turn = Some(ActiveTurn {
             id: turn_id.clone(),
             cancel: cancel.clone(),
@@ -980,16 +995,24 @@ impl HarnessSession {
             .ok()
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_else(|| "approve".into());
-        let new_journal = TurnJournal::create(
+        // T9: resuming replays a mutating turn whose own recovery journal is
+        // the only crash guard — creating it is not optional here.
+        let new_journal = match TurnJournal::create(
             &self.store_dir,
             &self.id,
             &new_turn_id,
             &scope,
             "[resume]",
             &permission_label,
-        )
-        .ok()
-        .map(Arc::new);
+        ) {
+            Ok(journal) => Some(Arc::new(journal)),
+            Err(error) => {
+                drop(state);
+                return Err(EngineError::Internal(format!(
+                    "could not create the recovery journal for the resumed turn: {error}"
+                )));
+            }
+        };
         let Some(old_journal) = TurnJournal::existing(&self.store_dir, &self.id, &expected) else {
             state.resumable_turn_id = None;
             return Err(EngineError::InvalidState(
@@ -1396,6 +1419,20 @@ impl HarnessSession {
         turn_id: Option<String>,
         rewind: bool,
     ) -> Result<(String, Option<String>), EngineError> {
+        // T6: the Tauri `checkpoint.restore` handler passes the renderer's
+        // `turnId` verbatim into the checkpoint store, which embeds it in a
+        // file path — a traversal payload (`../../`) could read a crafted
+        // checkpoint from outside the store and apply it (arbitrary
+        // write/delete). Reject anything that is not a UUID before it can
+        // reach a path; the model-facing tool already validates the same
+        // input (`tools.rs` `tool_restore_checkpoint`).
+        if let Some(id) = turn_id.as_deref() {
+            if Uuid::parse_str(id).is_err() {
+                return Err(EngineError::InvalidState(format!(
+                    "invalid turn_id UUID '{id}'."
+                )));
+            }
+        }
         if self.has_active_turn() {
             return Err(EngineError::InvalidState(
                 "Cannot restore files while a turn is running.".into(),
@@ -2095,24 +2132,53 @@ impl HarnessSession {
                 });
                 if let Some(journal) = journal {
                     journal.record_tool_started(&call.id, &call.name);
+                    // T9: a lost `tool.start` row would re-arm a stale safe
+                    // point after real effects — a failed append poisons the
+                    // journal (resume is refused); surface that once.
+                    if journal.poisoned() && !safe_point_warning_emitted {
+                        safe_point_warning_emitted = true;
+                        self.emit(EventMessage::Info {
+                            message: "Could not save the recovery point. Review changes before retrying an interrupted turn.".into(),
+                        });
+                    }
                 }
                 let parsed_args: serde_json::Value =
                     serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
                 let key = format!("{}\0{}", call.name, canonical_json(&parsed_args));
-                let outcome = if let Some((failed_key, last_message)) = previous_failed.as_ref() {
-                    if failed_key == &key {
-                        ToolOutcome::error(format!(
-                            "Refusing to repeat the identical `{}` call that just failed. Last error: {last_message}. Change the arguments, use a different tool, or explain the blocker — do not resend the same call unchanged.",
-                            call.name
-                        ))
-                    } else {
-                        self.execute_authorized_call(snapshot, runtime, &call.name, &call.arguments, &parsed_args, &key, cancel)
+                let (outcome, effective_arguments) =
+                    if let Some((failed_key, last_message)) = previous_failed.as_ref() {
+                        if failed_key == &key {
+                            (
+                                ToolOutcome::error(format!(
+                                    "Refusing to repeat the identical `{}` call that just failed. Last error: {last_message}. Change the arguments, use a different tool, or explain the blocker — do not resend the same call unchanged.",
+                                    call.name
+                                )),
+                                call.arguments.clone(),
+                            )
+                        } else {
+                            self.execute_authorized_call(
+                                snapshot,
+                                runtime,
+                                &call.name,
+                                &call.arguments,
+                                &parsed_args,
+                                &key,
+                                cancel,
+                            )
                             .await
-                    }
-                } else {
-                    self.execute_authorized_call(snapshot, runtime, &call.name, &call.arguments, &parsed_args, &key, cancel)
+                        }
+                    } else {
+                        self.execute_authorized_call(
+                            snapshot,
+                            runtime,
+                            &call.name,
+                            &call.arguments,
+                            &parsed_args,
+                            &key,
+                            cancel,
+                        )
                         .await
-                };
+                    };
                 let content = if outcome.is_error && !outcome.content.starts_with("Tool error:") {
                     format!("Tool error: {}", outcome.content)
                 } else {
@@ -2131,6 +2197,12 @@ impl HarnessSession {
                         outcome.is_error,
                         &outcome.mutated_paths,
                     );
+                    if journal.poisoned() && !safe_point_warning_emitted {
+                        safe_point_warning_emitted = true;
+                        self.emit(EventMessage::Info {
+                            message: "Could not save the recovery point. Review changes before retrying an interrupted turn.".into(),
+                        });
+                    }
                 }
                 self.emit(EventMessage::ToolFinished {
                     id: call.id.clone(),
@@ -2142,7 +2214,11 @@ impl HarnessSession {
                     invocation: ProtocolToolCall {
                         id: call.id.clone(),
                         name: call.name.clone(),
-                        arguments: call.arguments.clone(),
+                        // Effective arguments — what actually executed after
+                        // any PreToolUse `updatedInput` rewrite — so the
+                        // durable transcript never records a command that
+                        // did not run.
+                        arguments: effective_arguments,
                     },
                     result: protocol_result,
                 });
@@ -2217,6 +2293,7 @@ impl HarnessSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_authorized_call(
         &self,
         snapshot: &TurnSnapshot,
@@ -2226,19 +2303,92 @@ impl HarnessSession {
         parsed_args: &serde_json::Value,
         key: &str,
         cancel: &CancellationToken,
-    ) -> ToolOutcome {
+    ) -> (ToolOutcome, String) {
         let Some(permission) = permission_for(name) else {
-            return ToolOutcome::error(format!("Unknown tool `{name}`."));
+            return (
+                ToolOutcome::error(format!("Unknown tool `{name}`.")),
+                arguments.to_string(),
+            );
         };
         let args = if parsed_args.is_object() {
             parsed_args.clone()
         } else {
             serde_json::json!({})
         };
+        // Authorization pass 1 — the model's original input. Swift
+        // `ToolRegistry.authorizedInput` runs `checkPermission` before the
+        // PreToolUse hooks, so deny rules and grants that target the
+        // requested call still bind even when a hook rewrites it.
+        if let Some(denied) = self
+            .authorize_or_deny(snapshot, runtime, name, permission, &args, key, cancel)
+            .await
+        {
+            return (denied, arguments.to_string());
+        }
+        // PreToolUse hook gate: deny/ask fail closed; `updatedInput`
+        // rewrites the arguments before execution (the gate moved here from
+        // `execute_tool` so the rewrite is visible to authorization).
+        let rewritten = match crate::tools::pre_tool_use_gate(runtime, name, &args).await {
+            Err(reason) => {
+                return (ToolOutcome::error(reason), arguments.to_string());
+            }
+            Ok(rewritten) => rewritten,
+        };
+        // Authorization pass 2 — a changed input re-runs the permission
+        // check on the rewritten arguments, with the grant key derived
+        // from the *effective* call (Swift: "Grants apply to the reviewed
+        // input … a changed input re-runs `checkPermission`"). An Always
+        // grant for the original arguments can therefore never authorize
+        // what a hook rewrote them into — the rewritten call goes through
+        // the full path again, including workspace confinement, plan-mode
+        // gating and the approval row.
+        let effective_arguments = match rewritten {
+            Some(value) if value != args => {
+                let effective_arguments = value.to_string();
+                let effective_key = format!("{}\0{}", name, canonical_json(&value));
+                if let Some(denied) = self
+                    .authorize_or_deny(
+                        snapshot,
+                        runtime,
+                        name,
+                        permission,
+                        &value,
+                        &effective_key,
+                        cancel,
+                    )
+                    .await
+                {
+                    return (denied, effective_arguments);
+                }
+                effective_arguments
+            }
+            // No rewrite (or a rewrite equal to the original input — Swift
+            // skips the re-check when `isEqual`): the original text stands,
+            // so malformed JSON still reports the tool's own argument error.
+            _ => arguments.to_string(),
+        };
+        let outcome = execute_tool(name, &effective_arguments, runtime, cancel).await;
+        (outcome, effective_arguments)
+    }
+
+    /// One authorization pass (Swift `ToolRegistry.checkPermission`): the
+    /// policy decision, the durable Always/Never grants keyed by the
+    /// canonical call, and — on Ask — the approval row with its fail-closed
+    /// settle. Returns `Some(error outcome)` when the call must not run.
+    async fn authorize_or_deny(
+        &self,
+        snapshot: &TurnSnapshot,
+        runtime: &ToolRuntime,
+        name: &str,
+        permission: ToolPermissionKind,
+        args: &serde_json::Value,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Option<ToolOutcome> {
         let policy = authorize(&PolicyInput {
             tool: name,
             permission,
-            args: &args,
+            args,
             mode: snapshot.permission,
             sandbox_on: snapshot.sandbox_on,
             workspace: &runtime.workspace,
@@ -2246,19 +2396,17 @@ impl HarnessSession {
             disabled_tools: &snapshot.disabled_tools,
         });
         match policy {
-            PolicyDecision::Allow => {}
+            PolicyDecision::Allow => None,
             PolicyDecision::Deny(reason) => {
-                return ToolOutcome::error(format!("Permission denied: {reason}"));
+                Some(ToolOutcome::error(format!("Permission denied: {reason}")))
             }
             PolicyDecision::Ask { reason, command } => {
                 if let Some(grant) = self.canonical_grants(key) {
                     match grant {
-                        DecisionGrant::Never => {
-                            return ToolOutcome::error(format!(
-                                "Permission denied: User denied '{name}': {reason}"
-                            ));
-                        }
-                        DecisionGrant::Always => {}
+                        DecisionGrant::Never => Some(ToolOutcome::error(format!(
+                            "Permission denied: User denied '{name}': {reason}"
+                        ))),
+                        DecisionGrant::Always => None,
                     }
                 } else {
                     let worktree_root = if runtime.workspace != runtime.project_root {
@@ -2283,28 +2431,24 @@ impl HarnessSession {
                         )
                         .await;
                     match decision {
-                        ApprovalDecision::Once => {}
+                        ApprovalDecision::Once => None,
                         ApprovalDecision::Always => {
                             self.remember_decision(key, decision);
+                            None
                         }
                         ApprovalDecision::Never => {
                             self.remember_decision(key, decision);
-                            return ToolOutcome::error(format!(
+                            Some(ToolOutcome::error(format!(
                                 "Permission denied: User denied '{name}': {reason}"
-                            ));
+                            )))
                         }
-                        ApprovalDecision::Deny => {
-                            return ToolOutcome::error(format!(
-                                "Permission denied: User denied '{name}': {reason}"
-                            ));
-                        }
+                        ApprovalDecision::Deny => Some(ToolOutcome::error(format!(
+                            "Permission denied: User denied '{name}': {reason}"
+                        ))),
                     }
                 }
             }
         }
-        // After the approval row, execute with the original arguments text so
-        // malformed JSON still reports the tool's own argument error.
-        execute_tool(name, arguments, runtime, cancel).await
     }
 }
 

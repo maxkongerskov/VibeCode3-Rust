@@ -27,6 +27,23 @@
 //! snapshot or mutation result — a tool that cannot drive a page says
 //! so.
 //!
+//! # KNOWN GAP — the Swift subresource fence is not ported (T5)
+//!
+//! The Swift sidecar installed a `WKContentRuleList` on its webview
+//! (`Browser.swift`: "block everything by default, then ignore-previous-
+//! rules for each allowed host — a page on an allowed host cannot fetch,
+//! image, or script another host"). **The Rust driver (wry) has no
+//! content-rule API, so that fence does not exist here.** The allow-list
+//! gates *navigations* only (main frame and iframes, via wry's
+//! `on_navigation`): once a page on an allowed host is loaded, its own
+//! JavaScript — or scripts the driver injects — can `fetch`, XHR,
+//! `WebSocket` or beacon to **any** host, including off-list, local and
+//! metadata addresses, with no `browser.visit` row and none of the
+//! local-address refusal below applying. Treat every allowed page as
+//! network-unconfined; do not browse pages that can run attacker-
+//! controlled script while secrets are reachable. The tool schema says
+//! the same thing so the model is not misled.
+//!
 //! # Layering (and the one deliberate merge)
 //!
 //! Swift splits the work: AgentCore's four tools only check that a host
@@ -51,7 +68,9 @@
 //! Local/private addresses are refused before anything loads
 //! ([`blocks_local_address`], the sidecar's port of AgentCore's
 //! `FetchURLTool.isBlocked`), even when someone managed to put one on the
-//! allow-list.
+//! allow-list. **This refusal — like the allow-list itself — applies to
+//! navigations only**; see the known gap above: in-page subresource
+//! requests never pass through it.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1124,6 +1143,21 @@ mod tests {
                 "{name} missing from the schemas"
             );
         }
+        // T5: the schema must state the known gap honestly — the
+        // allow-list gates navigations, not in-page network requests
+        // (the Swift's WKContentRuleList subresource fence is not
+        // ported; wry has no content-rule API).
+        let navigate = schemas
+            .iter()
+            .find(|schema| schema.name == "browser_navigate")
+            .unwrap();
+        assert!(
+            navigate
+                .description
+                .contains("gates navigations, not in-page network requests"),
+            "the browser_navigate schema must disclose the subresource gap: {}",
+            navigate.description
+        );
     }
 
     /* ── tools with a mock driver ────────────────────────────────── */
