@@ -34,7 +34,7 @@ use crate::compaction::{
 };
 use crate::conversation::{iso8601_from_reference, ChatImagePayload, ChatMessage, PortableHistory, Role};
 use crate::journal::{self, TurnJournal};
-use crate::interaction::{ApprovalPrompt, InteractionDesk};
+use crate::interaction::{ApprovalPrompt, ApprovalSettle, InteractionDesk};
 use crate::memory::{engine_memory_root, MemoryBackend};
 use crate::permissions::{authorize, PolicyDecision, PolicyInput, ToolPermissionKind};
 use crate::prompt::{assemble_system_prompt, PromptInput};
@@ -496,10 +496,12 @@ impl HarnessSession {
     }
 
     pub fn has_active_turn(&self) -> bool {
-        self.state
-            .lock()
-            .map(|state| state.active_turn.is_some())
-            .unwrap_or(false)
+        match self.state.lock() {
+            Ok(state) => state.active_turn.is_some(),
+            // W5: a poisoned lock fabricating "idle" could start a second
+            // turn while one runs. Fail closed — report busy.
+            Err(_) => true,
+        }
     }
 
     /// Inject (or remove) the host browser driver (Swift
@@ -1472,10 +1474,14 @@ impl HarnessSession {
 
     pub fn list_jobs(&self) -> Vec<serde_json::Value> {
         // Live state wins by id; terminal history reopens after a restart.
-        crate::jobhistory::merge_live_with_history(
-            &self.jobs.list(),
-            &self.job_history.lock().map(|guard| guard.clone()).unwrap_or_default(),
-        )
+        // W5: a poisoned job-history lock must not silently present the
+        // durable rows as gone — fall back to the persisted file so the
+        // Jobs surface still tells the truth.
+        let history = match self.job_history.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => crate::jobhistory::load(&self.workspace, &self.id),
+        };
+        crate::jobhistory::merge_live_with_history(&self.jobs.list(), &history)
     }
 
     pub fn kill_job(&self, task_id: &str) -> bool {
@@ -1640,13 +1646,22 @@ impl HarnessSession {
         journal: Option<Arc<TurnJournal>>,
         resume_messages: Option<Vec<ChatMessage>>,
     ) {
-        let stored_messages = match self.state.lock() {
-            Ok(state) => state.messages.clone(),
-            Err(_) => Vec::new(),
-        };
-        let checkpoints = match self.state.lock() {
-            Ok(state) => state.checkpoints.clone(),
-            Err(_) => return,
+        // W5: a poisoned state lock must never fabricate an empty
+        // conversation — the model would silently see a blank history and
+        // the final commit would no-op. Abort the turn with an explicit
+        // error instead (the pattern `start_turn` already uses).
+        let (stored_messages, checkpoints) = match self.state.lock() {
+            Ok(state) => (state.messages.clone(), state.checkpoints.clone()),
+            Err(_) => {
+                self.emit(EventMessage::TurnError {
+                    description: "session state is unavailable — the turn was aborted before it started. Restart the session.".into(),
+                });
+                self.emit(EventMessage::TurnFinished {
+                    reason: "error: session state is unavailable".into(),
+                    outcome: Some(TurnOutcome::Error),
+                });
+                return;
+            }
         };
         let initial_messages = resume_messages.clone().unwrap_or(stored_messages);
         checkpoints.set_conversation_before(&turn_id, &initial_messages);
@@ -1737,6 +1752,11 @@ impl HarnessSession {
                 disabled_tools: snapshot.disabled_tools.clone(),
                 rules: snapshot.rules.clone(),
                 client: Some(self.client.clone()),
+                // W3: the child dispatch seam shares the session's
+                // Always/Never grants (Swift `RememberedGrants.shared` is
+                // process-wide) — child asks honor existing grants and
+                // child Always/Never answers are remembered here.
+                grants: Some(Arc::clone(&self) as Arc<dyn crate::subagents::SessionGrants>),
             },
             subagent_depth: 0,
             // Browser tooling: the turn's policy snapshot plus the
@@ -2431,19 +2451,28 @@ impl HarnessSession {
                         )
                         .await;
                     match decision {
-                        ApprovalDecision::Once => None,
-                        ApprovalDecision::Always => {
-                            self.remember_decision(key, decision);
+                        ApprovalSettle::Decision(ApprovalDecision::Once) => None,
+                        ApprovalSettle::Decision(ApprovalDecision::Always) => {
+                            self.remember_decision(key, ApprovalDecision::Always);
                             None
                         }
-                        ApprovalDecision::Never => {
-                            self.remember_decision(key, decision);
+                        ApprovalSettle::Decision(ApprovalDecision::Never) => {
+                            self.remember_decision(key, ApprovalDecision::Never);
                             Some(ToolOutcome::error(format!(
                                 "Permission denied: User denied '{name}': {reason}"
                             )))
                         }
-                        ApprovalDecision::Deny => Some(ToolOutcome::error(format!(
-                            "Permission denied: User denied '{name}': {reason}"
+                        ApprovalSettle::Decision(ApprovalDecision::Deny) => Some(
+                            ToolOutcome::error(format!(
+                                "Permission denied: User denied '{name}': {reason}"
+                            )),
+                        ),
+                        // W6: an expiry denies the call fail-closed but is
+                        // reported honestly — it is not a user denial, so
+                        // nothing is remembered and the model is told the
+                        // approval timed out.
+                        ApprovalSettle::TimedOut => Some(ToolOutcome::error(format!(
+                            "Approval for '{name}' timed out with no answer — the call was not run."
                         ))),
                     }
                 }
@@ -2455,6 +2484,24 @@ impl HarnessSession {
 enum DecisionGrant {
     Always,
     Never,
+}
+
+/// W3: the engine session is the process's grant store (Swift
+/// `RememberedGrants.shared` is process-wide, so a subagent's tool calls
+/// consult — and write — the same Always/Never grants the parent loop
+/// uses). The child dispatch seam reaches it through
+/// `SubagentInputs.grants`.
+impl crate::subagents::SessionGrants for HarnessSession {
+    fn grant_for(&self, key: &str) -> Option<crate::subagents::RememberedGrant> {
+        self.canonical_grants(key).map(|grant| match grant {
+            DecisionGrant::Always => crate::subagents::RememberedGrant::Always,
+            DecisionGrant::Never => crate::subagents::RememberedGrant::Never,
+        })
+    }
+
+    fn remember(&self, key: &str, decision: ApprovalDecision) {
+        self.remember_decision(key, decision);
+    }
 }
 
 enum TurnEnd {

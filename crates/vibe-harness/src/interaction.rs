@@ -70,11 +70,12 @@ impl InteractionDesk {
 
     /// The effective idle approval window (W6).
     fn approval_timeout(&self) -> Duration {
-        self.approval_timeout
-            .lock()
-            .ok()
-            .flatten()
-            .unwrap_or(DEFAULT_APPROVAL_TIMEOUT)
+        match self.approval_timeout.lock() {
+            Ok(slot) => slot.unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
+            // A poisoned override lock must never disable the bound — the
+            // default window still applies.
+            Err(_) => DEFAULT_APPROVAL_TIMEOUT,
+        }
     }
 
     pub async fn wait_approval(
