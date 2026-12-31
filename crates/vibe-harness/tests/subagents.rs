@@ -425,11 +425,15 @@ async fn general_purpose_child_gets_the_wider_toolset() {
         "child sees the task tool"
     );
     assert!(child_tools.len() > EXPLORE_SET.len());
-    // Names in the Swift catalog that the Rust harness does not implement
-    // were scrubbed before the child ever saw a schema, and the strip is
-    // surfaced in the meta block (Swift AgentToolAllowlist parity).
-    assert!(!child_tools.contains(&"fetch_url".to_string()));
-    assert!(!child_tools.contains(&"web_search".to_string()));
+    // fetch_url / web_search / apple_docs are declared in the Swift
+    // SubagentCatalog AND registered in the harness now — the child really
+    // gets them (previously they were scrubbed as unimplemented names).
+    assert!(child_tools.contains(&"fetch_url".to_string()));
+    assert!(child_tools.contains(&"web_search".to_string()));
+    assert!(child_tools.contains(&"apple_docs".to_string()));
+    // Names still absent from the Rust registry keep being scrubbed before
+    // the child ever saw a schema, and the strip is surfaced in the meta
+    // block (Swift AgentToolAllowlist parity).
     assert!(!child_tools.contains(&"build_xcode".to_string()));
     assert!(result.contains("tool_strip:"), "task result: {result}");
     assert!(

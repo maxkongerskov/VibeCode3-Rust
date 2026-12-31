@@ -1125,6 +1125,8 @@ pub async fn tool_task(
             return ToolOutcome::error(format!("Failed to register subagent job: {error}"));
         }
     };
+    // Tag the job with this conversation (monitor_jobs scoped listing).
+    runtime.jobs.tag_conversation(&task_id, &runtime.conversation_id);
     // Swift `AgentMailbox.makeAgentId`: "agent_" + lowercased UUID.
     let agent_id = format!("agent_{task_id}");
 
