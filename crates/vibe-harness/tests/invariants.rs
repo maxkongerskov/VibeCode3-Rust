@@ -958,7 +958,7 @@ fn settings_update_with_hooks_fails_with_the_explicit_not_yet_available_error() 
     assert_eq!(error.code(), "bad_request");
     assert_eq!(
         error.message(),
-        "Hooks are not yet available in the Rust harness port. Disable them to continue."
+        "Hooks in settings updates are not yet supported in this port; file-based hooks (<store>/engine/hooks.json) work. Disable the settings hooks to continue."
     );
     // The rejected patch left no hooks behind.
     assert!(session.inspect_capabilities().hooks.is_empty());
