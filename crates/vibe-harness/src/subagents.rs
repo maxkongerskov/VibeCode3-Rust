@@ -782,6 +782,9 @@ async fn run_child(
         host_prompt: None,
         profile: None,
         memory_inject: inputs.memory_inject,
+        // Children don't run the parent's per-turn memory recall; the parent
+        // already injected its recall block into its own context.
+        memory_recall: None,
     });
     system_prompt.push_str("\n\n");
     system_prompt.push_str(type_prompt);
