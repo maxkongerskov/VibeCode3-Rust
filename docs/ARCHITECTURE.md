@@ -37,7 +37,8 @@ src-tauri  (Tauri v2 shell, single process)
         ├─ crates/vibe-harness   (pure Rust; no Tauri dependency)
         │    engine.rs        HarnessSession, turn loop, events, policy gate
         │    backend.rs       URL policy, OpenAI-compatible streaming client
-        │    tools.rs         18 built-ins + plan state
+        │    tools.rs         built-ins + permission kinds + availability tiers + plan state
+        │    codeindex.rs     SymbolIndex text scan + find_symbol (CodeNav text backend)
         │    permissions.rs   modes, rules, confinement, risk heuristics
         │    interaction.rs   approvals/questions/patch review oneshot desk
         │    checkpoints.rs   per-turn file snapshots + restore
@@ -149,6 +150,7 @@ user.message
         optional approval row / patch-review sheet (fail-closed on cancel)
         emit tool.started → execute → tool.finished + tool.result
         append tool message; repeated identical failure is refused
+        tool_search hits: merge revealed deferred tools into the session unlock set
       drain pending steers into the live conversation
   → commit conversation (success only), emit session.history
   → emit turn.finished (or turn.error + turn.finished on failure/cancel)
@@ -212,7 +214,14 @@ default-deny policy as VibeCode2:
   `cua_driver` server also discover the packed `cua-driver` skill (project skills of the
   same name win; a user-home legacy copy is pre-empted) and get the harness prompt's
   "use ONLY the `cua_driver__*` tools" line.
->>>>>>> port/cua
+- **Tool availability tiers** (AgentCore `ToolAvailability`): every builtin ships in the tool
+  schemas except *deferred* tools, which stay hidden until the model finds them via
+  `tool_search`. A successful search merges the revealed names onto the session's unlock set
+  (Swift `Conversation.unlockedDeferredTools`) — later iterations and turns in that session
+  include the schemas; other sessions never see the unlock. `revise_plan` is the deferred
+  builtin today (AgentCore parity). `find_symbol` answers from the ported CodeIndex
+  (`codeindex.rs`, a substring scan — the harness has no language server, so results always
+  carry `backend: text-index` plus the honesty line).
 
 ## 6. Workspace store and worktrees
 
@@ -277,8 +286,11 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
    ~~Computer-use policy (cua_driver MCP gate: per-app allow/deny, audit, packed skill,
    prompt flag)~~ done; subagents/task;
    ~~tool allowlist gating after `load_skill`~~ done.
-5. Hunk ledger/diff cards; remaining read-before-edit edge cases; large output budgets.
-6. MCP OAuth coordinator; cross-turn session-shared pools; provider compatibility
+5. ~~Code intelligence: `find_symbol` (CodeIndex text scan) + `tool_search` with the
+   core/deferred availability tier and session-scoped unlock~~ done (an LSP backend for
+   find_symbol and the sidecar's compact-model `core` schema policy remain unported).
+6. Hunk ledger/diff cards; remaining read-before-edit edge cases; large output budgets.
+7. MCP OAuth coordinator; cross-turn session-shared pools; provider compatibility
    overrides; prompt-cache keys; list-models enrichment parity.
 
 **P2 — Workspace/UI parity**

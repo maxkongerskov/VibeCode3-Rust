@@ -240,6 +240,11 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
         ("browser_snapshot", "Read the isolated this-Mac browser: title, URL, visible text, and a short list of clickable elements (CSS selectors). Not a desktop screenshot. Not cloud. Use after browser_navigate.", P::Network),
         ("browser_click", "Click a CSS selector in the isolated this-Mac browser. Not desktop click. Not cloud. Requires Browser use opt-in and a prior browser_navigate.", P::Network),
         ("browser_type", "Type into a CSS selector in the isolated this-Mac browser. Not desktop type. Not cloud. Requires Browser use opt-in and a prior browser_navigate.", P::Network),
+        // AgentCore FindSymbolTool / ToolSearchTool: both `.readOnly`.
+        // find_symbol answers from the CodeIndex text scan (codeindex.rs);
+        // tool_search reveals deferred tools for the conversation.
+        ("find_symbol", "Find symbols under the project root via the SymbolIndex text scan (Swift/Python/TypeScript/JS/Rust/Go/ObjC files). Every result carries backend: text-index and an honesty line.", P::ReadOnly),
+        ("tool_search", "Search for tools by keyword. Returns matching tool names and descriptions; deferred matches are unlocked for this conversation and appear in later tool schemas.", P::ReadOnly),
     ]
 }
 
@@ -259,7 +264,62 @@ pub fn permission_for(name: &str) -> Option<crate::permissions::ToolPermissionKi
     None
 }
 
-pub fn tool_schemas() -> Vec<ToolSchema> {
+/// Port of AgentCore `ToolAvailability` (Tool.swift): core tools ship in
+/// every schema assembly; **deferred** tools are hidden behind
+/// `tool_search` so small models aren't drowned in schemas at once, and
+/// join the assembly once the conversation unlocks them.
+///
+/// Swift's third case, `.platformGated`, has no Rust counterpart yet: the
+/// only users are the XcodeMCPBridge dynamic tools (not ported), and the
+/// browser verbs gate through the project browsing switch instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolAvailability {
+    Core,
+    Deferred,
+}
+
+impl ToolAvailability {
+    /// Label used in `tool_search` output (Swift renders
+    /// core/deferred/platform-gated).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Deferred => "deferred",
+        }
+    }
+}
+
+/// Availability of a catalogued tool. AgentCore parity: every builtin
+/// registers `.core` except `revise_plan` (PlanTools.swift marks
+/// RevisePlanTool `.deferred`); `find_symbol` and `tool_search` are core.
+pub fn tool_availability(name: &str) -> ToolAvailability {
+    match name {
+        "revise_plan" => ToolAvailability::Deferred,
+        _ => ToolAvailability::Core,
+    }
+}
+
+/// Port of AgentCore `ToolCategory.rawValue` for the catalogued tools —
+/// the `[category · availability]` label in `tool_search` results.
+pub fn tool_category(name: &str) -> &'static str {
+    match name {
+        "read_file" | "write_file" | "edit_file" | "apply_patch" | "list_directory"
+        | "delete_file" | "move_file" | "create_directory" => "filesystem",
+        "grep_code" | "glob_files" | "find_symbol" => "search",
+        "run_shell" | "execute_code" => "shell",
+        "git_status" | "git_diff" | "git_commit" | "create_pull_request" => "git",
+        "project_diagnostics" => "debug",
+        "browser_navigate" | "browser_snapshot" | "browser_click" | "browser_type" => "web",
+        "memory" | "memory_search" | "memory_get" => "memory",
+        "create_plan" | "update_todo" | "revise_plan" => "planning",
+        _ => "agent",
+    }
+}
+
+/// Every registered builtin schema, deferred tools included — registry
+/// membership (Swift `ToolRegistry.registeredNames()`), **not** a schema
+/// offer: deferred schemas must be filtered out before they reach a model.
+pub fn all_registered_schemas() -> Vec<ToolSchema> {
     let object = |properties: Value, required: &[&str]| {
         json!({
             "type": "object",
@@ -573,7 +633,54 @@ pub fn tool_schemas() -> Vec<ToolSchema> {
                 "text": string_prop("Characters to type into the element.")
             }), &["selector", "text"]),
         },
+        // AgentCore FindSymbolTool schema (parameters verbatim; description
+        // adapted to the harness truth — there is no SourceKit-LSP here,
+        // so def/refs positions are accepted but never resolved).
+        ToolSchema {
+            name: "find_symbol".into(),
+            description: "Find symbols under the project root: a SymbolIndex substring scan over Swift, TypeScript/JavaScript, Python, Rust, Go and Objective-C files (hidden files, .build, node_modules and DerivedData are skipped). No language server is used in this harness; every result carries `backend: text-index` and an honesty line — this is not full IDE navigation (no LSP host, no diagnostics UI).".into(),
+            parameters: object(json!({
+                "symbol": string_prop("Symbol name or text to find (required for workspace_symbol / text fallback)."),
+                "action": string_prop("definition | references | workspace_symbol (default workspace_symbol)."),
+                "path": string_prop("File path for definition/references (absolute or project-relative)."),
+                "line": int_prop("1-based line for definition/references. If omitted, inferred from first text hit when possible."),
+                "character": int_prop("0-based column for definition/references. Default 0 or symbol offset on the line."),
+                "max_results": int_prop("Max hits. Default 20, cap 50.")
+            }), &["symbol"]),
+        },
+        // AgentCore ToolSearchTool schema, verbatim.
+        ToolSchema {
+            name: "tool_search".into(),
+            description: "Search for tools by keyword. Returns matching tool names and descriptions; subsequent turns will include those tools in the schema.".into(),
+            parameters: object(json!({
+                "query": string_prop("Keyword to match in tool names and descriptions."),
+                "limit": int_prop("Max matches to return. Default 8.")
+            }), &["query"]),
+        },
     ]
+}
+
+/// Core schemas offered to the model (Swift `ToolRegistry.schemas()` with
+/// default arguments): deferred tools are **not** included — they stay
+/// hidden until `tool_search` unlocks them for the conversation.
+pub fn tool_schemas() -> Vec<ToolSchema> {
+    all_registered_schemas()
+        .into_iter()
+        .filter(|schema| tool_availability(&schema.name) == ToolAvailability::Core)
+        .collect()
+}
+
+/// Core plus the session-unlocked deferred schemas (Swift
+/// `ToolRegistry.schemas(activeNames:includeDeferred:)` — the assembler
+/// passes `Conversation.unlockedDeferredTools` as the active names).
+pub fn tool_schemas_with_unlocked(unlocked: &HashSet<String>) -> Vec<ToolSchema> {
+    all_registered_schemas()
+        .into_iter()
+        .filter(|schema| {
+            tool_availability(&schema.name) == ToolAvailability::Core
+                || unlocked.contains(&schema.name)
+        })
+        .collect()
 }
 
 pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -2275,6 +2382,115 @@ fn tool_list_background_jobs(runtime: &ToolRuntime) -> ToolOutcome {
     )
 }
 
+// ───────────────────────────── find_symbol ────────────────────────────────
+
+/// Port of AgentCore `FindSymbolTool.execute`: parse the action alias,
+/// clamp `max_results` to 1..=50 and run the CodeIndex navigation. The
+/// Swift tool prefers a pooled SourceKit-LSP session; this harness has no
+/// LSP client, so the result always carries `backend: text-index` plus the
+/// honesty line (see codeindex.rs).
+fn tool_find_symbol(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let symbol = match arg_str(args, "symbol") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("find_symbol: {error}")),
+    };
+    let action = crate::codeindex::CodeNavAction::parse(arg_opt_str(args, "action"));
+    // Swift: min(50, max(1, max_results ?? 20)); navigate clamps again.
+    let max_results = arg_i64(args, "max_results").unwrap_or(20).clamp(1, 50);
+    // `path`/`line`/`character` are LSP position hints for def/refs; the
+    // text-index backend ignores them, exactly like Swift's fallback path.
+    let result = crate::codeindex::navigate(action, symbol, &runtime.workspace, max_results);
+    ToolOutcome::ok(result.format_tool_output(symbol))
+}
+
+// ─────────────────────────────── tool_search ──────────────────────────────
+
+/// One `tool_search` match row (name, category, availability, description).
+pub struct ToolSearchMatch {
+    pub name: String,
+    pub category: &'static str,
+    pub availability: ToolAvailability,
+    pub description: String,
+}
+
+/// Registry search over the catalogued builtins, name-sorted like Swift
+/// `ToolRegistry.all()`. Namespaced user-MCP tools are not registry
+/// members (Swift appends them to the schema list outside the registry).
+/// Tools the desk switched off are never revealed (VibeCode2
+/// `DeskTools.installToolSearch` filters `context.disabledToolNames`).
+fn tool_search_matches(query: &str, limit: usize, disabled: &HashSet<String>) -> Vec<ToolSearchMatch> {
+    let mut schemas = all_registered_schemas();
+    schemas.sort_by(|a, b| a.name.cmp(&b.name));
+    schemas
+        .into_iter()
+        .filter(|schema| !disabled.contains(&schema.name))
+        .filter(|schema| {
+            schema.name.to_lowercase().contains(query)
+                || schema.description.to_lowercase().contains(query)
+        })
+        .take(limit)
+        .map(|schema| ToolSearchMatch {
+            availability: tool_availability(&schema.name),
+            category: tool_category(&schema.name),
+            name: schema.name,
+            description: schema.description,
+        })
+        .collect()
+}
+
+/// Port of AgentCore `ToolSearchTool.execute` (with the VibeCode2 result
+/// filtering): list up to `limit` matches with `[category · availability]`
+/// labels and hand the deferred names back through the `unlocked_deferred`
+/// extra — the engine merges that set onto the session's unlock list so
+/// subsequent schema assemblies include them (Swift
+/// `AgentLoop.recordToolResult`).
+fn tool_tool_search(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let query = match arg_str(args, "query") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("tool_search: {error}")),
+    };
+    let query = query.to_lowercase();
+    let limit = arg_i64(args, "limit").unwrap_or(8).max(0) as usize;
+    let matches = tool_search_matches(&query, limit, &runtime.disabled_tools);
+    if matches.is_empty() {
+        return ToolOutcome::ok(format!("No tools match '{query}'."));
+    }
+    // Deferred names the engine loop should unlock on the conversation.
+    // Core tools are already in schemas — still listed for discovery.
+    let deferred_names: Vec<String> = matches
+        .iter()
+        .filter(|m| m.availability == ToolAvailability::Deferred)
+        .map(|m| m.name.clone())
+        .collect();
+    let formatted = matches
+        .iter()
+        .map(|m| {
+            format!(
+                "{} [{} · {}]: {}",
+                m.name,
+                m.category,
+                m.availability.label(),
+                m.description
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut content = format!("Matches (unlocked for this conversation):\n{formatted}");
+    if !deferred_names.is_empty() {
+        content.push_str(&format!(
+            "\n\nDeferred tools unlocked: {}",
+            deferred_names.join(", ")
+        ));
+    }
+    let mut outcome = ToolOutcome::ok(content);
+    if !deferred_names.is_empty() {
+        outcome
+            .extras
+            .insert("unlocked_deferred".into(), deferred_names.join(","));
+    }
+    outcome
+}
+
 // ─────────────────────────────── dispatcher ──────────────────────────────
 
 pub async fn execute_tool(
@@ -2370,6 +2586,10 @@ pub async fn execute_tool(
         "create_plan" => tool_create_plan(runtime, &args),
         "update_todo" => tool_update_todo(runtime, &args),
         "revise_plan" => tool_revise_plan(runtime, &args),
+        // AgentCore code-intelligence pair: the CodeIndex scan and the
+        // lazy-reveal search over the registry (both readOnly).
+        "find_symbol" => tool_find_symbol(runtime, &args),
+        "tool_search" => tool_tool_search(runtime, &args),
         // The task arm goes through the dyn-erased entry so the recursive
         // future chain (execute_tool → task → child loop → execute_tool)
         // stays provably Send.
@@ -2907,5 +3127,259 @@ mod tests {
         )
         .await;
         assert!(!unrestricted.is_error, "{}", unrestricted.content);
+    }
+
+    // ───────────────── find_symbol / tool_search (code intelligence) ─────────
+
+    fn names(schemas: &[ToolSchema]) -> HashSet<String> {
+        schemas.iter().map(|schema| schema.name.clone()).collect()
+    }
+
+    #[test]
+    fn availability_tier_matches_swift_registry() {
+        // Only RevisePlanTool is deferred in AgentCore; every other
+        // builtin (find_symbol and tool_search included) is core.
+        assert_eq!(tool_availability("revise_plan"), ToolAvailability::Deferred);
+        assert_eq!(tool_availability("find_symbol"), ToolAvailability::Core);
+        assert_eq!(tool_availability("tool_search"), ToolAvailability::Core);
+        assert_eq!(tool_availability("read_file"), ToolAvailability::Core);
+        assert_eq!(tool_availability("task"), ToolAvailability::Core);
+        assert_eq!(
+            tool_availability("totally-unknown"),
+            ToolAvailability::Core,
+            "unknown names are not deferred (MCP names never reach this fn)"
+        );
+        assert_eq!(ToolAvailability::Deferred.label(), "deferred");
+        assert_eq!(ToolAvailability::Core.label(), "core");
+    }
+
+    #[test]
+    fn tool_schemas_hide_deferred_until_unlocked() {
+        let core = names(&tool_schemas());
+        assert!(!core.contains("revise_plan"), "deferred tool leaked into core schemas");
+        assert!(core.contains("tool_search"));
+        assert!(core.contains("find_symbol"));
+        assert!(core.contains("read_file"));
+
+        // Registry membership keeps the deferred tool (Swift
+        // ToolRegistry.registeredNames includes deferred registrations).
+        let registered = names(&all_registered_schemas());
+        assert!(registered.contains("revise_plan"));
+
+        // Unlocked conversations see it; the unlock is name-scoped.
+        let unlocked = names(&tool_schemas_with_unlocked(&HashSet::from([
+            "revise_plan".to_string(),
+        ])));
+        assert!(unlocked.contains("revise_plan"));
+        assert!(unlocked.contains("read_file"));
+        let other = names(&tool_schemas_with_unlocked(&HashSet::from([
+            "not_a_tool".to_string(),
+        ])));
+        assert!(!other.contains("revise_plan"));
+    }
+
+    #[test]
+    fn new_tools_are_read_only_in_catalog_with_categories() {
+        assert_eq!(
+            permission_for("find_symbol"),
+            Some(crate::permissions::ToolPermissionKind::ReadOnly)
+        );
+        assert_eq!(
+            permission_for("tool_search"),
+            Some(crate::permissions::ToolPermissionKind::ReadOnly)
+        );
+        // Categories (Swift ToolCategory rawValue) feed the tool_search labels.
+        assert_eq!(tool_category("find_symbol"), "search");
+        assert_eq!(tool_category("tool_search"), "agent");
+        assert_eq!(tool_category("revise_plan"), "planning");
+        assert_eq!(tool_category("read_file"), "filesystem");
+        assert_eq!(tool_category("run_shell"), "shell");
+        assert_eq!(tool_category("git_status"), "git");
+        assert_eq!(tool_category("memory"), "memory");
+        assert_eq!(tool_category("browser_navigate"), "web");
+        assert_eq!(tool_category("project_diagnostics"), "debug");
+    }
+
+    fn symbol_project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("App.swift"),
+            "struct ContentView {\n    var title = \"Hello\"\n}\nlet v = ContentView()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("api.py"),
+            "def process(order):\n    return process(order)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("handler.ts"),
+            "export function handler(e: Event) {\n  return handler(e);\n}\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn find_symbol_dispatches_text_index_results_in_swift_format() {
+        let dir = symbol_project();
+        let env = test_support::harness(dir.path());
+        let cancel = CancellationToken::new();
+
+        let outcome = execute_tool(
+            "find_symbol",
+            r#"{"symbol":"ContentView","action":"definition"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        // Swift formatToolOutput contract: header, action, backend,
+        // honesty, note, then `path:line: [text-index] snippet` hits —
+        // with the definition line ranked first.
+        assert!(outcome.content.starts_with("# Symbol hits for ContentView\n"));
+        assert!(outcome.content.contains("action: definition\n"));
+        assert!(outcome.content.contains("backend: text-index\n"));
+        assert!(outcome
+            .content
+            .contains("honesty: Not full IDE navigation. This harness has no language server"));
+        assert!(outcome
+            .content
+            .contains(":1: [text-index] struct ContentView {"));
+        // Read-only tool: no mutated paths.
+        assert!(outcome.mutated_paths.is_empty());
+        assert!(outcome.extras.is_empty());
+
+        let empty = execute_tool(
+            "find_symbol",
+            r#"{"symbol":"MissingSymbol"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!empty.is_error);
+        assert!(empty.content.starts_with("No hits for MissingSymbol\n"));
+        assert!(empty.content.contains("backend: text-index"));
+
+        let missing_arg = execute_tool("find_symbol", r#"{}"#, &env.runtime, &cancel).await;
+        assert!(missing_arg.is_error);
+        assert!(missing_arg.content.contains("Missing string 'symbol'"));
+
+        let python = execute_tool(
+            "find_symbol",
+            r#"{"symbol":"process","max_results":1}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(python.content.contains("[text-index] def process(order):"));
+        // max_results=1 caps the hits (2 exist in api.py).
+        assert_eq!(python.content.matches("[text-index]").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_search_reveals_and_unlocks_deferred_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_support::harness(dir.path());
+        let cancel = CancellationToken::new();
+
+        let outcome = execute_tool(
+            "tool_search",
+            r#"{"query":"plan"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.content);
+        assert!(outcome.content.starts_with("Matches (unlocked for this conversation):\n"));
+        // create_plan / update_todo are core; revise_plan is the deferred
+        // one — the search must reveal it and flag the unlock.
+        assert!(outcome
+            .content
+            .contains("create_plan [planning · core]: Lay out a short plan"));
+        assert!(outcome
+            .content
+            .contains("revise_plan [planning · deferred]: Amend the current plan"));
+        assert!(outcome
+            .content
+            .contains("update_todo [planning · core]: Update one plan step's status"));
+        assert!(outcome
+            .content
+            .contains("\n\nDeferred tools unlocked: revise_plan"));
+        // The side-channel the engine loop merges onto the session.
+        assert_eq!(
+            outcome.extras.get("unlocked_deferred"),
+            Some(&"revise_plan".to_string())
+        );
+
+        // Missing query is an argument error, not a silent empty search.
+        let missing = execute_tool("tool_search", r#"{}"#, &env.runtime, &cancel).await;
+        assert!(missing.is_error);
+        assert!(missing.content.contains("Missing string 'query'"));
+    }
+
+    #[tokio::test]
+    async fn tool_search_no_matches_limit_and_disabled_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_support::harness(dir.path());
+        let cancel = CancellationToken::new();
+
+        let none = execute_tool(
+            "tool_search",
+            r#"{"query":"no-such-tool-anywhere"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!none.is_error);
+        assert_eq!(none.content, "No tools match 'no-such-tool-anywhere'.");
+        assert!(none.extras.is_empty());
+
+        // Name and description matching is case-insensitive (Swift
+        // lowercases both sides), and limit caps the rows.
+        let by_name = execute_tool(
+            "tool_search",
+            r#"{"query":"FIND_SYMBOL"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(by_name.content.contains("find_symbol [search · core]"));
+        let by_description = execute_tool(
+            "tool_search",
+            r#"{"query":"symbolindex"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(by_description.content.contains("find_symbol [search · core]"));
+        let limited = execute_tool(
+            "tool_search",
+            r#"{"query":"plan","limit":1}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert_eq!(
+            limited.content.lines().count(),
+            2,
+            "expected exactly the header plus one match row:\n{}",
+            limited.content
+        );
+
+        // VibeCode2 sidecar parity: tools the desk switched off are never
+        // revealed by a search.
+        let mut env = test_support::harness(dir.path());
+        env.runtime.disabled_tools =
+            Arc::new(HashSet::from(["find_symbol".to_string()]));
+        let disabled = execute_tool(
+            "tool_search",
+            r#"{"query":"find_symbol"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert_eq!(disabled.content, "No tools match 'find_symbol'.");
     }
 }

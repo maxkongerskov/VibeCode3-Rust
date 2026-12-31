@@ -1181,3 +1181,196 @@ async fn mcp_pool_is_shared_across_turns_via_session_holder() {
     server.stop();
 }
 
+// ───────────── tool_search / deferred tier (code intelligence) ─────────────
+
+fn offered_tools(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tool_call_response(id: &str, name: &str, arguments: &str) -> Vec<String> {
+    vec![
+        sse(json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": id, "type": "function", "function": {"name": name, "arguments": arguments}}
+        ]}}]})),
+        sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})),
+        "data: [DONE]\n\n".into(),
+    ]
+}
+
+fn done_response() -> Vec<String> {
+    vec![
+        sse(json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 60, "completion_tokens": 2}})),
+        "data: [DONE]\n\n".into(),
+    ]
+}
+
+fn make_session_with_id(
+    session_id: &str,
+    workspace: &std::path::Path,
+    store: &std::path::Path,
+    base_url: &str,
+    sink: Arc<dyn EventSink>,
+) -> Arc<HarnessSession> {
+    HarnessSession::new(SessionOptions {
+        session_id: session_id.into(),
+        project_root: workspace.to_path_buf(),
+        main_checkout: None,
+        backend: backend(base_url),
+        model: model(),
+        permission: ExecutionMode::Approve,
+        effort: None,
+        rules: Vec::new(),
+        engine: vibe_protocol::EngineSettings {
+            tools: None,
+            hooks: None,
+            skills: None,
+            mcp: None,
+            memory: None,
+            browser: None,
+            computer_use: None,
+        },
+        history: None,
+        store_dir: store.to_path_buf(),
+        sandbox: false,
+        sink,
+        client: None,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn tool_search_unlocks_deferred_tools_for_the_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let responses = vec![
+        // Turn 1, iteration 1: the model searches for planning tools.
+        tool_call_response("call_search", "tool_search", r#"{"query":"plan"}"#),
+        // Turn 1, iteration 2: model wraps up.
+        done_response(),
+        // Turn 2 (same session): must keep the unlocked schema.
+        done_response(),
+    ];
+    let server = MockServer::start(responses).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = make_session(
+        &workspace,
+        &store,
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx)),
+        None,
+    );
+    session
+        .start_turn("Find the planning tools".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx).await;
+
+    // The tool_search call ran and revealed the deferred tool.
+    assert!(events.iter().any(|event| matches!(event,
+        EventMessage::ToolResult { invocation, result, .. }
+            if invocation.name == "tool_search"
+                && !result.is_error
+                && result.content.contains("revise_plan [planning · deferred]"))));
+    assert!(events.iter().any(|event| matches!(event,
+        EventMessage::Info { message } if message == "Unlocked deferred tools: revise_plan")));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    // Initial schema assembly: core tools only — the deferred
+    // revise_plan is absent, the new core pair is present.
+    let initial = offered_tools(&requests[0]);
+    assert!(!initial.contains(&"revise_plan".to_string()), "deferred tool must not ship in the initial schemas");
+    assert!(initial.contains(&"tool_search".to_string()));
+    assert!(initial.contains(&"find_symbol".to_string()));
+    // After the unlock, the same turn's next request includes it.
+    let unlocked = offered_tools(&requests[1]);
+    assert!(unlocked.contains(&"revise_plan".to_string()), "unlocked deferred tool must join the schemas");
+    assert!(unlocked.contains(&"tool_search".to_string()));
+
+    // The unlock is session-scoped, not turn-scoped: a second turn in the
+    // same session still offers the revealed schema.
+    session.start_turn("Keep going".into(), None, None, None).unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    assert!(events.iter().any(|event| matches!(event, EventMessage::TurnFinished { outcome: Some(TurnOutcome::Completed), .. })));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let turn_two = offered_tools(&requests[2]);
+    assert!(turn_two.contains(&"revise_plan".to_string()));
+
+    // No unlock event repeats when nothing new is revealed.
+    let unlock_events = events
+        .iter()
+        .filter(|event| matches!(event, EventMessage::Info { .. }))
+        .count();
+    assert_eq!(unlock_events, 0, "turn two must not re-emit an unlock info event");
+
+    session.close();
+    server.stop();
+}
+
+#[tokio::test]
+async fn deferred_tool_unlock_is_isolated_per_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store_a = temp.path().join("store-a");
+    let store_b = temp.path().join("store-b");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let responses = vec![
+        // Session A: search that reveals the deferred tool, then finish.
+        tool_call_response("call_search", "tool_search", r#"{"query":"revise"}"#),
+        done_response(),
+        // Session B: plain turn — must NOT see session A's unlock.
+        done_response(),
+    ];
+    let server = MockServer::start(responses).await;
+    let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+    let session_a = make_session_with_id(
+        "session-a",
+        &workspace,
+        &store_a,
+        &server.base_url,
+        Arc::new(ChannelSink(tx_a)),
+    );
+    session_a
+        .start_turn("Search tools".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx_a).await;
+    assert!(events.iter().any(|event| matches!(event,
+        EventMessage::Info { message } if message == "Unlocked deferred tools: revise_plan")));
+
+    let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+    let session_b = make_session_with_id(
+        "session-b",
+        &workspace,
+        &store_b,
+        &server.base_url,
+        Arc::new(ChannelSink(tx_b)),
+    );
+    session_b.start_turn("Fresh start".into(), None, None, None).unwrap();
+    let _ = collect_until_finished(&mut rx_b).await;
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let session_b_tools = offered_tools(&requests[2]);
+    assert!(
+        !session_b_tools.contains(&"revise_plan".to_string()),
+        "a second session must never see another session's unlock"
+    );
+    assert!(session_b_tools.contains(&"tool_search".to_string()));
+
+    session_a.close();
+    session_b.close();
+    server.stop();
+}
+
+

@@ -37,7 +37,8 @@ use crate::prompt::{assemble_system_prompt, PromptInput};
 use crate::skills::{self, DiscoveredSkill};
 use crate::thinking::{detect_thinking, ThinkingRequest};
 use crate::tools::{
-    execute_tool, permission_for, tool_catalog, tool_schemas, Plan, ToolOutcome, ToolRuntime,
+    execute_tool, permission_for, tool_catalog, tool_schemas_with_unlocked, Plan, ToolOutcome,
+    ToolRuntime,
 };
 
 pub trait EventSink: Send + Sync {
@@ -177,6 +178,10 @@ struct SessionState {
     pending_steers: Vec<String>,
     always_allow: HashSet<String>,
     never_allow: HashSet<String>,
+    /// Swift `Conversation.unlockedDeferredTools`: deferred tool names
+    /// revealed by `tool_search` for this session. Schema assemblies
+    /// include them from the unlock onward; other sessions never see them.
+    unlocked_deferred_tools: HashSet<String>,
     checkpoints: CheckpointStore,
     read_paths: Arc<Mutex<HashSet<PathBuf>>>,
     plan: Arc<Mutex<Option<Plan>>>,
@@ -407,6 +412,7 @@ impl HarnessSession {
             pending_steers: Vec::new(),
             always_allow: HashSet::new(),
             never_allow: HashSet::new(),
+            unlocked_deferred_tools: HashSet::new(),
             checkpoints,
             read_paths: Arc::new(Mutex::new(HashSet::new())),
             plan: Arc::new(Mutex::new(None)),
@@ -1229,6 +1235,68 @@ impl HarnessSession {
         }
     }
 
+    /// Swift `Conversation.unlockedDeferredTools`: deferred tools this
+    /// conversation revealed via `tool_search`. Session-scoped — a
+    /// different session never sees another's unlocks, and (like the rest
+    /// of the Rust session state) nothing is persisted across relaunch.
+    fn unlocked_deferred_tools(&self) -> HashSet<String> {
+        self.state
+            .lock()
+            .map(|state| state.unlocked_deferred_tools.clone())
+            .unwrap_or_default()
+    }
+
+    /// Merge names unlocked by a `tool_search` result onto the session
+    /// (Swift `AgentLoop.recordToolResult` inserts onto the conversation).
+    /// Returns true when at least one name was new.
+    fn merge_unlocked_deferred(&self, names: &[String]) -> bool {
+        match self.state.lock() {
+            Ok(mut state) => {
+                let before = state.unlocked_deferred_tools.len();
+                for name in names {
+                    state.unlocked_deferred_tools.insert(name.clone());
+                }
+                state.unlocked_deferred_tools.len() > before
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Schema assembly for a turn (Swift ToolSchemaAssembler: core +
+    /// unlocked deferred − disabled − browser-gated, then namespaced MCP
+    /// tools appended). Re-run after a tool_search unlock so the next
+    /// iteration includes the revealed schemas.
+    fn turn_schemas(
+        snapshot: &TurnSnapshot,
+        runtime: &ToolRuntime,
+        unlocked: &HashSet<String>,
+    ) -> Vec<crate::tools::ToolSchema> {
+        if snapshot.model.supports_tools == Some(false) {
+            return Vec::new();
+        }
+        // Browser verbs are catalogued but offered only in a project
+        // whose browsing switch is on (sidecar
+        // EnginePreferences.effectiveExplicit + AgentCore's
+        // browserUseEnabled master switch keep them out of the loop
+        // otherwise). tool_offered also drops Settings-disabled names.
+        let mut schemas: Vec<_> = tool_schemas_with_unlocked(unlocked)
+            .into_iter()
+            .filter(|schema| {
+                crate::browser::tool_offered(
+                    &schema.name,
+                    &snapshot.disabled_tools,
+                    snapshot.browser.enabled,
+                )
+            })
+            .collect();
+        // Expose namespaced MCP tools alongside the builtins (Swift
+        // appends the pool's schemas to the request tool list).
+        if let Some(pool) = runtime.mcp.as_ref() {
+            schemas.extend(pool.tools());
+        }
+        schemas
+    }
+
     async fn run_turn(
         self: Arc<Self>,
         turn_id: String,
@@ -1523,33 +1591,13 @@ impl HarnessSession {
             memory_inject: snapshot.memory_inject,
             memory_recall: memory_recall.as_deref(),
         });
-        let all_schemas = tool_schemas();
-        let schemas: Vec<_> = if snapshot.model.supports_tools == Some(false) {
-            Vec::new()
-        } else {
-            // Browser verbs are catalogued but offered only in a project
-            // whose browsing switch is on (sidecar
-            // EnginePreferences.effectiveExplicit + AgentCore's
-            // browserUseEnabled master switch keep them out of the loop
-            // otherwise).
-            let mut schemas: Vec<_> = all_schemas
-                .into_iter()
-                .filter(|schema| {
-                    crate::browser::tool_offered(
-                        &schema.name,
-                        &snapshot.disabled_tools,
-                        snapshot.browser.enabled,
-                    )
-                })
-                .collect();
-            // Expose namespaced MCP tools alongside the builtins (Swift
-            // appends the pool's schemas to the request tool list).
-            if let Some(pool) = runtime.mcp.as_ref() {
-                schemas.extend(pool.tools());
-            }
-            schemas
-        };
-        let tool_chars: usize = schemas
+        // Swift ToolSchemaAssembler.assembledSchemas: core schemas plus
+        // the deferred schemas this conversation unlocked via tool_search
+        // (Conversation.unlockedDeferredTools), minus disabled tools and
+        // the browser offer gate, plus namespaced MCP tools.
+        let mut unlocked = self.unlocked_deferred_tools();
+        let mut schemas = Self::turn_schemas(snapshot, runtime, &unlocked);
+        let mut tool_chars: usize = schemas
             .iter()
             .map(|schema| {
                 schema.name.len() + schema.description.len() + schema.parameters.to_string().len()
@@ -1806,6 +1854,45 @@ impl HarnessSession {
                 } else {
                     previous_failed = None;
                 }
+
+                // `tool_search` unlocks deferred tools for subsequent
+                // iterations (Swift AgentLoop.recordToolResult reads the
+                // `unlocked_deferred` extra onto
+                // Conversation.unlockedDeferredTools). The unlock is
+                // session-scoped: it lives on this session's state, so
+                // later turns keep the schemas and other sessions never
+                // see them.
+                if call.name == "tool_search" && !outcome.is_error {
+                    let revealed: Vec<String> = outcome
+                        .extras
+                        .get("unlocked_deferred")
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !revealed.is_empty() && self.merge_unlocked_deferred(&revealed) {
+                        unlocked.extend(revealed.iter().cloned());
+                        schemas = Self::turn_schemas(snapshot, runtime, &unlocked);
+                        tool_chars = schemas
+                            .iter()
+                            .map(|schema| {
+                                schema.name.len()
+                                    + schema.description.len()
+                                    + schema.parameters.to_string().len()
+                            })
+                            .sum();
+                        self.emit(EventMessage::Info {
+                            message: format!(
+                                "Unlocked deferred tools: {}",
+                                revealed.join(", ")
+                            ),
+                        });
+                    }
+                }
             }
             self.emit(EventMessage::StepFinished {
                 iteration,
@@ -1985,6 +2072,8 @@ fn tool_label(name: &str, arguments: &str) -> String {
         "create_plan" => "Create plan",
         "update_todo" => "Update plan",
         "revise_plan" => "Revise plan",
+        "find_symbol" => "Find symbol",
+        "tool_search" => "Search tools",
         _ => name,
     };
     match path {

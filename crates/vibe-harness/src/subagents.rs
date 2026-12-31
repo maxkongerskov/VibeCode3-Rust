@@ -38,7 +38,8 @@ use crate::interaction::ApprovalPrompt;
 use crate::permissions::{authorize, PolicyDecision, PolicyInput};
 use crate::prompt::{assemble_system_prompt, PromptInput};
 use crate::tools::{
-    arg_bool, arg_opt_str, execute_tool, permission_for, tool_schemas, ToolOutcome, ToolRuntime,
+    all_registered_schemas, arg_bool, arg_opt_str, execute_tool, permission_for, tool_schemas,
+    ToolOutcome, ToolRuntime,
 };
 
 // ───────────────────────── SubagentCatalog (Swift verbatim) ─────────────────────────
@@ -754,8 +755,11 @@ async fn run_child(
     let model = model_descriptor(&model_spec);
 
     // Registry scrub (Swift: requested allowlist ∩ registered names, `task`
-    // banned; unknown names never reach schemas or dispatch).
-    let known: HashSet<String> = tool_schemas()
+    // banned; unknown names never reach schemas or dispatch). Membership
+    // comes from the full registry — deferred tools are registered too
+    // (Swift ToolRegistry.registeredNames()), they are just not offered
+    // to a fresh child conversation.
+    let known: HashSet<String> = all_registered_schemas()
         .into_iter()
         .map(|schema| schema.name)
         .collect();
@@ -768,6 +772,9 @@ async fn run_child(
     // is enforced at the schema seam AND at the tool's depth gate).
     // Browser verbs follow the project's browsing switch, like the parent
     // loop's offer (Swift: the child's AppSettings.browserUseEnabled).
+    // Deferred tools stay hidden: a child is a fresh conversation with no
+    // unlockedDeferredTools (Swift ToolSchemaAssembler), so `revise_plan`
+    // is registered and dispatchable but never offered to a child model.
     let schemas: Vec<_> = tool_schemas()
         .into_iter()
         .filter(|schema| {

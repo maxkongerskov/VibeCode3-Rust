@@ -7,6 +7,7 @@
 pub mod backend;
 pub mod browser;
 pub mod checkpoints;
+pub mod codeindex;
 pub mod compaction;
 pub mod compatibility;
 pub mod conversation;
