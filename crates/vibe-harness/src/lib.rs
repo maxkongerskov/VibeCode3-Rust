@@ -25,6 +25,7 @@ pub mod pr_policy;
 pub mod project_diagnostics;
 pub mod prompt;
 pub mod skills;
+pub mod subagents;
 pub mod thinking;
 pub mod tools;
 

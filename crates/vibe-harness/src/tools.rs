@@ -166,6 +166,12 @@ pub struct ToolRuntime {
     /// MCP pool connected at turn start, when user-configured servers
     /// exist. Namespaced `server__tool` calls route here.
     pub mcp: Option<Arc<crate::mcp::McpPool>>,
+    /// Parent-side inputs the `task` tool needs to spawn child agent loops
+    /// (Swift TaskTool captures these from ToolContext for SubAgentRunner).
+    pub subagent: crate::subagents::SubagentInputs,
+    /// Nesting depth (Swift `ToolContext.subagentDepth`). 0 = parent loop;
+    /// children run at 1 and can never spawn further subagents.
+    pub subagent_depth: usize,
 }
 
 impl ToolRuntime {
@@ -207,6 +213,9 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
         ("create_plan", "Lay out a short plan for multi-step work: a one-line goal and ordered steps.", P::ReadOnly),
         ("update_todo", "Update one plan step's status as you work.", P::ReadOnly),
         ("revise_plan", "Amend the current plan without resetting finished steps.", P::ReadOnly),
+        // Not readOnly: general-purpose children can write/shell (Swift
+        // TaskTool.permission = .executes).
+        ("task", "Launch a subagent (explore, plan, or general-purpose) to handle a focused task autonomously. Foreground by default; run_in_background returns a task_id immediately.", P::Executes),
     ]
 }
 
@@ -497,6 +506,18 @@ pub fn tool_schemas() -> Vec<ToolSchema> {
                 "remove": array_prop("Step ids to drop.", "string"),
                 "goal": string_prop("Optional new goal.")
             }), &[]),
+        },
+        ToolSchema {
+            name: "task".into(),
+            description: crate::subagents::task_tool_description().into(),
+            parameters: object(json!({
+                "prompt": string_prop("Self-contained task prompt. A new task starts fresh and does not see the parent transcript — include all context the subagent needs."),
+                "description": string_prop("Short description of the task (3-5 words)."),
+                "subagent_type": string_prop("Built-in type (general-purpose, explore, plan). Unknown or omitted types fall back to general-purpose."),
+                "capability_mode": {"type": "string", "description": "Optional: read-only, read-write, execute, or all.", "enum": ["read-only", "read-write", "execute", "all"]},
+                "run_in_background": bool_prop("If true, return task_id immediately and run the subagent in the background. Use get_task_output / wait_tasks / kill_task. Alias: background."),
+                "background": bool_prop("Alias for run_in_background.")
+            }), &["prompt", "description", "subagent_type"]),
         },
     ]
 }
@@ -2261,6 +2282,10 @@ pub async fn execute_tool(
         "create_plan" => tool_create_plan(runtime, &args),
         "update_todo" => tool_update_todo(runtime, &args),
         "revise_plan" => tool_revise_plan(runtime, &args),
+        // The task arm goes through the dyn-erased entry so the recursive
+        // future chain (execute_tool → task → child loop → execute_tool)
+        // stays provably Send.
+        "task" => crate::subagents::dispatch_task(runtime, &args, cancel).await,
         // Namespaced MCP tools (`server__tool`) route through the pool
         // before the unknown-tool fallback (Swift `AgentLoop.dispatchOne`
         // checks `isMCPToolName` before the registry).
@@ -2334,6 +2359,8 @@ pub(crate) mod test_support {
             sink: Arc::new(crate::engine::NoopEventSink),
             turn_id: Uuid::new_v4().to_string(),
             plan: Arc::new(Mutex::new(None)),
+            subagent: crate::subagents::SubagentInputs::default(),
+            subagent_depth: 0,
         };
         HarnessEnv {
             _store: store,
@@ -2489,6 +2516,8 @@ mod tests {
             sink: Arc::new(crate::engine::NoopEventSink),
             turn_id: "turn-1".into(),
             plan: Arc::new(Mutex::new(None)),
+            subagent: crate::subagents::SubagentInputs::default(),
+            subagent_depth: 0,
         };
         let cancel = CancellationToken::new();
 

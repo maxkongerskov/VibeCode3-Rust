@@ -1163,6 +1163,17 @@ impl HarnessSession {
                 .unwrap_or_else(|_| Arc::new(Mutex::new(None))),
             hooks: Arc::clone(&self.hooks),
             mcp: mcp_pool,
+            // Subagent spawn inputs (Swift: what TaskTool captures from
+            // ToolContext for SubAgentRunner). Depth 0 = parent loop.
+            subagent: crate::subagents::SubagentInputs {
+                backend: Some(snapshot.backend.clone()),
+                model: Some(snapshot.model.clone()),
+                memory_inject: snapshot.memory_inject,
+                disabled_tools: snapshot.disabled_tools.clone(),
+                rules: snapshot.rules.clone(),
+                client: Some(self.client.clone()),
+            },
+            subagent_depth: 0,
         };
 
         // Swift AgentLoop: the loop owns a MemoryBackend when memoryEnabled,
@@ -1714,7 +1725,10 @@ enum TurnEnd {
     Cancelled,
 }
 
-fn canonical_json(value: &serde_json::Value) -> String {
+/// Canonical JSON with sorted object keys — shared by the engine's
+/// failed-call guard and the subagent stall-signature comparison
+/// (Swift `ChatLoop.canonicalJSONArguments`).
+pub(crate) fn canonical_json(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
@@ -1791,8 +1805,9 @@ fn estimate_message_chars(message: &ChatMessage) -> usize {
 
 /// Keep the latest conversation suffix that fits the request budget. Only cuts
 /// at user-message boundaries so an assistant tool_calls row never loses its
-/// matching tool results.
-fn fit_messages_for_budget(
+/// matching tool results. Shared with the subagent child loop so children get
+/// the same wire budget discipline as the parent (Swift wire compaction).
+pub(crate) fn fit_messages_for_budget(
     messages: &[ChatMessage],
     prompt_chars: usize,
     budget_chars: usize,
