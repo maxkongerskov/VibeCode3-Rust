@@ -4,7 +4,7 @@ A Tauri v2 desktop shell over **VibeCode3's assistant-first UI** and a native **
 VibeCode2 harness + AgentCore**. Everything runs in one native process — **no Electron main
 process, no Swift sidecar, no NDJSON pipe**.
 
-> The folder is `VibeCode3-Rust`; the app product name is `VibeCode3` (version `0.0.1`).
+> The folder is `VibeCode3-Rust`; the app product name is `VibeCode3` (version `0.1.0`).
 > VibeCode2 remains untouched at `5e05bcf` as the reference implementation.
 
 ## Architecture — modular monolith

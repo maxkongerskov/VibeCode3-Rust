@@ -47,7 +47,7 @@ if (!existsSync(plist)) {
   const text = readFileSync(plist, 'utf8')
   for (const [label, needle] of [
     ['CFBundleIdentifier dev.max.vibecode3', 'dev.max.vibecode3'],
-    ['CFBundleShortVersionString 0.0.1', '0.0.1'],
+    ['CFBundleShortVersionString 0.1.0', '0.1.0'],
     ['CFBundleName VibeCode3', 'VibeCode3']
   ]) {
     if (text.includes(needle)) pass(label)
