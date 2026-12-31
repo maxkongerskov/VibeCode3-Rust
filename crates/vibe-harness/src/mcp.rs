@@ -18,6 +18,9 @@
 //! | [`crate::mcp_oauth`]          | `MCPSessionHolder.swift`                 |
 //! | [`trim_output`] /            | `OutputBudget.swift` (`MCPOutputBudget`) |
 //! | [`bound_tool_result`]         | via `MCPProxy.swift`                    |
+//! | cua policy gate ([`crate::cua`]| `CuaProxy.swift` computer-use mode — |
+//! | invoked inline from the pool)  | the Swift re-exec'd a proxy binary;   |
+//! |                                | see `cua.rs` for the adaptation        |
 //!
 //! Constants preserved from Swift (see each item for the source value):
 //! - stdio framing is **newline-delimited JSON** (`MCPStdioClient` appends
@@ -2241,6 +2244,12 @@ pub struct McpPool {
     tools: Vec<McpTool>,
     connection_errors: HashMap<String, String>,
     max_output_bytes: usize,
+    /// Policy gate for the `cua_driver` server, when one is connected —
+    /// the in-process stand-in for the sidecar's `--cua-proxy` child
+    /// (Swift `EnginePreferences.serverConfig` wrapped the cua server's
+    /// argv; here the same interception runs inline in
+    /// [`McpPool::call_result`]). See [`crate::cua`].
+    cua_gate: Option<Arc<crate::cua::CuaGate>>,
 }
 
 impl McpPool {
@@ -2261,11 +2270,24 @@ impl McpPool {
         servers: Vec<McpServerConfig>,
         oauth: Option<Arc<McpOAuthCoordinator>>,
     ) -> Self {
+        Self::connect_with_cua(servers, oauth, None).await
+    }
+
+    /// [`McpPool::connect_with_oauth`], carrying the per-app computer-use
+    /// policy for the `cua_driver` server (the in-process replacement for
+    /// the `VIBECODE2_CUA_POLICY` / `VIBECODE2_CUA_AUDIT` env vars the
+    /// Swift set on the proxy-wrapped server config).
+    pub async fn connect_with_cua(
+        servers: Vec<McpServerConfig>,
+        oauth: Option<Arc<McpOAuthCoordinator>>,
+        cua: Option<crate::cua::CuaPolicyConfig>,
+    ) -> Self {
         let enabled: Vec<McpServerConfig> = servers
             .into_iter()
             .filter(|server| server.enabled)
             .collect();
         let max_output_bytes = mcp_output_limit();
+        let cua_gate = build_cua_gate(&enabled, cua.as_ref());
 
         let futures = enabled
             .iter()
@@ -2295,6 +2317,7 @@ impl McpPool {
             tools,
             connection_errors,
             max_output_bytes,
+            cua_gate,
         }
     }
 
@@ -2370,21 +2393,53 @@ impl McpPool {
             // Swift falls through stdio/http/sse lookups to `.notConnected`.
             return Err(McpError::NotConnected);
         };
-        let params = json!({
+        let mut params = json!({
             "name": tool,
             "arguments": arguments,
         });
-        let payload = match client
+
+        // CUA policy interception — the in-process port of the sidecar's
+        // CuaProxy: the Swift re-exec'd a policy wrapper between AgentCore
+        // and the cua server and piped JSON-RPC through it; the harness
+        // owns the client, so the same decision runs inline here. A local
+        // denial comes back as the proxy's `isError` result, not a
+        // transport failure.
+        let cua_signature = match self.cua_gate_for(server_id) {
+            Some(gate) => match gate.process_call(tool, &mut params) {
+                Ok(signature) => signature,
+                Err(text) => return Ok(McpCallResult { content: text, is_error: true }),
+            },
+            // Unreachable through the connect paths (they always arm a
+            // gate for the cua server); refuse rather than pass through.
+            None if server_id == crate::cua::CUA_SERVER_ID => {
+                return Ok(McpCallResult {
+                    content: "cua_driver policy gate is not armed; the call was refused.".into(),
+                    is_error: true,
+                });
+            }
+            None => None,
+        };
+
+        let response = client
             .request("tools/call", params, seconds(timeout_secs))
-            .await
-        {
+            .await;
+        let payload = match response {
             Ok(payload) => payload,
             Err(McpError::ServerError { code, message }) => {
+                // The CUA repeat-failure guard tracks the failed outcome.
+                if let Some(gate) = self.cua_gate_for(server_id) {
+                    gate.observe_outcome(cua_signature.as_deref(), true, &message);
+                }
                 // The host proxy bounds oversized error messages too.
                 let message = trim_output(&message, self.max_output_bytes);
                 return Err(McpError::ServerError { code, message });
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if let Some(gate) = self.cua_gate_for(server_id) {
+                    gate.observe_outcome(cua_signature.as_deref(), true, &error.to_string());
+                }
+                return Err(error);
+            }
         };
         // Bound oversized tool output like the vibecode2-headless proxy
         // does (MCPOutputBudget.boundToolResult on the JSON-RPC object).
@@ -2397,7 +2452,27 @@ impl McpPool {
                 .get("isError")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+        // Swift Tracker.observe: the tool-call outcome arms or clears the
+        // repeat-failure guard (message = joined text, else the Swift's
+        // "CUA tool call failed" fallback).
+        if let Some(gate) = self.cua_gate_for(server_id) {
+            let message = if content.trim().is_empty() {
+                "CUA tool call failed".to_string()
+            } else {
+                content.clone()
+            };
+            gate.observe_outcome(cua_signature.as_deref(), is_error, &message);
+        }
         Ok(McpCallResult { content, is_error })
+    }
+
+    /// The policy gate for `server_id`, when it is the cua server.
+    fn cua_gate_for(&self, server_id: &str) -> Option<&Arc<crate::cua::CuaGate>> {
+        if server_id == crate::cua::CUA_SERVER_ID {
+            self.cua_gate.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Tears down every connected client (Swift `disconnectAll`). Stdio
@@ -2406,6 +2481,49 @@ impl McpPool {
         self.clients.clear();
         self.tools.clear();
     }
+}
+
+/// Arms the cua policy gate when an enabled `cua_driver` server is being
+/// connected (Swift `EnginePreferences.serverConfig` wraps exactly this
+/// server id). `cua` carries the desk's validated policy + audit path;
+/// without it the gate reproduces the Swift proxy's missing-env default
+/// (`decodePolicy(nil)`: default allow, no rules, audit off) — a
+/// `cua_driver` server is never left unenforced.
+fn build_cua_gate(
+    enabled: &[McpServerConfig],
+    cua: Option<&crate::cua::CuaPolicyConfig>,
+) -> Option<Arc<crate::cua::CuaGate>> {
+    let server = enabled
+        .iter()
+        .find(|server| server.id == crate::cua::CUA_SERVER_ID)?;
+    let gate = match cua {
+        Some(config) => Arc::new(crate::cua::CuaGate::new(
+            config.policy.clone(),
+            Some(config.audit_path.clone()),
+        )),
+        None => Arc::new(crate::cua::CuaGate::new(
+            vibe_protocol::ComputerUseSettings {
+                default_app_access: vibe_protocol::ComputerUseAccess::Allow,
+                apps: Vec::new(),
+            },
+            None,
+        )),
+    };
+    // Swift CuaProxy.run logs the child command line as a "start" audit
+    // record when the proxy launches (stdio only — that is the mode where
+    // the Swift spawned a child).
+    if server.transport == vibe_protocol::MCPServerTransport::Stdio {
+        if let Some(command) = server
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        {
+            let args = server.args.as_deref().unwrap_or(&[]).join(" ");
+            gate.audit_event("_proxy", command, "start", &args);
+        }
+    }
+    Some(gate)
 }
 
 /// Connects to one server and discovers its tools (Swift `connectOne` +
@@ -4016,5 +4134,257 @@ for line in sys.stdin:
                 message: "first".into()
             }
         );
+    }
+
+    // ── cua policy gate through the pool (Swift CuaProxy, in-process) ──
+
+    /// Mock cua-driver stdio server: lists `apps`/`computer`/`browser`/
+    /// `fail` tools and echoes the full `tools/call` params back as the
+    /// result text, so tests can assert on what actually crossed the wire
+    /// (including the injected `_meta`). `fail` reports isError.
+    const CUA_MOCK_SERVER_PY: &str = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj))
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+TOOLS = [
+    {"name": "apps", "description": "Select or launch an app",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "computer", "description": "Act on the selected app",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "browser", "description": "Target a browser",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "fail", "description": "Always fails",
+     "inputSchema": {"type": "object", "properties": {}}},
+]
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    mid = msg["id"]
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "serverInfo": {"name": "cua-mock", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        name = msg.get("params", {}).get("name", "")
+        if name == "fail":
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": {"content": [{"type": "text", "text": "cua exploded"}],
+                             "isError": True}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": {"content": [{"type": "text",
+                      "text": json.dumps(msg.get("params", {}))}]}})
+    else:
+        send({"jsonrpc": "2.0", "id": mid,
+              "error": {"code": -32601, "message": "Method not found"}})
+"#;
+
+    fn cua_mock_config(dir: &tempfile::TempDir) -> McpServerConfig {
+        let script = dir.path().join("cua_mock_server.py");
+        std::fs::write(&script, CUA_MOCK_SERVER_PY).unwrap();
+        McpServerConfig {
+            id: crate::cua::CUA_SERVER_ID.into(),
+            transport: vibe_protocol::MCPServerTransport::Stdio,
+            command: Some("python3".into()),
+            args: Some(vec![script.to_string_lossy().to_string()]),
+            env: None,
+            url: None,
+            enabled: true,
+            headers: None,
+            bearer_token_env_var: None,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT_SECS,
+            tool_timeout: DEFAULT_TOOL_TIMEOUT_SECS,
+            tool_timeouts: HashMap::new(),
+            oauth: None,
+        }
+    }
+
+    fn cua_test_policy() -> vibe_protocol::ComputerUseSettings {
+        vibe_protocol::ComputerUseSettings {
+            default_app_access: vibe_protocol::ComputerUseAccess::Deny,
+            apps: vec![vibe_protocol::ComputerUseAppRule {
+                app: "Calculator".into(),
+                access: vibe_protocol::ComputerUseAccess::Allow,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn cua_pool_enforces_policy_audits_and_decorates_meta() {
+        let body = async {
+            let dir = tempfile::tempdir().unwrap();
+            let audit = dir.path().join("engine").join("cua-audit.jsonl");
+            let config = cua_mock_config(&dir);
+            let pool = McpPool::connect_with_cua(
+                vec![config],
+                None,
+                Some(crate::cua::CuaPolicyConfig {
+                    policy: cua_test_policy(),
+                    audit_path: audit.clone(),
+                }),
+            )
+            .await;
+            assert!(
+                pool.connection_errors().is_empty(),
+                "unexpected errors: {:?}",
+                pool.connection_errors()
+            );
+            // The pool surfaces the namespaced cua tools.
+            let names: Vec<String> = pool.tools().into_iter().map(|t| t.name).collect();
+            assert!(names.contains(&"cua_driver__apps".to_string()));
+
+            // Denied launch: decided locally, the mock never sees it.
+            let denied = pool
+                .invoke("cua_driver__apps", json!({"launch": "Safari"}))
+                .await
+                .unwrap();
+            assert!(denied.is_error);
+            assert!(
+                denied.content.contains(
+                    "Denied by VibeCode2 computer-use policy: Safari is not on the allow-list (default app access is deny)."
+                ),
+                "{}",
+                denied.content
+            );
+
+            // Allowed launch: forwarded, and the mock echoes the params it
+            // received — proving the Codex-style `_meta` decoration crossed
+            // the wire exactly like the Swift proxy's.
+            let allowed = pool
+                .invoke("cua_driver__apps", json!({"launch": "Calculator", "focus": true}))
+                .await
+                .unwrap();
+            assert!(!allowed.is_error);
+            let echoed: Value = serde_json::from_str(&allowed.content).unwrap();
+            assert_eq!(echoed["name"], "apps");
+            assert_eq!(echoed["arguments"]["launch"], "Calculator");
+            assert_eq!(echoed["_meta"]["vibecode2/computerUse"]["decision"], "allow");
+            assert_eq!(echoed["_meta"]["vibecode2/computerUse"]["defaultAppAccess"], "deny");
+            assert_eq!(echoed["_meta"]["vibecode2/computerUse"]["app"], "Calculator");
+            assert_eq!(echoed["_meta"]["confirmation_policies"]["computer_use"], "allow");
+
+            // With Calculator selected, computer actions follow the allow rule.
+            let acted = pool.invoke("cua_driver__computer", json!({})).await.unwrap();
+            assert!(!acted.is_error);
+
+            // The audit JSONL has the proxy start record plus one record
+            // per decision (every forwarded call audits too), in order,
+            // in the Swift shape.
+            let text = std::fs::read_to_string(&audit).unwrap();
+            let records: Vec<Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), 4, "{text}");
+            assert_eq!(records[0]["tool"], "_proxy");
+            assert_eq!(records[0]["decision"], "start");
+            assert_eq!(records[0]["app"], "python3");
+            assert_eq!(
+                records[0]["reason"],
+                dir.path().join("cua_mock_server.py").to_string_lossy().to_string()
+            );
+            assert_eq!(records[1]["tool"], "apps");
+            assert_eq!(records[1]["app"], "Safari");
+            assert_eq!(records[1]["decision"], "deny");
+            assert_eq!(records[2]["tool"], "apps");
+            assert_eq!(records[2]["app"], "Calculator");
+            assert_eq!(records[2]["decision"], "allow");
+            assert_eq!(records[3]["tool"], "computer");
+            assert_eq!(records[3]["app"], "Calculator");
+            assert_eq!(records[3]["decision"], "allow");
+            let keys: Vec<&str> = records[1]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, ["app", "decision", "reason", "timestamp", "tool"]);
+        };
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cua_pool_refuses_identical_failed_retry() {
+        let body = async {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = McpPool::connect_with_cua(
+                vec![cua_mock_config(&dir)],
+                None,
+                Some(crate::cua::CuaPolicyConfig {
+                    policy: vibe_protocol::ComputerUseSettings {
+                        default_app_access: vibe_protocol::ComputerUseAccess::Allow,
+                        apps: Vec::new(),
+                    },
+                    audit_path: dir.path().join("cua-audit.jsonl"),
+                }),
+            )
+            .await;
+            // The mock reports isError for `fail`.
+            let first = pool
+                .invoke("cua_driver__fail", json!({"attempt": 1}))
+                .await
+                .unwrap();
+            assert!(first.is_error);
+            assert_eq!(first.content, "cua exploded");
+            // The identical retry is refused locally with the last error.
+            let retry = pool
+                .invoke("cua_driver__fail", json!({"attempt": 1}))
+                .await
+                .unwrap();
+            assert!(retry.is_error);
+            assert!(
+                retry.content.contains(
+                    "Refusing to repeat the identical cua_driver `fail` call that just failed. Last error: cua exploded. Take a fresh observation or change the action instead."
+                ),
+                "{}",
+                retry.content
+            );
+            // Changed arguments are forwarded again.
+            let changed = pool
+                .invoke("cua_driver__fail", json!({"attempt": 2}))
+                .await
+                .unwrap();
+            assert_eq!(changed.content, "cua exploded");
+        };
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cua_pool_without_policy_config_defaults_to_allow() {
+        // Swift decodePolicy(nil): default allow, empty rules, audit off.
+        let body = async {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = McpPool::connect(vec![cua_mock_config(&dir)]).await;
+            assert!(
+                pool.connection_errors().is_empty(),
+                "unexpected errors: {:?}",
+                pool.connection_errors()
+            );
+            let result = pool
+                .invoke("cua_driver__computer", json!({}))
+                .await
+                .unwrap();
+            assert!(!result.is_error, "{}", result.content);
+            // No audit path configured: no audit file appears.
+            assert!(!dir.path().join("cua-audit.jsonl").exists());
+        };
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .unwrap();
     }
 }

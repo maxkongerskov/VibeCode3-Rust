@@ -41,7 +41,11 @@ src-tauri  (Tauri v2 shell, single process)
         │    permissions.rs   modes, rules, confinement, risk heuristics
         │    interaction.rs   approvals/questions/patch review oneshot desk
         │    checkpoints.rs   per-turn file snapshots + restore
-        │    skills.rs        discovery, frontmatter, index, load_skill
+        │    skills.rs        discovery, frontmatter, index, load_skill, packed cua-driver skill
+        │    cua.rs           cua-driver MCP policy gate: per-app allow/deny, audit JSONL,
+        │    │               repeat-failure guard, SecretRedactor (CuaProxy port)
+        │    mcp.rs          MCP stdio/HTTP/SSE clients + pool; cua gate hook on tools/call
+        │    mcp_oauth.rs    MCP OAuth (PKCE, token store) + cross-turn session pool holder
         │    prompt.rs        harness rules, profile, workspace/memory/rules
         │    conversation.rs  portable ChatMessage JSON codec
         ├─ crates/vibe-workspace  (store + git worktree + project helpers)
@@ -183,8 +187,25 @@ default-deny policy as VibeCode2:
 - API keys never enter renderer snapshots; cloud revocation is checked on probe, start, model
   switch and inference commands against the active chat's backend kind.
 - Tools that are not ported are absent from the tool catalog and capabilities report. Settings
-  updates containing hooks/MCP/browser/computer-use policy fail with an explicit error instead of
-  being stored while inert.
+  updates containing hooks/browser policy fail with an explicit error instead of being stored
+  while inert. `computerUse` is accepted and enforced (see below).
+- **Computer use (cua_driver MCP server)**: the Swift sidecar wrapped the `cua_driver` stdio
+  server in a re-exec'd policy proxy (`CuaProxy --cua-proxy`); the harness runs the same
+  interception in-process on the pool's `tools/call` path (`cua.rs` + `mcp.rs`). Every
+  `cua_driver__apps`/`__computer`/`__browser` (and unknown cua tool) call is checked against
+  the session's `computerUse` settings — `defaultAppAccess` plus first-match per-app rules on
+  normalized name variants — and allowed calls are forwarded with the Codex-style
+  `_meta` confirmation metadata. Local denials surface as tool errors quoting the reason and
+  the Settings path. Every decision appends a redacted JSONL record to
+  `<store>/engine/cua-audit.jsonl` (sorted keys: app/decision/reason/timestamp/tool; the
+  proxy start record is `tool:"_proxy", decision:"start"`). An immediate identical retry of
+  a failed call is refused with the last error. PID selection fails closed (no AppKit
+  bridge in-process) with the Swift's own "could not identify the running app" deny; a
+  `cua_driver` server is never left unenforced — a missing policy config reproduces the
+  Swift's missing-env default (allow, no rules, audit off). Sessions with an enabled
+  `cua_driver` server also discover the packed `cua-driver` skill (project skills of the
+  same name win; a user-home legacy copy is pre-empted) and get the harness prompt's
+  "use ONLY the `cua_driver__*` tools" line.
 
 ## 6. Workspace store and worktrees
 
@@ -244,7 +265,8 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
    ~~edit cascade~~ done; ~~execute_code/project_diagnostics/git tools~~ done;
    ~~memory backend + memory/memory_search/memory_get tools + extractive dream~~ done
    (LLM consolidator remains).
-4. Browser/computer-use tools + policies; subagents/task;
+4. ~~Computer-use policy (cua_driver MCP gate: per-app allow/deny, audit, packed skill,
+   prompt flag)~~ done (browser tools/policies remain); subagents/task;
    tool allowlist gating after `load_skill`.
 5. Hunk ledger/diff cards; remaining read-before-edit edge cases; large output budgets.
 6. MCP OAuth coordinator; cross-turn session-shared pools; provider compatibility

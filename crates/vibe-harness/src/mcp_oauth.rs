@@ -1420,6 +1420,20 @@ impl McpSessionHolder {
         &self,
         servers: Vec<McpServerConfig>,
     ) -> (Option<Arc<McpPool>>, Vec<ToolSchema>) {
+        self.acquire_with_cua(servers, None).await
+    }
+
+    /// [`McpSessionHolder::acquire`], carrying the per-app computer-use
+    /// policy for the `cua_driver` server. The policy is part of the pool
+    /// fingerprint, so a `computerUse` settings change invalidates the
+    /// cached pool — the in-process stand-in for the Swift's
+    /// `VIBECODE2_CUA_POLICY` env var riding on the proxy-wrapped server
+    /// config (an env change rebuilt the config and forced a reconnect).
+    pub async fn acquire_with_cua(
+        &self,
+        servers: Vec<McpServerConfig>,
+        cua: Option<crate::cua::CuaPolicyConfig>,
+    ) -> (Option<Arc<McpPool>>, Vec<ToolSchema>) {
         let enabled: Vec<McpServerConfig> = servers
             .into_iter()
             .filter(|server| server.enabled)
@@ -1429,12 +1443,16 @@ impl McpSessionHolder {
             release_state(&mut state);
             return (None, Vec::new());
         }
-        let fingerprint = Self::fingerprint(&enabled);
+        let fingerprint = format!(
+            "{}\n{}",
+            Self::fingerprint(&enabled),
+            cua_fingerprint(cua.as_ref())
+        );
         if state.fingerprint == fingerprint && state.pool.is_some() {
             return (state.pool.clone(), state.last_schemas.clone());
         }
         release_state(&mut state);
-        let pool = Arc::new(McpPool::connect_with_oauth(enabled, self.coordinator.clone()).await);
+        let pool = Arc::new(McpPool::connect_with_cua(enabled, self.coordinator.clone(), cua).await);
         let schemas = pool.tools();
         state.pool = Some(Arc::clone(&pool));
         state.fingerprint = fingerprint;
@@ -1476,6 +1494,21 @@ fn transport_wire(transport: vibe_protocol::MCPServerTransport) -> &'static str 
         vibe_protocol::MCPServerTransport::Stdio => "stdio",
         vibe_protocol::MCPServerTransport::Http => "http",
         vibe_protocol::MCPServerTransport::Sse => "sse",
+    }
+}
+
+/// The cua segment of the pool fingerprint: the desk's policy (sorted-key
+/// JSON, like the Swift's `encodeComputerUsePolicy` env value) plus the
+/// audit path, so either change forces a reconnect. `cua:none` is the
+/// no-policy pool (the Swift's server without the policy env).
+fn cua_fingerprint(cua: Option<&crate::cua::CuaPolicyConfig>) -> String {
+    match cua {
+        None => "cua:none".to_string(),
+        Some(config) => format!(
+            "cua:{}|{}",
+            serde_json::to_string(&config.policy).unwrap_or_default(),
+            config.audit_path.display()
+        ),
     }
 }
 
