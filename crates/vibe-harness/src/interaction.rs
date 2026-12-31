@@ -30,6 +30,11 @@ pub struct ApprovalPrompt<'a> {
     pub detail: &'a str,
     pub project_root: &'a Path,
     pub worktree_root: Option<&'a Path>,
+    /// Swift `ProtocolV0.ApprovalRequestedEvent.permissionRequestAlreadyEvaluated`:
+    /// true when the engine already decided the permission (the sidecar's
+    /// browser mutation rows set it — permission was decided by the
+    /// project's browsing switch, so the desk must not re-evaluate it).
+    pub permission_request_already_evaluated: bool,
 }
 
 impl InteractionDesk {
@@ -58,7 +63,7 @@ impl InteractionDesk {
             worktree_root: prompt
                 .worktree_root
                 .map(|path| path.to_string_lossy().to_string()),
-            permission_request_already_evaluated: false,
+            permission_request_already_evaluated: prompt.permission_request_already_evaluated,
         });
         let decision = tokio::select! {
             _ = cancel.cancelled() => ApprovalDecision::Deny,

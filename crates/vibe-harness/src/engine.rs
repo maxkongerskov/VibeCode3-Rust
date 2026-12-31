@@ -211,11 +211,13 @@ pub struct HarnessSession {
     /// servers and re-running tools/list on every send.
     mcp_holder: Arc<crate::mcp_oauth::McpSessionHolder>,
     /// Host browser driver slot (Swift `BrowserUseRuntime.install` /
-    /// `syncBrowserDriver`): the Tauri shell injects the webview driver
-    /// here when the project's browsing switch is on; a settings update
-    /// that leaves browsing off clears it. `None` — today's state — makes
-    /// every `browser_*` tool fail closed with the explicit no-driver
-    /// error (see the `browser` module docs).
+    /// `syncBrowserDriver`): the Tauri shell injects its wry/WKWebView
+    /// driver (`src-tauri/src/browser.rs`, `WryBrowserDriver`) here when
+    /// the project's browsing switch is on; a settings update that
+    /// leaves browsing off clears it. `None` makes every `browser_*`
+    /// tool fail closed with the explicit no-driver error (see the
+    /// `browser` module docs) — the shell's driver is the only
+    /// implementation that fills the slot today.
     browser_driver: Mutex<Option<Arc<dyn crate::browser::BrowserDriver>>>,
     state: Mutex<SessionState>,
 }
@@ -484,6 +486,26 @@ impl HarnessSession {
     /// The currently injected host browser driver, if any.
     pub fn browser_driver(&self) -> Option<Arc<dyn crate::browser::BrowserDriver>> {
         self.browser_driver.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// The session's interaction desk (Swift `SessionBrowserDriver.desk`):
+    /// the shell's browser driver walks the same approval flow as shell
+    /// tools, so it needs the very desk the engine resolves rows on.
+    pub fn interaction(&self) -> &Arc<InteractionDesk> {
+        &self.interaction
+    }
+
+    /// The session's event sink — the shell's browser driver raises its
+    /// approval rows and blocked-visit lines through the same channel the
+    /// engine emits every other event on.
+    pub fn sink(&self) -> &Arc<dyn EventSink> {
+        &self.sink
+    }
+
+    /// The project root the session runs in (Swift `Convo.projectRoot`) —
+    /// the shell's browser driver reports it on approval rows.
+    pub fn project_root_path(&self) -> &std::path::Path {
+        &self.project_root
     }
 
     /// Stable hash of the configuration that owns a recovery point.
@@ -1341,8 +1363,9 @@ impl HarnessSession {
             },
             subagent_depth: 0,
             // Browser tooling: the turn's policy snapshot plus the
-            // shell-injected host driver (None today — every browser tool
-            // fails closed until the Tauri shell provides one).
+            // shell-injected host driver (the Tauri shell's wry/WKWebView
+            // driver; None — no driver installed — makes every browser
+            // tool fail closed with the explicit no-driver error).
             browser: crate::browser::BrowserContext {
                 policy: crate::browser::BrowserPolicy::from_settings(&snapshot.browser),
                 driver: self.browser_driver(),
@@ -1885,6 +1908,7 @@ impl HarnessSession {
                                 detail: &format!("VibeCode3 — confirm {name}"),
                                 project_root: &runtime.project_root,
                                 worktree_root,
+                                permission_request_already_evaluated: false,
                             },
                         )
                         .await;

@@ -237,6 +237,10 @@ pub async fn engine_start(state: &AppState, app: &AppHandle, args: &[Value]) -> 
     };
     if let Some(old) = pool.sessions.remove(&chat_key) {
         old.close();
+        // The replaced chat's browser driver is bound to the old session's
+        // desk/sink — shut its window down so the fresh session gets a
+        // fresh driver (and the label does not collide).
+        state.browser_drivers.remove(&chat_key);
         pool.backends.remove(&chat_key);
         pool.last_used.remove(&chat_key);
     }
@@ -253,6 +257,7 @@ pub async fn engine_start(state: &AppState, app: &AppHandle, args: &[Value]) -> 
         if let Some(old) = pool.sessions.remove(&victim) {
             old.close();
         }
+        state.browser_drivers.remove(&victim);
         pool.backends.remove(&victim);
         pool.last_used.remove(&victim);
         drop(pool);
@@ -263,9 +268,21 @@ pub async fn engine_start(state: &AppState, app: &AppHandle, args: &[Value]) -> 
         };
     }
     pool.touch(&chat_key);
+    let session_for_driver = Arc::clone(&session);
     pool.sessions.insert(chat_key.clone(), session);
-    pool.backends.insert(chat_key, input.backend.kind);
+    pool.backends.insert(chat_key.clone(), input.backend.kind);
     drop(pool);
+    // Install the host browser driver when the project's browsing switch
+    // is on (Swift `syncBrowserDriver` on session start): the harness
+    // fails every browser tool closed until this is injected.
+    let engine_settings = settings_or_default(input.engine.clone());
+    crate::browser::sync_session_driver(
+        app,
+        &state.browser_drivers,
+        &session_for_driver,
+        &chat_key,
+        engine_settings.browser.as_ref(),
+    );
     let mut reply = json!({
         "ok": true,
         "sessionId": input.session_id,
@@ -333,6 +350,7 @@ pub async fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -
             pool.backends.remove(&chat_key);
             pool.last_used.remove(&chat_key);
         }
+        state.browser_drivers.remove(&chat_key);
         return json!({"ok": true});
     }
 
@@ -486,7 +504,21 @@ pub async fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -
                 return error_result("bad_request", "settings.update needs settings");
             };
             match session.update_settings(&settings_patch) {
-                Ok(report) => json!({"ok": true, "report": serde_json::to_value(report).unwrap_or(Value::Null)}),
+                Ok(report) => {
+                    // Keep the host driver in step with the browsing switch
+                    // (Swift `syncBrowserDriver` after every settings sync):
+                    // re-install/refresh when browsing stays on, shut the
+                    // webview down when it went off (the harness clears its
+                    // own driver slot inside `update_settings`).
+                    crate::browser::sync_session_driver(
+                        app,
+                        &state.browser_drivers,
+                        &session,
+                        &chat_key,
+                        Some(&report.browser),
+                    );
+                    json!({"ok": true, "report": serde_json::to_value(report).unwrap_or(Value::Null)})
+                }
                 Err(error) => error_result(error.code(), error.message()),
             }
         }
@@ -554,6 +586,7 @@ pub async fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -
                 pool.backends.remove(&chat_key);
                 pool.last_used.remove(&chat_key);
             }
+            state.browser_drivers.remove(&chat_key);
             json!({"ok": true})
         }
         other => error_result("unknown_type", format!("unknown client message type {other}")),
@@ -568,6 +601,9 @@ pub fn close_all(state: &AppState) {
         pool.backends.clear();
         pool.last_used.clear();
     }
+    // Hidden browser-driver windows die with the app (Swift shuts the
+    // WKWebView box down when the session closes).
+    state.browser_drivers.clear();
 }
 
 #[allow(dead_code)]

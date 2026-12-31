@@ -9,18 +9,23 @@
 //! `SessionBrowserDriver`). Not desktop computer-use. Not cloud. Not
 //! phone/LAN remote.
 //!
-//! # HONEST GAP — the host webview driver is NOT ported
+//! # HONEST GAP — closed at the shell: the host webview driver
 //!
 //! The sidecar drives an off-screen, non-persistent `WKWebView`
 //! (`WebBox` in `Browser.swift`). That host is AppKit/WebKit and cannot
 //! live in the harness. [`BrowserDriver`] is the seam instead: the Tauri
 //! shell injects a real driver through
 //! [`HarnessSession::set_browser_driver`](crate::engine::HarnessSession::set_browser_driver)
-//! when the project's browsing switch is on. **Until a driver is injected,
-//! every browser tool call fails closed with the explicit no-driver
-//! error** (Swift `BrowserUseToolSupport.denyNoDriver`). Nothing fakes a
-//! navigation, snapshot or mutation result — a tool that cannot drive a
-//! page says so.
+//! when the project's browsing switch is on — the shell's
+//! `src-tauri/src/browser.rs` ships `WryBrowserDriver`, the wry/WKWebView
+//! port of `SessionBrowserDriver` + `WebBox` (hidden `WebviewWindow`,
+//! the same snapshot/click/type JS, the same navigation allow-list gate,
+//! the same per-mutation approval rows and TOCTOU revalidation). **Until
+//! a driver is injected, every browser tool call still fails closed with
+//! the explicit no-driver error** (Swift
+//! `BrowserUseToolSupport.denyNoDriver`). Nothing fakes a navigation,
+//! snapshot or mutation result — a tool that cannot drive a page says
+//! so.
 //!
 //! # Layering (and the one deliberate merge)
 //!
@@ -297,8 +302,10 @@ impl BrowserDriver for RecordingBrowserDriver {
 /// What the four tools need at dispatch time: the project's browsing
 /// policy plus the injected host driver (Swift `BrowserUseRuntime.driver()`
 /// plus the policy the sidecar's driver re-reads; the harness snapshots
-/// both at turn start). `driver: None` is today's honest state — see the
-/// module docs.
+/// both at turn start). `driver: None` — no host installed — makes every
+/// browser tool fail closed with the no-driver error; the Tauri shell's
+/// wry/WKWebView driver is the implementation that fills the slot (see
+/// the module docs).
 #[derive(Clone, Default)]
 pub struct BrowserContext {
     pub policy: BrowserPolicy,

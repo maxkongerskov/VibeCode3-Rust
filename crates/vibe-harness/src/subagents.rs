@@ -682,6 +682,7 @@ async fn dispatch_child_tool(
                         } else {
                             None
                         },
+                        permission_request_already_evaluated: false,
                     },
                 )
                 .await;

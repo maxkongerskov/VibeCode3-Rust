@@ -14,6 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
 getrandom.workspace = true
@@ -26,6 +27,7 @@ sha2.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tokio.workspace = true
+tokio-util.workspace = true
 uuid.workspace = true
 vibe-protocol = { path = "../crates/vibe-protocol" }
 vibe-harness = { path = "../crates/vibe-harness" }
@@ -33,3 +35,11 @@ vibe-workspace = { path = "../crates/vibe-workspace" }
 
 [dev-dependencies]
 tempfile = "3"
+# `tauri::test::noop_assets` for the browser smoke test's generate_context!
+tauri = { version = "2", features = ["test"] }
+
+# The real-WKWebView smoke test: a custom main() that runs the tao event
+# loop on the process main thread (macOS requirement), so no libtest.
+[[test]]
+name = "browser_webview"
+harness = false
