@@ -1,0 +1,31 @@
+[package]
+name = "vibecode3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VibeCode3-Rust — Tauri shell over the in-process Rust harness"
+build = "build.rs"
+
+[lib]
+name = "vibecode3_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+hex.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio.workspace = true
+uuid.workspace = true
+vibe-protocol = { path = "../crates/vibe-protocol" }
+vibe-harness = { path = "../crates/vibe-harness" }
+vibe-workspace = { path = "../crates/vibe-workspace" }

@@ -1,0 +1,96 @@
+/* DOM binding — where tokens meet the document. Nothing else lives here. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--vc-canvas);
+  color: var(--vc-ink);
+  font-family: var(--vc-font-ui);
+  font-size: var(--vc-text-ui);
+  line-height: var(--vc-leading-ui);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+
+/* Counters, HUD and code are always tabular (DIRECTION §4). */
+.vc-num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Drag strip under the hidden-inset title bar (Phase 3 dresses it). */
+.vc-titlebar-drag {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: var(--vc-titlebar-height);
+  -webkit-app-region: drag;
+}
+
+::selection {
+  background: var(--vc-selection);
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--vc-focus-ring);
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  -webkit-app-region: no-drag;
+}
+
+/* Quiet scrollbars — chrome fades until needed. */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--vc-muted) 28%, transparent);
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--vc-muted) 48%, transparent);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* DRY: the no-drag default for interactive chrome. */
+.vc-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Reduced motion collapses every transition to opacity-only (DIRECTION §4). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-property: opacity !important;
+    transition-duration: var(--vc-t-fast) !important;
+    scroll-behavior: auto !important;
+  }
+}

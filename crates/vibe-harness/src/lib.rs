@@ -1,0 +1,19 @@
+//! In-process Rust harness for VibeCode3.
+//!
+//! This is the port target for AgentCore and the Swift `vibecode2-headless`
+//! sidecar. It owns the agent loop, tool execution, permissions, checkpoints,
+//! skills and protocol/v0 events without spawning a sidecar process.
+
+pub mod backend;
+pub mod checkpoints;
+pub mod conversation;
+pub mod engine;
+pub mod interaction;
+pub mod permissions;
+pub mod prompt;
+pub mod skills;
+pub mod tools;
+
+pub use engine::{
+    EngineError, EngineExitInfo, EventSink, HarnessSession, NoopEventSink, SessionOptions
+};

@@ -1,0 +1,43 @@
+{
+  "name": "vibecode3-rust",
+  "productName": "VibeCode3",
+  "version": "0.0.1",
+  "description": "VibeCode3-Rust — Tauri shell over VibeCode2's assistant-first UI and an in-process Rust agent harness",
+  "private": true,
+  "type": "module",
+  "author": "Max Køngerskov",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "web:dev": "vite --config vite.config.ts",
+    "web:build": "vite build --config vite.config.ts",
+    "dev": "cargo tauri dev",
+    "build": "cargo tauri build",
+    "tauri:build": "cargo tauri build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "protocol:gen": "node scripts/codegen-protocol.mjs",
+    "protocol:check": "node scripts/codegen-protocol.mjs --check",
+    "rust:test": "cargo test --workspace",
+    "verify": "node scripts/verify-bundle.mjs",
+    "check": "npm run protocol:check && npm run typecheck && npm run rust:test"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist-mono": "6.0.1",
+    "@fontsource-variable/instrument-sans": "6.0.0",
+    "@fontsource-variable/newsreader": "6.0.1",
+    "@tauri-apps/api": "2.13.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "typescript": "5.9.3",
+    "vite": "8.4.6"
+  }
+}

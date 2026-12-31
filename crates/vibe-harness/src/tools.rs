@@ -1,0 +1,1994 @@
+//! Built-in tools for the Rust harness.
+//!
+//! Names, argument shapes and result conventions follow AgentCore's builtins
+//! so existing skills, prompts and transcript cards keep working. Every
+//! mutating tool snapshots its pre-state into the turn checkpoint and runs
+//! behind the policy gate in `permissions.rs`.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use regex::Regex;
+use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use vibe_protocol::{ExecutionMode, PatchDecision};
+
+use crate::checkpoints::CheckpointStore;
+use crate::engine::EventSink;
+use crate::interaction::{unified_diff_preview, InteractionDesk};
+use crate::permissions::{
+    canonical_for_confinement, lexical_normalize, path_confined, resolve_path,
+};
+use crate::skills::{self, DiscoveredSkill};
+
+#[derive(Debug, Clone)]
+pub struct ToolSchema {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+impl ToolSchema {
+    pub fn simple(name: &str, description: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters: json!({"type": "object", "properties": {}, "required": []}),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolOutcome {
+    pub content: String,
+    pub is_error: bool,
+    pub mutated_paths: Vec<String>,
+    pub shell_exit_code: Option<i64>,
+    pub extras: HashMap<String, String>,
+}
+
+impl ToolOutcome {
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            ..Self::default()
+        }
+    }
+    pub fn error(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStatus {
+    Pending,
+    InProgress,
+    Done,
+    Failed,
+    Skipped,
+}
+
+impl PlanStatus {
+    fn marker(self) -> char {
+        match self {
+            PlanStatus::Pending => ' ',
+            PlanStatus::InProgress => '~',
+            PlanStatus::Done => 'x',
+            PlanStatus::Failed => '!',
+            PlanStatus::Skipped => '-',
+        }
+    }
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" | "todo" => Some(PlanStatus::Pending),
+            "in_progress" | "in-progress" | "inprogress" | "inProgress" | "active" => {
+                Some(PlanStatus::InProgress)
+            }
+            "done" | "completed" | "complete" => Some(PlanStatus::Done),
+            "failed" | "error" => Some(PlanStatus::Failed),
+            "skipped" | "skip" => Some(PlanStatus::Skipped),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanStep {
+    pub id: usize,
+    pub text: String,
+    pub status: PlanStatus,
+    pub result: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub goal: String,
+    pub steps: Vec<PlanStep>,
+}
+
+impl Plan {
+    pub fn render(&self) -> String {
+        let done = self
+            .steps
+            .iter()
+            .filter(|step| step.status == PlanStatus::Done)
+            .count();
+        let mut lines = vec![format!("Plan — {}", self.goal)];
+        for step in &self.steps {
+            let mut line = format!("{}. [{}] {}", step.id, step.status.marker(), step.text);
+            if let Some(result) = step.result.as_ref().filter(|text| !text.trim().is_empty()) {
+                line.push_str(" → ");
+                line.push_str(result.trim());
+            }
+            lines.push(line);
+        }
+        lines.push(format!("Progress: {done}/{} complete", self.steps.len()));
+        lines.join("\n")
+    }
+
+    fn renumber(&mut self) {
+        for (index, step) in self.steps.iter_mut().enumerate() {
+            step.id = index + 1;
+        }
+    }
+}
+
+pub struct ToolRuntime {
+    pub workspace: PathBuf,
+    pub project_root: PathBuf,
+    pub main_checkout: Option<PathBuf>,
+    pub store_dir: PathBuf,
+    pub permission: ExecutionMode,
+    pub sandbox_on: bool,
+    pub read_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    pub skills: Arc<Vec<DiscoveredSkill>>,
+    pub checkpoints: CheckpointStore,
+    pub interaction: Arc<InteractionDesk>,
+    pub sink: Arc<dyn EventSink>,
+    pub turn_id: String,
+    pub plan: Arc<Mutex<Option<Plan>>>,
+}
+
+impl ToolRuntime {
+    pub fn full_access(&self) -> bool {
+        self.permission == ExecutionMode::Full
+    }
+
+}
+
+pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::ToolPermissionKind)> {
+    use crate::permissions::ToolPermissionKind as P;
+    vec![
+        ("read_file", "Read the contents of a file. Returns up to maxLines lines starting at offset (1-indexed).", P::ReadOnly),
+        ("write_file", "Write the entire contents of a file. Creates parent directories if needed. Prefer edit_file for edits to existing files. Overwriting an existing file requires a prior read_file in this conversation (read-before-edit).", P::Mutates),
+        ("edit_file", "Edit a file by applying one or more SEARCH/REPLACE blocks. Existing files require a prior read_file.", P::Mutates),
+        ("apply_patch", "Apply a unified diff patch to one or more files atomically.", P::Mutates),
+        ("list_directory", "List entries in a directory. Returns names, sizes, and modification times. Hidden files excluded by default.", P::ReadOnly),
+        ("grep_code", "Search files for an extended regex pattern. Returns matching lines with file:line prefixes.", P::ReadOnly),
+        ("glob_files", "Find files by glob pattern. Returns matching paths sorted by modification time (newest first).", P::ReadOnly),
+        ("run_shell", "Run a shell command in the workspace. Non-interactive; output is bounded and a timeout is enforced.", P::Executes),
+        ("git_status", "git status -sb in the active working directory.", P::ReadOnly),
+        ("git_diff", "git diff in the active working directory. Defaults to unstaged changes; pass staged=true for staged.", P::ReadOnly),
+        ("delete_file", "Delete a file or directory. Directory deletion is recursive.", P::Mutates),
+        ("move_file", "Move or rename a file or directory. Creates parent directories; refuses to overwrite unless overwrite=true.", P::Mutates),
+        ("create_directory", "Create a directory, including missing parents. No-op if it already exists.", P::Mutates),
+        ("load_skill", "Load a reusable skill (SKILL.md) by name into this turn. Use when a listed skill matches the task.", P::ReadOnly),
+        ("ask_user", "Pause and ask the user a clarifying question before proceeding. Use only when genuinely blocked.", P::ReadOnly),
+        ("create_plan", "Lay out a short plan for multi-step work: a one-line goal and ordered steps.", P::ReadOnly),
+        ("update_todo", "Update one plan step's status as you work.", P::ReadOnly),
+        ("revise_plan", "Amend the current plan without resetting finished steps.", P::ReadOnly),
+    ]
+}
+
+pub fn permission_for(name: &str) -> Option<crate::permissions::ToolPermissionKind> {
+    tool_catalog()
+        .into_iter()
+        .find(|(tool, _, _)| *tool == name)
+        .map(|(_, _, permission)| permission)
+}
+
+pub fn tool_schemas() -> Vec<ToolSchema> {
+    let object = |properties: Value, required: &[&str]| {
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required
+        })
+    };
+    let string_prop = |description: &str| json!({"type": "string", "description": description});
+    let int_prop = |description: &str| json!({"type": "integer", "description": description});
+    let bool_prop = |description: &str| json!({"type": "boolean", "description": description});
+    let array_prop = |description: &str, item_type: &str| {
+        json!({"type": "array", "description": description, "items": {"type": item_type}})
+    };
+
+    vec![
+        ToolSchema {
+            name: "read_file".into(),
+            description: "Read the contents of a file. Returns up to maxLines lines starting at offset (1-indexed).".into(),
+            parameters: object(json!({
+                "path": string_prop("Path relative to project root, or absolute."),
+                "offset": int_prop("1-indexed starting line. Default 1."),
+                "maxLines": int_prop("Max lines to return. Default 2000.")
+            }), &["path"]),
+        },
+        ToolSchema {
+            name: "write_file".into(),
+            description: "Write the entire contents of a file. Creates parent directories if needed. Prefer edit_file for edits to existing files. Overwriting an existing file requires a prior read_file in this conversation (read-before-edit).".into(),
+            parameters: object(json!({
+                "path": string_prop("Path relative to project root, or absolute."),
+                "content": string_prop("Full file content to write.")
+            }), &["path", "content"]),
+        },
+        ToolSchema {
+            name: "edit_file".into(),
+            description: "Edit a file by applying one or more SEARCH/REPLACE blocks. Format: <<<<<<< SEARCH\ntext to find\n=======\ntext to replace\n>>>>>>> REPLACE. Existing files require a prior read_file. By default all blocks must succeed or nothing is written; set partial_ok=true to apply successful blocks. Existing files require a prior read_file.".into(),
+            parameters: object(json!({
+                "path": string_prop("File to edit (relative to project root, or absolute)."),
+                "edits": string_prop("One or more SEARCH/REPLACE blocks in plain text."),
+                "replace_all": bool_prop("If true, replace every occurrence of matching SEARCH text. Default false."),
+                "partial_ok": bool_prop("If true, apply successful blocks even when others fail. Default false.")
+            }), &["path", "edits"]),
+        },
+        ToolSchema {
+            name: "apply_patch".into(),
+            description: "Apply a unified diff patch to one or more files atomically. Use --- a/path / +++ b/path headers and @@ hunks.".into(),
+            parameters: object(json!({
+                "patch": string_prop("Unified diff. Multiple file headers are supported in one call.")
+            }), &["patch"]),
+        },
+        ToolSchema {
+            name: "list_directory".into(),
+            description: "List entries in a directory. Returns names, sizes, and modification times. Hidden files excluded by default.".into(),
+            parameters: object(json!({
+                "path": string_prop("Directory path relative to project root, or absolute. Default '.'."),
+                "includeHidden": bool_prop("Include dotfiles. Default false.")
+            }), &[]),
+        },
+        ToolSchema {
+            name: "grep_code".into(),
+            description: "Search files for an extended regex pattern. Returns matching lines with file:line prefixes.".into(),
+            parameters: object(json!({
+                "pattern": string_prop("Extended regex (-E)."),
+                "path": string_prop("Directory to search. Default project root."),
+                "include": string_prop("Glob filter, e.g. '*.swift'."),
+                "maxResults": int_prop("Cap on lines returned. Default 200.")
+            }), &["pattern"]),
+        },
+        ToolSchema {
+            name: "glob_files".into(),
+            description: "Find files by glob pattern. Returns matching paths sorted by modification time (newest first).".into(),
+            parameters: object(json!({
+                "pattern": string_prop("Glob pattern, e.g. '**/*.swift'."),
+                "path": string_prop("Root to search. Default project root.")
+            }), &["pattern"]),
+        },
+        ToolSchema {
+            name: "run_shell".into(),
+            description: "Run a shell command. Working directory is the worktree root when isolation is on, otherwise the project root. Output is bounded. Set timeoutSeconds for longer commands.".into(),
+            parameters: object(json!({
+                "command": string_prop("The shell command (passed to /bin/zsh -c)."),
+                "timeoutSeconds": int_prop("Hard timeout. Default 60."),
+                "maxBytes": int_prop("Max bytes of combined stdout+stderr to return. Default 65536.")
+            }), &["command"]),
+        },
+        ToolSchema {
+            name: "git_status".into(),
+            description: "git status -sb in the active working directory (project or worktree). Returns the porcelain summary.".into(),
+            parameters: object(json!({}), &[]),
+        },
+        ToolSchema {
+            name: "git_diff".into(),
+            description: "git diff in the active working directory. Defaults to unstaged changes; pass staged=true for staged.".into(),
+            parameters: object(json!({
+                "staged": bool_prop("Show staged diff. Default false."),
+                "path": string_prop("Limit to a path.")
+            }), &[]),
+        },
+        ToolSchema {
+            name: "delete_file".into(),
+            description: "Delete a file or directory. Directory deletion is recursive (like rm -rf). Returns an error if the path doesn't exist.".into(),
+            parameters: object(json!({
+                "path": string_prop("Absolute or ~/relative path, or relative to the working directory.")
+            }), &["path"]),
+        },
+        ToolSchema {
+            name: "move_file".into(),
+            description: "Move or rename a file or directory. Creates parent directories at the destination if missing. Refuses to overwrite by default — pass overwrite=true to replace an existing destination.".into(),
+            parameters: object(json!({
+                "source": string_prop("Path of the file or directory to move."),
+                "destination": string_prop("New path. Parent directories are created automatically."),
+                "overwrite": bool_prop("Optional. Pass true to replace an existing destination. Default false.")
+            }), &["source", "destination"]),
+        },
+        ToolSchema {
+            name: "create_directory".into(),
+            description: "Create a directory, including any missing parent directories. No-op if the directory already exists. Equivalent to mkdir -p.".into(),
+            parameters: object(json!({
+                "path": string_prop("Path to create.")
+            }), &["path"]),
+        },
+        ToolSchema {
+            name: "load_skill".into(),
+            description: "Load a reusable skill (SKILL.md) by name into this turn. Skills are listed in the system prompt under 'Available VibeCode3 skills'. Call this when a listed skill matches the user's task to get full step-by-step instructions.".into(),
+            parameters: object(json!({
+                "skill": string_prop("Skill name, e.g. verify. Must match a discovered skill."),
+                "args": string_prop("Optional free-form arguments for the skill.")
+            }), &["skill"]),
+        },
+        ToolSchema {
+            name: "ask_user".into(),
+            description: "Pause and ask the user a clarifying question before proceeding. Use only when genuinely blocked; the user's answer is returned as the tool result.".into(),
+            parameters: object(json!({
+                "question": string_prop("The question to show the user. Be specific and concise."),
+                "options": array_prop("Optional 2–4 pre-set answer chips.", "string")
+            }), &["question"]),
+        },
+        ToolSchema {
+            name: "create_plan".into(),
+            description: "Lay out a short plan for multi-step work: a one-line goal and the ordered steps. Steps are numbered 1..N; mark each done with update_todo as you finish it. Calling this again replaces the plan.".into(),
+            parameters: object(json!({
+                "goal": string_prop("One-line statement of what 'done' looks like."),
+                "todos": array_prop("Ordered list of concrete step descriptions.", "string")
+            }), &["goal", "todos"]),
+        },
+        ToolSchema {
+            name: "update_todo".into(),
+            description: "Update one plan step's status as you work. Mark a step in_progress when you start it and done when it's finished (or failed / skipped).".into(),
+            parameters: object(json!({
+                "id": string_prop("The step number from the plan (e.g. \"2\")."),
+                "status": {"type": "string", "description": "New status.", "enum": ["pending", "in_progress", "done", "failed", "skipped"]},
+                "result": string_prop("Optional one-line note on the outcome.")
+            }), &["id", "status"]),
+        },
+        ToolSchema {
+            name: "revise_plan".into(),
+            description: "Amend the current plan WITHOUT resetting finished steps: append new steps, remove steps by id, and/or restate the goal.".into(),
+            parameters: object(json!({
+                "add": array_prop("New step descriptions to append.", "string"),
+                "remove": array_prop("Step ids to drop.", "string"),
+                "goal": string_prop("Optional new goal.")
+            }), &[]),
+        },
+    ]
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Missing string '{key}'"))
+}
+
+fn arg_opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
+    match args.get(key) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => true,
+            "false" | "no" | "0" => false,
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
+fn arg_i64(args: &Value, key: &str) -> Option<i64> {
+    match args.get(key) {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|value| value as i64)),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn arg_string_array(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(text) => Some(text.clone()),
+                    Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn read_allowed(runtime: &ToolRuntime, canonical: &Path) -> bool {
+    if runtime.full_access() {
+        return true;
+    }
+    let workspace = fs::canonicalize(&runtime.workspace).unwrap_or_else(|_| runtime.workspace.clone());
+    let project = fs::canonicalize(&runtime.project_root).unwrap_or_else(|_| runtime.project_root.clone());
+    canonical.starts_with(&workspace) || canonical.starts_with(&project)
+}
+
+fn confined_write(runtime: &ToolRuntime, raw: &str, resolved: &Path) -> Result<(), String> {
+    if path_confined(&runtime.workspace, raw, runtime.full_access()) {
+        return Ok(());
+    }
+    let _ = resolved;
+    Err(format!(
+        "Path '{raw}' is outside the project/worktree root. VibeCode3 confines writes to the open project."
+    ))
+}
+
+fn canonical_for_read(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
+}
+
+fn read_file_preview(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn record_read(runtime: &ToolRuntime, canonical: &Path) {
+    if let Ok(mut set) = runtime.read_paths.lock() {
+        set.insert(canonical.to_path_buf());
+    }
+}
+
+fn has_read(runtime: &ToolRuntime, canonical: &Path) -> bool {
+    runtime
+        .read_paths
+        .lock()
+        .map(|set| set.contains(canonical))
+        .unwrap_or(false)
+}
+
+async fn maybe_review_patch(
+    runtime: &ToolRuntime,
+    path_label: &str,
+    before: &str,
+    after: &str,
+    cancel: &CancellationToken,
+) -> Result<(), ToolOutcome> {
+    if !matches!(runtime.permission, ExecutionMode::Ask | ExecutionMode::Build) {
+        return Ok(());
+    }
+    let diff = unified_diff_preview(path_label, before, after);
+    let decision = runtime
+        .interaction
+        .review_patch(runtime.sink.as_ref(), cancel, path_label, &diff)
+        .await;
+    if decision == PatchDecision::RejectAll {
+        return Err(ToolOutcome::error(format!(
+            "Rejected by user: the pending change to {path_label} was not applied."
+        )));
+    }
+    Ok(())
+}
+
+fn split_source_lines(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    if text.ends_with('\n') {
+        lines.pop();
+    }
+    if text.is_empty() {
+        lines.clear();
+    }
+    lines
+}
+
+fn truncate_bytes_utf8(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut cut = max;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}… [truncated]", &text[..cut])
+}
+
+// ─────────────────────────────── read_file ───────────────────────────────
+
+fn tool_read_file(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let raw_path = match arg_str(args, "path") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("read_file: {error}")),
+    };
+    let offset = arg_i64(args, "offset").unwrap_or(1).max(1) as usize;
+    let max_lines = arg_i64(args, "maxLines").unwrap_or(2000).max(0) as usize;
+    let resolved = resolve_path(raw_path, &runtime.workspace);
+    let canonical = canonical_for_read(&resolved);
+    if !read_allowed(runtime, &canonical) {
+        return ToolOutcome::error(format!("Error reading {raw_path}: path is outside the workspace."));
+    }
+    let text = match fs::read_to_string(&resolved) {
+        Ok(text) => text,
+        Err(error) => {
+            // Give the model a useful error for the common non-UTF8 case.
+            if resolved.exists() {
+                let size = fs::metadata(&resolved).map(|m| m.len()).unwrap_or(0);
+                return ToolOutcome::error(format!(
+                    "Error reading {raw_path}: file is not valid UTF-8 (size: {size} bytes)"
+                ));
+            }
+            return ToolOutcome::error(format!("Error reading {raw_path}: {error}"));
+        }
+    };
+    let mut lines = split_source_lines(&text);
+    let start = offset - 1;
+    if start >= lines.len() && !(lines.is_empty() && start == 0) {
+        return ToolOutcome::ok(format!(
+            "File has {} lines; offset {} is past end.",
+            lines.len(),
+            offset
+        ));
+    }
+    let end = if max_lines == 0 {
+        start
+    } else {
+        (start + max_lines).min(lines.len())
+    };
+    if end > start || text.is_empty() {
+        record_read(runtime, &canonical);
+    }
+    if lines.is_empty() && start == 0 {
+        record_read(runtime, &canonical);
+        return ToolOutcome::ok("");
+    }
+    let numbered = (start..end)
+        .map(|index| format!("{:5} | {}", index + 1, lines[index]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let suffix = if end < lines.len() {
+        format!("\n… [{} more lines]", lines.len() - end)
+    } else {
+        String::new()
+    };
+    let mut outcome = ToolOutcome::ok(format!("{numbered}{suffix}"));
+    outcome.extras.insert(
+        "read_file_path".into(),
+        resolved.to_string_lossy().to_string(),
+    );
+    outcome.extras.insert(
+        "read_file_scope".into(),
+        if start == 0 && end == lines.len() {
+            "full".into()
+        } else {
+            "range".into()
+        },
+    );
+    // Avoid an unused-mut warning for lines when not needed.
+    let _ = &mut lines;
+    outcome
+}
+
+// ─────────────────────────────── write_file ──────────────────────────────
+
+async fn tool_write_file(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let raw_path = match arg_str(args, "path") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("write_file: {error}")),
+    };
+    let content = match arg_str(args, "content") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("write_file: {error}")),
+    };
+    let resolved = resolve_path(raw_path, &runtime.workspace);
+    if let Err(error) = confined_write(runtime, raw_path, &resolved) {
+        return ToolOutcome::error(format!("write_file: {error}"));
+    }
+    let canonical = canonical_for_confinement(&resolved);
+    let existed = resolved.exists();
+    let original = if existed {
+        if !has_read(runtime, &canonical) {
+            return ToolOutcome::error(format!(
+                "write_file: read-before-edit required to overwrite an existing file. Call `read_file` on {raw_path} first, or use a new path to create a file."
+            ));
+        }
+        match fs::read_to_string(&resolved) {
+            Ok(text) => text,
+            Err(error) => {
+                return ToolOutcome::error(format!(
+                    "write_file: failed to read existing file {raw_path} — {error}. No files modified."
+                ))
+            }
+        }
+    } else {
+        String::new()
+    };
+    if existed && original == content {
+        return ToolOutcome::error(format!(
+            "write_file: content unchanged for {raw_path}. No files modified."
+        ));
+    }
+    if let Err(rejection) = maybe_review_patch(runtime, raw_path, &original, content, cancel).await {
+        return rejection;
+    }
+    if let Some(parent) = resolved.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return ToolOutcome::error(format!("write_file: could not create parent directory: {error}"));
+        }
+    }
+    runtime.checkpoints.capture_before(&runtime.turn_id, &resolved);
+    let bytes = content.len();
+    if let Err(error) = fs::write(&resolved, content) {
+        return ToolOutcome::error(format!("write_file: could not write {raw_path}: {error}"));
+    }
+    let mut outcome = ToolOutcome::ok(format!(
+        "Wrote {bytes} bytes to {raw_path}. hunk_id={}",
+        Uuid::new_v4()
+    ));
+    outcome.mutated_paths.push(raw_path.to_string());
+    outcome
+}
+
+// ─────────────────────────────── edit_file ───────────────────────────────
+
+struct EditBlock {
+    filename: Option<String>,
+    search: String,
+    replace: String,
+}
+
+fn parse_edit_blocks(edits: &str) -> Result<Vec<EditBlock>, String> {
+    let mut blocks = Vec::new();
+    let normalized_edits = edits.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized_edits.split('\n').collect();
+    let mut index = 0;
+    let mut pending_filename: Option<String> = None;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim();
+        if trimmed.starts_with("<<<<<<<") && trimmed.to_ascii_uppercase().contains("SEARCH") {
+            let filename = if index > 0 {
+                let previous = lines[index - 1].trim();
+                if !previous.is_empty() && !previous.starts_with("<<<<<<<") {
+                    Some(previous.to_string())
+                } else {
+                    pending_filename.take()
+                }
+            } else {
+                pending_filename.take()
+            };
+            index += 1;
+            let mut search_lines = Vec::new();
+            while index < lines.len() && lines[index].trim() != "=======" {
+                if lines[index].trim_start().starts_with(">>>>>>>") {
+                    return Err("SEARCH block is missing the ======= divider.".into());
+                }
+                search_lines.push(lines[index]);
+                index += 1;
+            }
+            if index >= lines.len() {
+                return Err("SEARCH block is missing the ======= divider.".into());
+            }
+            index += 1; // skip =======
+            let mut replace_lines = Vec::new();
+            while index < lines.len()
+                && !(lines[index].trim().starts_with(">>>>>>>") && lines[index].trim().to_ascii_uppercase().contains("REPLACE"))
+            {
+                replace_lines.push(lines[index]);
+                index += 1;
+            }
+            if index >= lines.len() {
+                return Err("SEARCH block is missing the >>>>>>> REPLACE marker.".into());
+            }
+            index += 1;
+            blocks.push(EditBlock {
+                filename,
+                search: search_lines.join("\n"),
+                replace: replace_lines.join("\n"),
+            });
+            pending_filename = None;
+        } else {
+            if !trimmed.is_empty() && !trimmed.starts_with("<<<<<<<") {
+                pending_filename = Some(trimmed.to_string());
+            }
+            index += 1;
+        }
+    }
+    Ok(blocks)
+}
+
+fn apply_edit_blocks(
+    original: &str,
+    blocks: &[EditBlock],
+    replace_all: bool,
+) -> (String, Vec<String>) {
+    let mut content = original.to_string();
+    let mut failures = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if block.search.is_empty() {
+            // Empty SEARCH appends to the file (or creates new-file content).
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&block.replace);
+            continue;
+        }
+        let occurrences = content.matches(&block.search).count();
+        if occurrences == 0 {
+            failures.push(format!(
+                "block {}: SEARCH text was not found in the file",
+                index + 1
+            ));
+            continue;
+        }
+        if occurrences > 1 && !replace_all {
+            failures.push(format!(
+                "block {}: SEARCH text matched {occurrences} regions; add surrounding lines or set replace_all=true",
+                index + 1
+            ));
+            continue;
+        }
+        if replace_all {
+            content = content.replace(&block.search, &block.replace);
+        } else if let Some(position) = content.find(&block.search) {
+            content.replace_range(position..position + block.search.len(), &block.replace);
+        }
+    }
+    (content, failures)
+}
+
+async fn tool_edit_file(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let raw_path = match arg_str(args, "path") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("edit_file: {error}")),
+    };
+    let edits = match arg_str(args, "edits") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("edit_file: {error}")),
+    };
+    let replace_all = arg_bool(args, "replace_all", false);
+    let partial_ok = arg_bool(args, "partial_ok", false);
+    let resolved = resolve_path(raw_path, &runtime.workspace);
+    if let Err(error) = confined_write(runtime, raw_path, &resolved) {
+        return ToolOutcome::error(format!("edit_file: {error}"));
+    }
+    let blocks = match parse_edit_blocks(edits) {
+        Ok(blocks) => blocks,
+        Err(error) => {
+            return ToolOutcome::error(format!(
+                "edit_file: couldn't parse the SEARCH/REPLACE blocks.\n\n{error}"
+            ))
+        }
+    };
+    if blocks.is_empty() {
+        return ToolOutcome::error(
+            "edit_file: no SEARCH/REPLACE blocks found in `edits`. Expected at least one <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE block.",
+        );
+    }
+    let mut normalized_path = raw_path.to_string();
+    if let Some(first) = blocks.first().and_then(|block| block.filename.as_ref()) {
+        // A filename header inside edits may be the same path (optionally prefixed ./).
+        let header = first.trim().trim_start_matches("./");
+        let base = raw_path.trim().trim_start_matches("./");
+        if !header.is_empty() && header != base && !header.ends_with(base) && !base.ends_with(header) {
+            return ToolOutcome::error(format!(
+                "edit_file: block targets '{first}' but path is '{raw_path}'. All SEARCH/REPLACE blocks must target the same file as `path`."
+            ));
+        }
+        normalized_path = raw_path.to_string();
+    }
+    let canonical = canonical_for_confinement(&resolved);
+    let existed = resolved.exists();
+    let (original, created_content) = if existed {
+        if !has_read(runtime, &canonical) {
+            return ToolOutcome::error(format!(
+                "edit_file: read-before-edit required. Call `read_file` on {raw_path} before editing an existing file."
+            ));
+        }
+        match fs::read_to_string(&resolved) {
+            Ok(text) => (text.clone(), text),
+            Err(error) => {
+                return ToolOutcome::error(format!(
+                    "edit_file: failed to read {raw_path} — {error}"
+                ))
+            }
+        }
+    } else {
+        if !blocks
+            .iter()
+            .all(|block| block.search.trim().is_empty())
+        {
+            return ToolOutcome::error(format!(
+                "edit_file: {raw_path} does not exist. To create a new file, every block's SEARCH section must be empty (just the markers)."
+            ));
+        }
+        let created = blocks
+            .iter()
+            .map(|block| block.replace.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (String::new(), created)
+    };
+
+    let (new_content, failures) = apply_edit_blocks(&original, &blocks, replace_all);
+    if !failures.is_empty() && !partial_ok {
+        return ToolOutcome::error(format!(
+            "edit_file: no changes written to {raw_path} — {}\n{}",
+            failures.join("; "),
+            blocks
+                .iter()
+                .map(|block| format!("SEARCH:\n{}\nREPLACE:\n{}", block.search, block.replace))
+                .collect::<Vec<_>>()
+                .join("\n---\n")
+        ));
+    }
+    let mut content = if failures.is_empty() {
+        new_content
+    } else {
+        created_content
+    };
+    // If partial_ok had failures, apply only the successful blocks in order.
+    if !failures.is_empty() && partial_ok {
+        let mut partial = original.clone();
+        for block in &blocks {
+            if block.search.is_empty() {
+                if !partial.is_empty() && !partial.ends_with('\n') {
+                    partial.push('\n');
+                }
+                partial.push_str(&block.replace);
+                continue;
+            }
+            let occurrences = partial.matches(&block.search).count();
+            if occurrences == 0 || (occurrences > 1 && !replace_all) {
+                continue;
+            }
+            if replace_all {
+                partial = partial.replace(&block.search, &block.replace);
+            } else if let Some(position) = partial.find(&block.search) {
+                partial.replace_range(position..position + block.search.len(), &block.replace);
+            }
+        }
+        content = partial;
+    }
+    if existed && content == original {
+        return ToolOutcome::error(format!(
+            "edit_file: content unchanged for {raw_path}. No files modified."
+        ));
+    }
+    let action = if existed { "Edited" } else { "Created" };
+    if let Err(rejection) = maybe_review_patch(runtime, raw_path, &original, &content, cancel).await {
+        return rejection;
+    }
+    if let Some(parent) = resolved.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return ToolOutcome::error(format!("edit_file: could not create parent directory: {error}"));
+        }
+    }
+    runtime.checkpoints.capture_before(&runtime.turn_id, &resolved);
+    if let Err(error) = fs::write(&resolved, &content) {
+        return ToolOutcome::error(format!("edit_file: failed to write {raw_path} — {error}"));
+    }
+    let failed_suffix = if failures.is_empty() {
+        String::new()
+    } else {
+        format!("\nSome blocks failed:\n{}", failures.join("\n"))
+    };
+    let mut outcome = ToolOutcome::ok(format!(
+        "{action} {normalized_path} ({} block(s) applied). hunk_id={}{}",
+        if failures.is_empty() {
+            blocks.len()
+        } else {
+            blocks.len().saturating_sub(failures.len())
+        },
+        Uuid::new_v4(),
+        failed_suffix
+    ));
+    outcome.is_error = !failures.is_empty();
+    outcome.mutated_paths.push(raw_path.to_string());
+    outcome
+}
+
+// ─────────────────────────────── apply_patch ─────────────────────────────
+
+#[derive(Debug, Clone)]
+struct PatchFile {
+    old_path: Option<String>,
+    new_path: Option<String>,
+    hunks: Vec<PatchHunk>,
+}
+
+#[derive(Debug, Clone)]
+struct PatchHunk {
+    old_start: usize,
+    new_start: usize,
+    lines: Vec<(char, String)>,
+}
+
+fn parse_unified_patch(patch: &str) -> Result<Vec<PatchFile>, String> {
+    let normalized_patch = patch.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = normalized_patch.split('\n').collect();
+    if normalized_patch.ends_with('\n') {
+        lines.pop();
+    }
+    let mut files: Vec<PatchFile> = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if !line.starts_with("--- ") {
+            index += 1;
+            continue;
+        }
+        let old_raw = line[4..].trim().split('\t').next().unwrap_or("").to_string();
+        index += 1;
+        if index >= lines.len() || !lines[index].starts_with("+++ ") {
+            return Err("patch file header is missing the +++ line".into());
+        }
+        let new_raw = lines[index][4..]
+            .trim()
+            .split('\t')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        index += 1;
+        let strip = |raw: String| -> Option<String> {
+            if raw == "/dev/null" {
+                return None;
+            }
+            let path = raw
+                .strip_prefix("a/")
+                .or_else(|| raw.strip_prefix("b/"))
+                .unwrap_or(&raw)
+                .to_string();
+            Some(path)
+        };
+        let old_path = strip(old_raw);
+        let new_path = strip(new_raw);
+        if old_path.is_none() && new_path.is_none() {
+            return Err("patch file headers have no path".into());
+        }
+        let mut hunks = Vec::new();
+        while index < lines.len() && lines[index].starts_with("@@") {
+            let header = lines[index];
+            let re = Regex::new(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+                .map_err(|error| error.to_string())?;
+            let captures = re
+                .captures(header)
+                .ok_or_else(|| format!("invalid hunk header: {header}"))?;
+            let old_start = captures[1].parse::<usize>().unwrap_or(1);
+            let new_start = captures[2].parse::<usize>().unwrap_or(1);
+            index += 1;
+            let mut hunk_lines = Vec::new();
+            while index < lines.len() {
+                let candidate = lines[index];
+                if candidate.starts_with("@@") || candidate.starts_with("--- ") || candidate.starts_with("diff --git") {
+                    break;
+                }
+                if candidate.starts_with('\\') {
+                    index += 1;
+                    continue;
+                }
+                if candidate.is_empty() {
+                    // Some generators strip the leading space from empty context lines.
+                    hunk_lines.push((' ', String::new()));
+                    index += 1;
+                    continue;
+                }
+                let first = candidate.chars().next().unwrap_or(' ');
+                if matches!(first, ' ' | '+' | '-') {
+                    hunk_lines.push((first, candidate[1..].to_string()));
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            hunks.push(PatchHunk {
+                old_start,
+                new_start,
+                lines: hunk_lines,
+            });
+        }
+        if hunks.is_empty() {
+            return Err("patch has a file header but no hunks".into());
+        }
+        files.push(PatchFile {
+            old_path,
+            new_path,
+            hunks,
+        });
+    }
+    if files.is_empty() {
+        return Err("no unified diff file headers found in patch".into());
+    }
+    Ok(files)
+}
+
+fn apply_hunks_to_lines(original: &str, hunks: &[PatchHunk]) -> Result<String, String> {
+    let mut lines: Vec<String> = split_source_lines(original);
+    let mut offset: isize = 0;
+    for hunk in hunks {
+        let declared_old: usize = hunk
+            .lines
+            .iter()
+            .filter(|(kind, _)| *kind != '+')
+            .count();
+        let declared_new: usize = hunk
+            .lines
+            .iter()
+            .filter(|(kind, _)| *kind != '-')
+            .count();
+        let _ = (declared_old, declared_new, hunk.new_start);
+        let start = (hunk.old_start.saturating_sub(1) as isize + offset).max(0) as usize;
+        let mut position = start;
+        let mut cursor = start;
+        for (kind, text) in &hunk.lines {
+            match kind {
+                ' ' => {
+                    if lines.get(cursor).map(|line| line.as_str()) != Some(text.as_str()) {
+                        return Err(format!(
+                            "hunk context mismatch at line {}: expected {:?}, found {:?}",
+                            cursor + 1,
+                            text,
+                            lines.get(cursor)
+                        ));
+                    }
+                    cursor += 1;
+                    position = cursor;
+                }
+                '-' => {
+                    if lines.get(cursor).map(|line| line.as_str()) != Some(text.as_str()) {
+                        return Err(format!(
+                            "hunk removal mismatch at line {}: expected {:?}, found {:?}",
+                            cursor + 1,
+                            text,
+                            lines.get(cursor)
+                        ));
+                    }
+                    lines.remove(cursor);
+                    offset -= 1;
+                    position = cursor;
+                }
+                '+' => {
+                    lines.insert(cursor, text.clone());
+                    cursor += 1;
+                    offset += 1;
+                    position = cursor;
+                }
+                _ => {}
+            }
+        }
+        let _ = position;
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+async fn tool_apply_patch(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let patch = match arg_str(args, "patch") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("apply_patch: {error}")),
+    };
+    let files = match parse_unified_patch(patch) {
+        Ok(files) => files,
+        Err(error) => return ToolOutcome::error(format!("apply_patch: {error}")),
+    };
+    struct PlannedWrite {
+        raw_path: String,
+        resolved: PathBuf,
+        before: String,
+        after: String,
+        delete: bool,
+    }
+    let mut planned = Vec::new();
+    for file in &files {
+        let raw_path = match (&file.new_path, &file.old_path) {
+            (Some(path), _) => path.clone(),
+            (None, Some(path)) => path.clone(),
+            _ => return ToolOutcome::error("apply_patch: file header has no path"),
+        };
+        let resolved = resolve_path(&raw_path, &runtime.workspace);
+        if let Err(error) = confined_write(runtime, &raw_path, &resolved) {
+            return ToolOutcome::error(format!("apply_patch: {error}"));
+        }
+        let before = if resolved.exists() {
+            match fs::read_to_string(&resolved) {
+                Ok(text) => text,
+                Err(error) => {
+                    return ToolOutcome::error(format!(
+                        "apply_patch: cannot read {raw_path}: {error}"
+                    ))
+                }
+            }
+        } else {
+            String::new()
+        };
+        let after = if file.new_path.is_none() {
+            String::new()
+        } else {
+            match apply_hunks_to_lines(&before, &file.hunks) {
+                Ok(text) => text,
+                Err(error) => {
+                    return ToolOutcome::error(format!("apply_patch: {raw_path}: {error}"))
+                }
+            }
+        };
+        planned.push(PlannedWrite {
+            raw_path,
+            resolved,
+            before,
+            after,
+            delete: file.new_path.is_none(),
+        });
+    }
+    for item in &planned {
+        if let Err(rejection) =
+            maybe_review_patch(runtime, &item.raw_path, &item.before, &item.after, cancel).await
+        {
+            return rejection;
+        }
+    }
+    let mut mutated = Vec::new();
+    for item in &planned {
+        runtime
+            .checkpoints
+            .capture_before(&runtime.turn_id, &item.resolved);
+        if item.delete {
+            if let Err(error) = fs::remove_file(&item.resolved) {
+                return ToolOutcome::error(format!(
+                    "apply_patch: failed to delete {}: {error}",
+                    item.raw_path
+                ));
+            }
+        } else {
+            if let Some(parent) = item.resolved.parent() {
+                if let Err(error) = fs::create_dir_all(parent) {
+                    return ToolOutcome::error(format!(
+                        "apply_patch: could not create parent directory: {error}"
+                    ));
+                }
+            }
+            if let Err(error) = fs::write(&item.resolved, &item.after) {
+                return ToolOutcome::error(format!(
+                    "apply_patch: failed to write {}: {error}",
+                    item.raw_path
+                ));
+            }
+        }
+        mutated.push(item.raw_path.clone());
+    }
+    let mut outcome = ToolOutcome::ok(format!(
+        "Applied patch to {} file(s): {}",
+        mutated.len(),
+        mutated.join(", ")
+    ));
+    outcome.mutated_paths = mutated;
+    outcome
+}
+
+// ───────────────────────────── read-only search ──────────────────────────
+
+fn tool_list_directory(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let raw = arg_opt_str(args, "path").unwrap_or(".");
+    let include_hidden = arg_bool(args, "includeHidden", false);
+    let resolved = resolve_path(raw, &runtime.workspace);
+    let canonical = canonical_for_read(&resolved);
+    if !read_allowed(runtime, &canonical) {
+        return ToolOutcome::error(format!("Not a directory: {} (outside workspace)", resolved.display()));
+    }
+    let metadata = match fs::metadata(&resolved) {
+        Ok(meta) if meta.is_dir() => meta,
+        _ => return ToolOutcome::error(format!("Not a directory: {}", resolved.display())),
+    };
+    let _ = metadata;
+    let entries = match fs::read_dir(&resolved) {
+        Ok(entries) => entries,
+        Err(error) => return ToolOutcome::error(format!("Could not list directory: {error}")),
+    };
+    let mut rows: Vec<(String, bool, u64, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        rows.push((name, is_dir, size, mtime));
+    }
+    rows.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    let mut lines = vec![format!("VC_LIST\t{}", resolved.display())];
+    if rows.is_empty() {
+        lines.push("empty".into());
+        return ToolOutcome::ok(lines.join("\n"));
+    }
+    for (name, is_dir, size, mtime) in rows.iter().take(200) {
+        lines.push(format!(
+            "{}\t{}\t{}\t{}",
+            if *is_dir { "dir" } else { "file" },
+            size,
+            name,
+            mtime
+        ));
+    }
+    if rows.len() > 200 {
+        lines.push(format!("more\t0\t… and {} more\t0", rows.len() - 200));
+    }
+    ToolOutcome::ok(lines.join("\n"))
+}
+
+async fn tool_grep_code(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let pattern = match arg_str(args, "pattern") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("grep_code: {error}")),
+    };
+    let raw_path = arg_opt_str(args, "path").unwrap_or(".");
+    let include = arg_opt_str(args, "include");
+    let max_results = arg_i64(args, "maxResults").unwrap_or(200).max(0) as usize;
+    let target = resolve_path(raw_path, &runtime.workspace);
+    let canonical = canonical_for_read(&target);
+    if !read_allowed(runtime, &canonical) {
+        return ToolOutcome::error(format!("grep_code: path '{}' is outside the workspace.", target.display()));
+    }
+    let mut command = Command::new("/usr/bin/grep");
+    command.arg("-RnE");
+    if let Some(include) = include {
+        command.arg(format!("--include={include}"));
+    }
+    command.arg("--").arg(pattern).arg(&target);
+    command.current_dir(&runtime.workspace);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = tokio::select! {
+        _ = cancel.cancelled() => return ToolOutcome::error("grep_code: cancelled"),
+        result = tokio::time::timeout(Duration::from_secs(30), command.output()) => match result {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => return ToolOutcome::error(format!("grep failed: {error}")),
+            Err(_) => return ToolOutcome::error("grep failed: timed out after 30s"),
+        }
+    };
+    let code = output.status.code().unwrap_or(1);
+    if code != 0 && code != 1 {
+        return ToolOutcome::error(format!(
+            "grep failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
+    let cap = max_results.min(lines.len());
+    let capped = lines[..cap].join("\n");
+    let truncated = if max_results > 0 && lines.len() > max_results {
+        format!(
+            "\n… [{} more results — narrow your pattern or use 'include']",
+            lines.len() - max_results
+        )
+    } else {
+        String::new()
+    };
+    ToolOutcome::ok(if capped.is_empty() {
+        "(no matches)".into()
+    } else {
+        format!("{capped}{truncated}")
+    })
+}
+
+fn glob_to_regex(glob: &str) -> String {
+    let mut out = String::from("^");
+    let chars: Vec<char> = glob.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if c == '*' {
+            if index + 1 < chars.len() && chars[index + 1] == '*' {
+                index += 2;
+                if index < chars.len() && chars[index] == '/' {
+                    out.push_str("(?:.*/)?");
+                    index += 1;
+                } else {
+                    out.push_str(".*");
+                }
+                continue;
+            }
+            out.push_str("[^/]*");
+        } else if c == '?' {
+            out.push_str("[^/]");
+        } else if ".+()[]{}|^$\\".contains(c) {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+        index += 1;
+    }
+    out.push('$');
+    out
+}
+
+fn tool_glob_files(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let pattern = match arg_str(args, "pattern") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("glob_files: {error}")),
+    };
+    let raw_path = arg_opt_str(args, "path").unwrap_or(".");
+    let base = resolve_path(raw_path, &runtime.workspace);
+    let canonical = canonical_for_read(&base);
+    if !read_allowed(runtime, &canonical) {
+        return ToolOutcome::error(format!("glob_files: path '{}' is outside the workspace.", base.display()));
+    }
+    let Ok(regex) = Regex::new(&glob_to_regex(pattern)) else {
+        return ToolOutcome::error("glob_files: invalid glob pattern");
+    };
+    let mut matches: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for entry in walkdir::WalkDir::new(&base)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !name.starts_with('.')
+        })
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(&base)
+            .ok()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if regex.is_match(&relative) {
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            matches.push((modified, relative));
+        }
+        if matches.len() >= 2000 {
+            break;
+        }
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0));
+    if matches.is_empty() {
+        return ToolOutcome::ok("(no matches)");
+    }
+    ToolOutcome::ok(
+        matches
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+// ─────────────────────────────── run_shell ───────────────────────────────
+
+fn sbpl_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn canonical_loose(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
+}
+
+fn seatbelt_profile(runtime: &ToolRuntime) -> String {
+    let workspace = canonical_loose(&runtime.workspace);
+    let store_dir = canonical_loose(&runtime.store_dir);
+    let engine_home = store_dir.join("engine");
+    let mut roots: Vec<PathBuf> = vec![workspace.clone(), store_dir, engine_home];
+    for raw in ["/tmp", "/private/tmp", "/private/var/folders", "/var/folders"] {
+        let path = canonical_loose(Path::new(raw));
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        let path = canonical_loose(Path::new(&tmpdir));
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    let writable = roots
+        .iter()
+        .map(|path| format!(" (subpath {})", sbpl_string(&path.to_string_lossy())))
+        .collect::<String>();
+    let mut lines = vec![
+        "(version 1)".to_string(),
+        "(allow default)".to_string(),
+        "(deny file-read-data file-read-metadata (regex \".*\\\\.mcp\\\\.json$\") (regex \".*/\\.claude/settings\\\\.json$\") (regex \".*/\\.agentos/permissions\\\\.json$\"))".to_string(),
+        "(deny file-write* file-write-create)".to_string(),
+        format!(
+            "(allow file-write* file-write-create{writable} (literal \"/dev/null\") (literal \"/dev/tty\"))"
+        ),
+    ];
+    if let Some(main) = runtime.main_checkout.as_ref() {
+        let main = canonical_loose(main);
+        if main != workspace {
+            lines.push(format!(
+                "(deny file-write* file-write-create (subpath {}))",
+                sbpl_string(&main.to_string_lossy())
+            ));
+        }
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+async fn tool_run_shell(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let command_text = match arg_str(args, "command") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("run_shell: {error}")),
+    };
+    if arg_bool(args, "background", false) {
+        return ToolOutcome::error(
+            "run_shell: background jobs are not yet available in the Rust harness port. Run the command in the foreground with a timeout.",
+        );
+    }
+    let timeout = arg_i64(args, "timeoutSeconds").unwrap_or(60).clamp(1, 3600) as u64;
+    let max_bytes = arg_i64(args, "maxBytes").unwrap_or(65_536).clamp(256, 200_000) as usize;
+    let use_seatbelt = runtime.sandbox_on && !runtime.full_access();
+    let mut profile_path: Option<PathBuf> = None;
+    let mut command = if use_seatbelt {
+        if cfg!(target_os = "macos") {
+            if !Path::new("/usr/bin/sandbox-exec").exists() {
+                return ToolOutcome::error(
+                    "run_shell: VibeCode3 requires /usr/bin/sandbox-exec to sandbox commands; refusing to run unsandboxed.",
+                );
+            }
+            let dir = runtime.store_dir.join("engine").join("sandbox");
+            if let Err(error) = fs::create_dir_all(&dir) {
+                return ToolOutcome::error(format!("run_shell: could not prepare sandbox profile: {error}"));
+            }
+            let path = dir.join(format!("{}.sb", Uuid::new_v4()));
+            if let Err(error) = fs::write(&path, seatbelt_profile(runtime)) {
+                return ToolOutcome::error(format!("run_shell: could not write sandbox profile: {error}"));
+            }
+            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            cmd.arg("-f").arg(&path).arg("/bin/zsh").arg("-c").arg(command_text);
+            profile_path = Some(path);
+            cmd
+        } else {
+            let mut cmd = Command::new("/bin/zsh");
+            cmd.arg("-c").arg(command_text);
+            cmd
+        }
+    } else {
+        let mut cmd = Command::new("/bin/zsh");
+        cmd.arg("-c").arg(command_text);
+        cmd
+    };
+    command
+        .current_dir(&runtime.workspace)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let spawned = command.spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(path) = profile_path {
+                let _ = fs::remove_file(path);
+            }
+            return ToolOutcome::error(format!("run_shell: could not start command: {error}"));
+        }
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_stdout = async {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buffer).await;
+        }
+        buffer
+    };
+    let read_stderr = async {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buffer).await;
+        }
+        buffer
+    };
+    let wait = async {
+        let (out, err, status) = tokio::join!(read_stdout, read_stderr, child.wait());
+        (out, err, status)
+    };
+    let (stdout, stderr, status, timed_out, cancelled) = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            (Vec::new(), Vec::new(), None, false, true)
+        }
+        result = tokio::time::timeout(Duration::from_secs(timeout), wait) => match result {
+            Ok((out, err, status)) => (out, err, status.ok(), false, false),
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                (Vec::new(), Vec::new(), None, true, false)
+            }
+        }
+    };
+    if let Some(path) = profile_path {
+        let _ = fs::remove_file(path);
+    }
+    let stdout = String::from_utf8_lossy(&stdout).to_string();
+    let stderr = String::from_utf8_lossy(&stderr).to_string();
+    let mut combined = stdout.clone();
+    if !stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str("--- stderr ---\n");
+        combined.push_str(&stderr);
+    }
+    if timed_out {
+        combined.push_str(&format!("\n--- note ---\nCommand timed out after {timeout}s and was stopped."));
+    }
+    if cancelled {
+        combined.push_str("\n--- note ---\nCommand cancelled and was stopped.");
+    }
+    if let Some(code) = status.and_then(|status| status.code()) {
+        if code != 0 && use_seatbelt && combined.contains("Operation not permitted") {
+            combined.push_str("\n--- note ---\nThe sandbox blocked a filesystem write outside the workspace. Tell the user to switch Permission to Full access or bind the destination folder as a project.");
+        }
+    }
+    let combined = truncate_bytes_utf8(&combined, max_bytes);
+    let exit_code = status.and_then(|status| status.code()).unwrap_or(if cancelled { 130 } else { 124 });
+    let seatbelt = if use_seatbelt && cfg!(target_os = "macos") {
+        "session"
+    } else {
+        "off"
+    };
+    let mut outcome = ToolOutcome::ok(format!(
+        "$ {command_text}\n[seatbelt: {seatbelt}]\n[exit {exit_code}]\n{combined}"
+    ));
+    outcome.is_error = exit_code != 0 || timed_out || cancelled;
+    outcome.shell_exit_code = Some(i64::from(exit_code));
+    outcome
+        .extras
+        .insert("shell_exit_code".into(), exit_code.to_string());
+    outcome
+        .extras
+        .insert("shell_command".into(), command_text.to_string());
+    outcome
+}
+
+async fn git_output(runtime: &ToolRuntime, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(&runtime.workspace);
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    let output = command
+        .output()
+        .await
+        .map_err(|error| format!("could not run git: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            return Err("git failed".into());
+        }
+        return Err(stderr);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+async fn tool_git_status(runtime: &ToolRuntime) -> ToolOutcome {
+    match git_output(runtime, &["status", "-sb"]).await {
+        Ok(text) => ToolOutcome::ok(text.trim_end_matches('\n').to_string()),
+        Err(error) => ToolOutcome::error(format!("git_status: {error}")),
+    }
+}
+
+async fn tool_git_diff(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let staged = arg_bool(args, "staged", false);
+    let mut git_args: Vec<String> = vec!["diff".into(), "--no-color".into(), "--no-ext-diff".into()];
+    if staged {
+        git_args.push("--cached".into());
+    }
+    if let Some(path) = arg_opt_str(args, "path").filter(|path| !path.trim().is_empty()) {
+        let resolved = resolve_path(path, &runtime.workspace);
+        let canonical = canonical_for_read(&resolved);
+        if !read_allowed(runtime, &canonical) {
+            return ToolOutcome::error("git_diff: path is outside the workspace");
+        }
+        git_args.push("--".into());
+        git_args.push(path.to_string());
+    }
+    let arg_refs: Vec<&str> = git_args.iter().map(String::as_str).collect();
+    match git_output(runtime, &arg_refs).await {
+        Ok(text) => ToolOutcome::ok(if text.trim().is_empty() {
+            "(no changes)".into()
+        } else {
+            text
+        }),
+        Err(error) => ToolOutcome::error(format!("git_diff: {error}")),
+    }
+}
+
+// ───────────────────────────── file operations ───────────────────────────
+
+async fn tool_delete_file(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let raw = match arg_str(args, "path") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("delete_file: {error}")),
+    };
+    let resolved = resolve_path(raw, &runtime.workspace);
+    if let Err(error) = confined_write(runtime, raw, &resolved) {
+        return ToolOutcome::error(format!("delete_file: {error}"));
+    }
+    let workspace = canonical_loose(&runtime.workspace);
+    let target = canonical_loose(&resolved);
+    if target == workspace {
+        return ToolOutcome::error("delete_file: refusing to delete the working directory itself.");
+    }
+    let metadata = match fs::symlink_metadata(&resolved) {
+        Ok(metadata) => metadata,
+        Err(_) => return ToolOutcome::error(format!("delete_file: path does not exist: {raw}")),
+    };
+    let is_dir = metadata.is_dir();
+    let original = if is_dir {
+        format!("[directory] {raw}")
+    } else {
+        read_file_preview(&resolved).unwrap_or_else(|| "[binary or unreadable file]".into())
+    };
+    if let Err(rejection) = maybe_review_patch(runtime, raw, &original, "", cancel).await {
+        return rejection;
+    }
+    runtime.checkpoints.capture_before(&runtime.turn_id, &resolved);
+    let result = if is_dir {
+        fs::remove_dir_all(&resolved)
+    } else {
+        fs::remove_file(&resolved)
+    };
+    if let Err(error) = result {
+        return ToolOutcome::error(format!("delete_file: could not delete {raw}: {error}"));
+    }
+    let mut outcome = ToolOutcome::ok(format!(
+        "Deleted {} at {raw}.",
+        if is_dir { "directory" } else { "file" }
+    ));
+    outcome.mutated_paths.push(raw.to_string());
+    outcome
+}
+
+async fn tool_move_file(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let source = match arg_str(args, "source") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("move_file: {error}")),
+    };
+    let destination = match arg_str(args, "destination") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("move_file: {error}")),
+    };
+    let overwrite = arg_bool(args, "overwrite", false);
+    let src = resolve_path(source, &runtime.workspace);
+    let dst = resolve_path(destination, &runtime.workspace);
+    if let Err(error) = confined_write(runtime, source, &src) {
+        return ToolOutcome::error(format!("move_file: {error}"));
+    }
+    if let Err(error) = confined_write(runtime, destination, &dst) {
+        return ToolOutcome::error(format!("move_file: {error}"));
+    }
+    if !src.exists() {
+        return ToolOutcome::error(format!("move_file: source does not exist: {source}"));
+    }
+    if dst.exists() && !overwrite {
+        return ToolOutcome::error(format!(
+            "move_file: destination exists: {destination}. Pass overwrite=true to replace it."
+        ));
+    }
+    if matches!(runtime.permission, ExecutionMode::Ask | ExecutionMode::Build) {
+        let diff = format!(
+            "--- a/{source}\n+++ b/{destination}\n@@ move @@\n-{source}\n+{destination}{}",
+            if overwrite { " (overwrite)" } else { "" }
+        );
+        let reviewed = runtime
+            .interaction
+            .review_patch(runtime.sink.as_ref(), cancel, &format!("{source} → {destination}"), &diff)
+            .await;
+        if reviewed == PatchDecision::RejectAll {
+            return ToolOutcome::error(format!(
+                "Rejected by user: the move of {source} was not applied."
+            ));
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return ToolOutcome::error(format!("move_file: could not create destination directory: {error}"));
+        }
+    }
+    runtime.checkpoints.capture_before(&runtime.turn_id, &src);
+    if dst.exists() {
+        runtime.checkpoints.capture_before(&runtime.turn_id, &dst);
+        if let Err(error) = fs::remove_dir_all(&dst).or_else(|_| fs::remove_file(&dst)) {
+            return ToolOutcome::error(format!("move_file: could not replace {destination}: {error}"));
+        }
+    }
+    if let Err(error) = fs::rename(&src, &dst) {
+        return ToolOutcome::error(format!("move_file: failed to move {source} → {destination}: {error}"));
+    }
+    let mut outcome = ToolOutcome::ok(format!("Moved {source} → {destination}."));
+    outcome.mutated_paths.push(source.to_string());
+    outcome.mutated_paths.push(destination.to_string());
+    outcome
+}
+
+async fn tool_create_directory(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let raw = match arg_str(args, "path") {
+        Ok(value) => value,
+        Err(error) => return ToolOutcome::error(format!("create_directory: {error}")),
+    };
+    let resolved = resolve_path(raw, &runtime.workspace);
+    if let Err(error) = confined_write(runtime, raw, &resolved) {
+        return ToolOutcome::error(format!("create_directory: {error}"));
+    }
+    if resolved.exists() {
+        if resolved.is_dir() {
+            return ToolOutcome::ok(format!("Directory already exists at {raw}."));
+        }
+        return ToolOutcome::error(format!(
+            "create_directory: path exists but is a file, not a directory: {raw}"
+        ));
+    }
+    let _ = cancel;
+    runtime.checkpoints.capture_before(&runtime.turn_id, &resolved);
+    if let Err(error) = fs::create_dir_all(&resolved) {
+        return ToolOutcome::error(format!("create_directory: could not create {raw}: {error}"));
+    }
+    let mut outcome = ToolOutcome::ok(format!("Created directory {raw}."));
+    outcome.mutated_paths.push(raw.to_string());
+    outcome
+}
+
+// ─────────────────────────── skills / questions / plans ──────────────────
+
+fn tool_load_skill(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let name = match args.get("skill") {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    };
+    if name.is_empty() {
+        return ToolOutcome::error("load_skill: skill name is required.");
+    }
+    let Some(skill) = skills::find(&runtime.skills, &name) else {
+        let mut available: Vec<String> = runtime
+            .skills
+            .iter()
+            .filter(|skill| skill.model_invocable)
+            .map(|skill| skill.name.clone())
+            .collect();
+        available.sort();
+        let list = if available.is_empty() {
+            "(none discovered — add .vibecoder/skills/<name>/SKILL.md)".to_string()
+        } else {
+            available.join(", ")
+        };
+        return ToolOutcome::error(format!(
+            "load_skill: unknown skill '{name}'. Available: {list}"
+        ));
+    };
+    if !skill.model_invocable {
+        return ToolOutcome::error(format!(
+            "load_skill: skill '{}' has disable-model-invocation and is not available to the model.",
+            skill.name
+        ));
+    }
+    ToolOutcome::ok(skills::format_loaded_skill(skill, arg_opt_str(args, "args")))
+}
+
+async fn tool_ask_user(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let question = arg_opt_str(args, "question").unwrap_or("").trim().to_string();
+    if question.is_empty() {
+        return ToolOutcome::error("ask_user requires a non-empty 'question' field");
+    }
+    let options = arg_string_array(args, "options");
+    let answer = runtime
+        .interaction
+        .ask_question(runtime.sink.as_ref(), cancel, &question, options)
+        .await;
+    match answer {
+        None => ToolOutcome::error("ask_user: cancelled before the user answered."),
+        Some(answer) if answer.trim().is_empty() => ToolOutcome::ok(
+            "[ask_user] User dismissed the question without answering. Proceed with best judgment.",
+        ),
+        Some(answer) => ToolOutcome::ok(answer),
+    }
+}
+
+fn tool_create_plan(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let goal = arg_opt_str(args, "goal").unwrap_or("").trim().to_string();
+    let todos = arg_string_array(args, "todos");
+    if goal.is_empty() {
+        return ToolOutcome::error("create_plan: `goal` is required.");
+    }
+    if todos.is_empty() {
+        return ToolOutcome::error("create_plan: provide at least one step in `todos`.");
+    }
+    let plan = Plan {
+        goal,
+        steps: todos
+            .into_iter()
+            .enumerate()
+            .map(|(index, text)| PlanStep {
+                id: index + 1,
+                text,
+                status: PlanStatus::Pending,
+                result: None,
+            })
+            .collect(),
+    };
+    let rendered = plan.render();
+    if let Ok(mut slot) = runtime.plan.lock() {
+        *slot = Some(plan);
+    }
+    ToolOutcome::ok(format!("Created plan.\n{rendered}"))
+}
+
+fn tool_update_todo(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let id = match args.get("id") {
+        Some(Value::String(text)) => text.trim().parse::<usize>().ok(),
+        Some(Value::Number(number)) => number.as_u64().map(|value| value as usize),
+        _ => None,
+    };
+    let Some(id) = id else {
+        return ToolOutcome::error("update_todo: `id` must be a step number.");
+    };
+    let status_raw = arg_opt_str(args, "status").unwrap_or("");
+    let Some(status) = PlanStatus::parse(status_raw) else {
+        return ToolOutcome::error(format!(
+            "update_todo: unknown status '{status_raw}'. Use one of: pending, in_progress, done, failed, skipped."
+        ));
+    };
+    let result_note = arg_opt_str(args, "result").map(str::to_string);
+    let mut slot = match runtime.plan.lock() {
+        Ok(slot) => slot,
+        Err(_) => return ToolOutcome::error("update_todo: could not read the plan state."),
+    };
+    let Some(plan) = slot.as_mut() else {
+        return ToolOutcome::error("update_todo: no plan yet — call create_plan first.");
+    };
+    let Some(step) = plan.steps.iter_mut().find(|step| step.id == id) else {
+        return ToolOutcome::error(format!(
+            "update_todo: no step with id '{id}'. Current plan:\n{}",
+            plan.render()
+        ));
+    };
+    step.status = status;
+    if result_note.is_some() {
+        step.result = result_note;
+    }
+    ToolOutcome::ok(plan.render())
+}
+
+fn tool_revise_plan(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let add = arg_string_array(args, "add");
+    let remove = arg_string_array(args, "remove");
+    let goal = arg_opt_str(args, "goal").map(str::trim).filter(|goal| !goal.is_empty());
+    if add.is_empty() && remove.is_empty() && goal.is_none() {
+        return ToolOutcome::error("revise_plan: nothing to revise — pass `add`, `remove`, or `goal`.");
+    }
+    let mut slot = match runtime.plan.lock() {
+        Ok(slot) => slot,
+        Err(_) => return ToolOutcome::error("revise_plan: could not read the plan state."),
+    };
+    let Some(plan) = slot.as_mut() else {
+        return ToolOutcome::error("revise_plan: no plan yet — call create_plan first.");
+    };
+    if let Some(goal) = goal {
+        plan.goal = goal.to_string();
+    }
+    let remove_ids: HashSet<usize> = remove
+        .iter()
+        .filter_map(|raw| raw.trim().parse::<usize>().ok())
+        .collect();
+    plan.steps.retain(|step| !remove_ids.contains(&step.id));
+    for text in add {
+        plan.steps.push(PlanStep {
+            id: plan.steps.len() + 1,
+            text,
+            status: PlanStatus::Pending,
+            result: None,
+        });
+    }
+    plan.renumber();
+    ToolOutcome::ok(plan.render())
+}
+
+// ─────────────────────────────── dispatcher ──────────────────────────────
+
+pub async fn execute_tool(
+    name: &str,
+    arguments: &str,
+    runtime: &ToolRuntime,
+    cancel: &CancellationToken,
+) -> ToolOutcome {
+    let args: Value = if arguments.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(arguments) {
+            Ok(value) => value,
+            Err(error) => {
+                return ToolOutcome::error(format!(
+                    "Invalid arguments for `{name}`: could not parse JSON ({error})"
+                ))
+            }
+        }
+    };
+    if !args.is_object() {
+        return ToolOutcome::error(format!(
+            "Invalid arguments for `{name}`: expected a JSON object"
+        ));
+    }
+    match name {
+        "read_file" => tool_read_file(runtime, &args),
+        "write_file" => tool_write_file(runtime, &args, cancel).await,
+        "edit_file" => tool_edit_file(runtime, &args, cancel).await,
+        "apply_patch" => tool_apply_patch(runtime, &args, cancel).await,
+        "list_directory" => tool_list_directory(runtime, &args),
+        "grep_code" => tool_grep_code(runtime, &args, cancel).await,
+        "glob_files" => tool_glob_files(runtime, &args),
+        "run_shell" => tool_run_shell(runtime, &args, cancel).await,
+        "git_status" => tool_git_status(runtime).await,
+        "git_diff" => tool_git_diff(runtime, &args).await,
+        "delete_file" => tool_delete_file(runtime, &args, cancel).await,
+        "move_file" => tool_move_file(runtime, &args, cancel).await,
+        "create_directory" => tool_create_directory(runtime, &args, cancel).await,
+        "load_skill" => tool_load_skill(runtime, &args),
+        "ask_user" => tool_ask_user(runtime, &args, cancel).await,
+        "create_plan" => tool_create_plan(runtime, &args),
+        "update_todo" => tool_update_todo(runtime, &args),
+        "revise_plan" => tool_revise_plan(runtime, &args),
+        other => ToolOutcome::error(format!("Unknown tool `{other}`.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_blocks_apply_strict_and_replace_all() {
+        let blocks = parse_edit_blocks(
+            "notes.txt\n<<<<<<< SEARCH\nhello\n=======\nhi\n>>>>>>> REPLACE\n",
+        )
+        .unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].filename.as_deref(), Some("notes.txt"));
+        let (next, failures) = apply_edit_blocks("hello world\n", &blocks, false);
+        assert!(failures.is_empty());
+        assert_eq!(next, "hi world\n");
+        // Ambiguous match is refused unless replace_all is true.
+        let (_, failures) = apply_edit_blocks("hello hello\n", &blocks, false);
+        assert_eq!(failures.len(), 1);
+        let (next, failures) = apply_edit_blocks("hello hello\n", &blocks, true);
+        assert!(failures.is_empty());
+        assert_eq!(next, "hi hi\n");
+    }
+
+    #[test]
+    fn unified_patch_parses_and_applies_context_hunks() {
+        let patch = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n";
+        let files = parse_unified_patch(patch).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].new_path.as_deref(), Some("notes.txt"));
+        let updated = apply_hunks_to_lines("one\ntwo\n", &files[0].hunks).unwrap();
+        assert_eq!(updated, "one\nthree\n");
+        let bad = apply_hunks_to_lines("one\nNOPE\n", &files[0].hunks);
+        assert!(bad.is_err());
+    }
+}

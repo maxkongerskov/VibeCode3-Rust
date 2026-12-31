@@ -1,0 +1,24 @@
+[package]
+name = "vibe-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VibeCode2 workspace store and git worktree operations for the Tauri Rust shell"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+regex.workspace = true
+sha1 = "0.10"
+tokio.workspace = true
+walkdir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+vibe-protocol = { path = "../vibe-protocol" }
+vibe-harness = { path = "../vibe-harness" }
+
+[dev-dependencies]
+tempfile = "3"

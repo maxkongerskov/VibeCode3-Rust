@@ -1,0 +1,1065 @@
+//! VibeCode3's workspace store, ported from `src/modules/projects/store.ts`.
+//!
+//! Files keep the same names and JSON shapes as the Electron main process so
+//! the Tauri build can open an existing store without migration. Writes are
+//! atomic (temp + rename), reads degrade to safe defaults on corruption, and
+//! secrets never enter the renderer snapshot.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use vibe_protocol::{
+    BackendConfig, BackendKind, PermissionRule, UserAttachment,
+};
+
+const STORE_VERSION: u32 = 1;
+const API_KEY_MAX: usize = 4096;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn sha1_hex(text: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn project_id_for(root: &str) -> String {
+    format!("p-{}", &sha1_hex(root)[..12])
+}
+
+pub fn browse_key(root: &str) -> String {
+    format!("p-{}", &sha1_hex(root)[..12])
+}
+
+fn is_valid_id(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else { return false };
+    if !(first.is_ascii_alphanumeric()) || raw.len() > 120 {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+pub fn is_absolute_path(raw: &str) -> bool {
+    raw.starts_with('/') && !raw.contains('\0') && raw.len() <= 1100
+}
+
+fn normalize_absolute(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !is_absolute_path(trimmed) {
+        return None;
+    }
+    let mut normalized = trimmed.to_string();
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    Some(normalized)
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_json(path: &Path, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        path.extension().and_then(|ext| ext.to_str()).unwrap_or("json"),
+        std::process::id()
+    ));
+    fs::write(&tmp, format!("{text}\n")).map_err(|error| error.to_string())?;
+    fs::rename(&tmp, path).map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub root: String,
+    pub git_root: Option<String>,
+    pub branch: Option<String>,
+    pub isolate_by_default: bool,
+    pub created_at: u64,
+    pub last_opened_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRef {
+    pub path: String,
+    pub branch: String,
+    pub base: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessage {
+    pub id: String,
+    pub text: String,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<UserAttachment>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceModes {
+    pub think: String,
+    pub verbose: String,
+    pub permission: String,
+    pub focus: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecord {
+    pub id: String,
+    pub title: String,
+    pub project_id: String,
+    pub project_root: String,
+    pub workdir: String,
+    pub worktree: Option<WorktreeRef>,
+    pub backend: BackendConfig,
+    pub model_id: Option<String>,
+    pub modes: WorkspaceModes,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub preview: String,
+    pub turns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<Vec<QueuedMessage>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationFile {
+    pub version: u32,
+    pub id: String,
+    pub saved_at: u64,
+    pub blocks: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_messages: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub backend: BackendConfig,
+    pub theme: String,
+    pub font_scale: String,
+    pub model_context: HashMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_compatibility: Option<Value>,
+    pub sandbox: bool,
+    pub allow_cloud_providers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experience: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            backend: BackendConfig {
+                kind: BackendKind::Ollama,
+                base_url: None,
+                api_key: None,
+            },
+            theme: "system".into(),
+            font_scale: "default".into(),
+            model_context: HashMap::new(),
+            model_compatibility: None,
+            sandbox: true,
+            allow_cloud_providers: false,
+            experience: None,
+        }
+    }
+}
+
+fn sanitize_backend(value: &Value) -> Option<BackendConfig> {
+    let object = value.as_object()?;
+    if object.contains_key("apiKey") {
+        return None;
+    }
+    let kind: BackendKind = serde_json::from_value(object.get("kind")?.clone()).ok()?;
+    let base_url = match object.get("baseURL") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 400 {
+                return None;
+            }
+            let normalized = vibe_harness::backend::validate_backend_url(trimmed, Some(kind)).ok()?;
+            Some(normalized)
+        }
+        _ => return None,
+    };
+    Some(BackendConfig {
+        kind,
+        base_url,
+        api_key: None,
+    })
+}
+
+fn sanitize_modes(value: &Value) -> Option<WorkspaceModes> {
+    let object = value.as_object()?;
+    let think = object.get("think")?.as_str()?;
+    let verbose = object.get("verbose")?.as_str()?;
+    let permission = object.get("permission")?.as_str()?;
+    let focus = object.get("focus")?.as_bool()?;
+    if !["off", "low", "medium", "high", "max"].contains(&think)
+        || !["quiet", "standard", "verbose"].contains(&verbose)
+        || !["plan", "build", "edit", "yolo", "ask", "approve", "auto", "full"].contains(&permission)
+    {
+        return None;
+    }
+    Some(WorkspaceModes {
+        think: think.to_string(),
+        verbose: verbose.to_string(),
+        permission: permission.to_string(),
+        focus,
+    })
+}
+
+fn sanitize_worktree(value: &Value) -> Option<WorktreeRef> {
+    let object = value.as_object()?;
+    let path = normalize_absolute(object.get("path")?.as_str()?)?;
+    let branch = object.get("branch")?.as_str()?.to_string();
+    let rest = branch.strip_prefix("vibecode2/")?;
+    if rest.is_empty()
+        || rest.len() > 80
+        || !rest
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    let base = object.get("base")?.as_str()?.trim().to_string();
+    if base.is_empty() || base.len() > 200 {
+        return None;
+    }
+    let created_at = object.get("createdAt")?.as_u64()?;
+    Some(WorktreeRef {
+        path,
+        branch,
+        base,
+        created_at,
+    })
+}
+
+fn sanitize_project(value: &Value) -> Option<ProjectRecord> {
+    let object = value.as_object()?;
+    let id = object.get("id")?.as_str()?;
+    if !is_valid_id(id) {
+        return None;
+    }
+    let name = object.get("name")?.as_str()?.trim();
+    if name.is_empty() || name.len() > 200 {
+        return None;
+    }
+    let root = normalize_absolute(object.get("root")?.as_str()?)?;
+    let git_root = match object.get("gitRoot") {
+        Some(Value::Null) | None => None,
+        Some(Value::String(raw)) => Some(normalize_absolute(raw)?),
+        _ => return None,
+    };
+    let branch = match object.get("branch") {
+        Some(Value::Null) | None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 200 {
+                return None;
+            }
+            Some(trimmed.to_string())
+        }
+        _ => return None,
+    };
+    let isolate_by_default = object.get("isolateByDefault")?.as_bool()?;
+    let created_at = object.get("createdAt")?.as_u64()?;
+    let last_opened_at = object.get("lastOpenedAt")?.as_u64()?;
+    Some(ProjectRecord {
+        id: id.to_string(),
+        name: name.to_string(),
+        root,
+        git_root,
+        branch,
+        isolate_by_default,
+        created_at,
+        last_opened_at,
+    })
+}
+
+fn sanitize_session(value: &Value) -> Option<SessionRecord> {
+    let object = value.as_object()?;
+    let id = object.get("id")?.as_str()?;
+    if !is_valid_id(id) {
+        return None;
+    }
+    let title = object.get("title")?.as_str()?.trim();
+    if title.is_empty() || title.len() > 200 {
+        return None;
+    }
+    let project_id = object.get("projectId")?.as_str()?;
+    if project_id != "unbound" && !is_valid_id(project_id) {
+        return None;
+    }
+    let project_root = normalize_absolute(object.get("projectRoot")?.as_str()?)?;
+    let workdir = normalize_absolute(object.get("workdir")?.as_str()?)?;
+    let worktree = match object.get("worktree") {
+        Some(Value::Null) | None => None,
+        Some(value) => Some(sanitize_worktree(value)?),
+    };
+    let backend = sanitize_backend(object.get("backend")?)?;
+    let model_id = match object.get("modelId") {
+        Some(Value::Null) | None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 300 {
+                return None;
+            }
+            Some(trimmed.to_string())
+        }
+        _ => return None,
+    };
+    let modes = sanitize_modes(object.get("modes")?)?;
+    let created_at = object.get("createdAt")?.as_u64()?;
+    let updated_at = object.get("updatedAt")?.as_u64()?;
+    let preview = object.get("preview")?.as_str()?;
+    if preview.len() > 400 {
+        return None;
+    }
+    let turns = object.get("turns")?.as_i64()?;
+    if !(0..=1_000_000).contains(&turns) {
+        return None;
+    }
+    let pinned = match object.get("pinned") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        _ => return None,
+    };
+    let queued = match object.get("queued") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            if items.len() > 50 {
+                return None;
+            }
+            let mut out = Vec::new();
+            for item in items {
+                let queued_item: QueuedMessage = serde_json::from_value(item.clone()).ok()?;
+                if queued_item.id.trim().is_empty()
+                    || queued_item.text.trim().is_empty()
+                    || queued_item.text.len() > 64_000
+                {
+                    return None;
+                }
+                out.push(queued_item);
+            }
+            Some(out)
+        }
+        _ => return None,
+    };
+    Some(SessionRecord {
+        id: id.to_string(),
+        title: title.to_string(),
+        project_id: project_id.to_string(),
+        project_root,
+        workdir,
+        worktree,
+        backend,
+        model_id,
+        modes,
+        created_at,
+        updated_at,
+        preview: preview.to_string(),
+        turns,
+        pinned,
+        queued,
+    })
+}
+
+fn sanitize_settings(value: &Value) -> Option<AppSettings> {
+    let object = value.as_object()?;
+    let backend = sanitize_backend(object.get("backend")?)?;
+    let theme = object.get("theme")?.as_str()?;
+    if !["system", "light", "dark"].contains(&theme) {
+        return None;
+    }
+    let font_scale = match object.get("fontScale") {
+        None | Some(Value::Null) => "default".to_string(),
+        Some(Value::String(raw)) if ["small", "default", "large"].contains(&raw.as_str()) => raw.clone(),
+        _ => return None,
+    };
+    let mut model_context = HashMap::new();
+    match object.get("modelContext") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            if map.len() > 200 {
+                return None;
+            }
+            for (key, value) in map {
+                let Some(number) = value.as_i64() else { return None };
+                if key.is_empty() || key.len() > 300 || !(1024..=100_000_000).contains(&number) {
+                    return None;
+                }
+                model_context.insert(key.clone(), number);
+            }
+        }
+        _ => return None,
+    }
+    let model_compatibility = match object.get("modelCompatibility") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) if map.len() <= 200 => Some(Value::Object(map.clone())),
+        _ => return None,
+    };
+    let sandbox = match object.get("sandbox") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        _ => return None,
+    };
+    let allow_cloud_providers = match object.get("allowCloudProviders") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return None,
+    };
+    let experience = match object.get("experience") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if raw == "developer" => Some("developer".to_string()),
+        Some(Value::String(raw)) if raw == "assistant" => None,
+        _ => return None,
+    };
+    Some(AppSettings {
+        backend,
+        theme: theme.to_string(),
+        font_scale,
+        model_context,
+        model_compatibility,
+        sandbox,
+        allow_cloud_providers,
+        experience,
+    })
+}
+
+fn sanitize_conversation(value: &Value, id: &str) -> Option<ConversationFile> {
+    let object = value.as_object()?;
+    if object.get("id")?.as_str()? != id {
+        return None;
+    }
+    let version = object.get("version")?.as_u64()?;
+    if version != 1 {
+        return None;
+    }
+    let saved_at = object.get("savedAt")?.as_u64()?;
+    let blocks = object.get("blocks")?.as_array()?;
+    if blocks.len() > 20_000
+        || blocks
+            .iter()
+            .any(|block| !block.is_object() || block.get("kind").and_then(Value::as_str).is_none())
+    {
+        return None;
+    }
+    let engine_messages = match object.get("engineMessages") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.len() <= 25_000_000 => Some(text.clone()),
+        _ => return None,
+    };
+    Some(ConversationFile {
+        version: 1,
+        id: id.to_string(),
+        saved_at,
+        blocks: blocks.clone(),
+        engine_messages,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceStore {
+    dir: PathBuf,
+}
+
+impl WorkspaceStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::create_dir_all(dir.join("conversations"));
+        let _ = fs::create_dir_all(dir.join("scratch"));
+        Self { dir }
+    }
+
+    pub fn store_path(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn worktrees_root(&self) -> PathBuf {
+        self.dir.join("worktrees")
+    }
+
+    pub fn projects_file(&self) -> PathBuf {
+        self.dir.join("projects.json")
+    }
+    pub fn sessions_file(&self) -> PathBuf {
+        self.dir.join("sessions.json")
+    }
+    pub fn modes_file(&self) -> PathBuf {
+        self.dir.join("modes.json")
+    }
+    pub fn settings_file(&self) -> PathBuf {
+        self.dir.join("settings.json")
+    }
+    pub fn permissions_file(&self) -> PathBuf {
+        self.dir.join("permissions.json")
+    }
+    pub fn blocked_file(&self) -> PathBuf {
+        self.dir.join("blocked.json")
+    }
+    pub fn engine_file(&self) -> PathBuf {
+        self.dir.join("engine.json")
+    }
+    pub fn automations_file(&self) -> PathBuf {
+        self.dir.join("automations.json")
+    }
+    pub fn api_keys_file(&self) -> PathBuf {
+        self.dir.join("api-keys.json")
+    }
+
+    pub fn read_projects(&self) -> Vec<ProjectRecord> {
+        let Some(file) = read_json(&self.projects_file()) else {
+            return Vec::new();
+        };
+        let Some(items) = file.get("projects").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for item in items {
+            if let Some(record) = sanitize_project(item) {
+                if seen.insert(record.id.clone()) {
+                    out.push(record);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn write_projects(&self, projects: &[ProjectRecord]) -> Result<(), String> {
+        write_json(
+            &self.projects_file(),
+            &json!({"version": STORE_VERSION, "projects": projects}),
+        )
+    }
+
+    pub fn read_sessions(&self) -> Vec<SessionRecord> {
+        let Some(file) = read_json(&self.sessions_file()) else {
+            return Vec::new();
+        };
+        let Some(items) = file.get("sessions").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for item in items {
+            if let Some(record) = sanitize_session(item) {
+                if seen.insert(record.id.clone()) {
+                    out.push(record);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn write_sessions(&self, sessions: &[SessionRecord]) -> Result<(), String> {
+        write_json(
+            &self.sessions_file(),
+            &json!({"version": STORE_VERSION, "sessions": sessions}),
+        )
+    }
+
+    pub fn read_modes(&self) -> BTreeMap<String, String> {
+        let Some(file) = read_json(&self.modes_file()) else {
+            return BTreeMap::new();
+        };
+        let Some(map) = file.get("modes").and_then(Value::as_object) else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for (root, value) in map {
+            let Some(root) = normalize_absolute(root) else { continue };
+            let Some(raw) = value.as_str().filter(|raw| raw.len() <= 2000) else { continue };
+            out.insert(root, raw.to_string());
+        }
+        out
+    }
+
+    pub fn write_modes(&self, modes: &BTreeMap<String, String>) -> Result<(), String> {
+        write_json(&self.modes_file(), &json!({"version": STORE_VERSION, "modes": modes}))
+    }
+
+    pub fn read_settings(&self) -> AppSettings {
+        read_json(&self.settings_file())
+            .and_then(|file| file.get("settings").cloned())
+            .and_then(|settings| sanitize_settings(&settings))
+            .unwrap_or_default()
+    }
+
+    pub fn write_settings(&self, settings: &AppSettings) -> Result<(), String> {
+        let value = serde_json::to_value(settings).map_err(|error| error.to_string())?;
+        write_json(&self.settings_file(), &json!({"version": STORE_VERSION, "settings": value}))
+    }
+
+    pub fn read_conversation(&self, id: &str) -> Option<ConversationFile> {
+        let safe = is_valid_id(id).then_some(id)?;
+        let value = read_json(&self.dir.join("conversations").join(format!("{safe}.json")))?;
+        sanitize_conversation(&value, safe)
+    }
+
+    pub fn write_conversation(&self, conversation: &ConversationFile) -> Result<(), String> {
+        if !is_valid_id(&conversation.id) {
+            return Err("invalid conversation id".into());
+        }
+        let path = self
+            .dir
+            .join("conversations")
+            .join(format!("{}.json", conversation.id));
+        let value = serde_json::to_value(conversation).map_err(|error| error.to_string())?;
+        write_json(&path, &value)
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> bool {
+        if !is_valid_id(id) {
+            return false;
+        }
+        let _ = fs::remove_file(self.dir.join("conversations").join(format!("{id}.json")));
+        // Recovery journals live beside the store under recovery-<sha256(sessionId)>.
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(id.as_bytes());
+        let key = hex::encode(hasher.finalize());
+        let _ = fs::remove_dir_all(self.dir.join(format!("recovery-{key}")));
+        true
+    }
+
+    pub fn copy_conversation(&self, from_id: &str, to_id: &str) -> bool {
+        if from_id == to_id {
+            return false;
+        }
+        let Some(source) = self.read_conversation(from_id) else {
+            return false;
+        };
+        let copy = ConversationFile {
+            id: to_id.to_string(),
+            saved_at: now_ms(),
+            ..source
+        };
+        self.write_conversation(&copy).is_ok()
+    }
+
+    pub fn read_permission_rules(&self) -> BTreeMap<String, Vec<PermissionRule>> {
+        let mut out = BTreeMap::new();
+        let Some(file) = read_json(&self.permissions_file()) else {
+            return out;
+        };
+        let Some(projects) = file.get("projects").and_then(Value::as_object) else {
+            return out;
+        };
+        for (root, value) in projects {
+            let Some(root) = normalize_absolute(root) else { continue };
+            let Ok(rules) = serde_json::from_value::<Vec<PermissionRule>>(value.clone()) else {
+                continue;
+            };
+            out.insert(root, rules);
+        }
+        out
+    }
+
+    pub fn write_permission_rules(
+        &self,
+        projects: &BTreeMap<String, Vec<PermissionRule>>,
+    ) -> Result<(), String> {
+        write_json(
+            &self.permissions_file(),
+            &json!({"version": STORE_VERSION, "projects": projects}),
+        )
+    }
+
+    pub fn set_permission_rules(&self, root: &str, rules: &[PermissionRule]) -> bool {
+        let Some(root) = normalize_absolute(root) else {
+            return false;
+        };
+        let mut map = self.read_permission_rules();
+        if rules.is_empty() {
+            map.remove(&root);
+        } else {
+            map.insert(root, rules.to_vec());
+        }
+        self.write_permission_rules(&map).is_ok()
+    }
+
+    pub fn read_engine_settings(&self) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        let Some(file) = read_json(&self.engine_file()) else {
+            return out;
+        };
+        let Some(projects) = file.get("projects").and_then(Value::as_object) else {
+            return out;
+        };
+        for (root, value) in projects {
+            let Some(root) = normalize_absolute(root) else { continue };
+            if value.is_object() {
+                out.insert(root, value.clone());
+            }
+        }
+        out
+    }
+
+    pub fn write_engine_settings(&self, projects: &BTreeMap<String, Value>) -> Result<(), String> {
+        write_json(
+            &self.engine_file(),
+            &json!({"version": STORE_VERSION, "projects": projects}),
+        )
+    }
+
+    pub fn set_engine_settings(&self, root: &str, settings: &Value) -> bool {
+        let Some(root) = normalize_absolute(root) else {
+            return false;
+        };
+        let mut map = self.read_engine_settings();
+        map.insert(root, settings.clone());
+        self.write_engine_settings(&map).is_ok()
+    }
+
+    pub fn read_blocked(&self) -> Vec<Value> {
+        read_json(&self.blocked_file())
+            .and_then(|file| file.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(Value::is_object)
+            .take(200)
+            .collect()
+    }
+
+    pub fn write_blocked(&self, entries: &[Value]) -> Result<(), String> {
+        write_json(
+            &self.blocked_file(),
+            &json!({"version": STORE_VERSION, "entries": entries}),
+        )
+    }
+
+    pub fn record_blocked(&self, entry: &Value) -> bool {
+        if !entry.is_object() {
+            return false;
+        }
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.trim().is_empty() {
+            return false;
+        }
+        let mut next: Vec<Value> = self
+            .read_blocked()
+            .into_iter()
+            .filter(|existing| existing.get("id").and_then(Value::as_str) != Some(id))
+            .collect();
+        next.insert(0, entry.clone());
+        next.truncate(200);
+        self.write_blocked(&next).is_ok()
+    }
+
+    pub fn clear_blocked(&self) -> bool {
+        self.write_blocked(&[]).is_ok()
+    }
+
+    pub fn browse_log_path(&self, root: &str) -> PathBuf {
+        self.dir.join("browse").join(format!("{}.json", browse_key(root)))
+    }
+
+    pub fn read_browse(&self, root: &str) -> Vec<Value> {
+        read_json(&self.browse_log_path(root))
+            .and_then(|file| file.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(Value::is_object)
+            .take(500)
+            .collect()
+    }
+
+    pub fn write_browse(&self, root: &str, entries: &[Value]) -> Result<(), String> {
+        write_json(
+            &self.browse_log_path(root),
+            &json!({"version": STORE_VERSION, "entries": entries}),
+        )
+    }
+
+    pub fn record_browse(&self, entry: &Value) -> bool {
+        let Some(root) = entry.get("projectRoot").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(root) = normalize_absolute(root) else {
+            return false;
+        };
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.trim().is_empty() {
+            return false;
+        }
+        let mut next: Vec<Value> = self
+            .read_browse(&root)
+            .into_iter()
+            .filter(|existing| existing.get("id").and_then(Value::as_str) != Some(id))
+            .collect();
+        next.insert(0, entry.clone());
+        next.truncate(500);
+        self.write_browse(&root, &next).is_ok()
+    }
+
+    pub fn clear_browse(&self, root: &str) -> bool {
+        let Some(root) = normalize_absolute(root) else {
+            return false;
+        };
+        self.write_browse(&root, &[]).is_ok()
+    }
+
+    pub fn remove_project_data(&self, root: &str) {
+        let mut rules = self.read_permission_rules();
+        if rules.remove(root).is_some() {
+            let _ = self.write_permission_rules(&rules);
+        }
+        let mut engine = self.read_engine_settings();
+        if engine.remove(root).is_some() {
+            let _ = self.write_engine_settings(&engine);
+        }
+        let mut modes = self.read_modes();
+        if modes.remove(root).is_some() {
+            let _ = self.write_modes(&modes);
+        }
+        let _ = fs::remove_file(self.browse_log_path(root));
+    }
+
+    pub fn read_automations(&self) -> Vec<Value> {
+        read_json(&self.automations_file())
+            .and_then(|file| file.get("automations").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn write_automations(&self, automations: &[Value]) -> Result<(), String> {
+        write_json(
+            &self.automations_file(),
+            &json!({"version": STORE_VERSION, "automations": automations}),
+        )
+    }
+
+    pub fn read_api_keys(&self) -> HashMap<BackendKind, String> {
+        let mut out = HashMap::new();
+        let Some(Value::Object(map)) = read_json(&self.api_keys_file()) else {
+            return out;
+        };
+        for (key, value) in map {
+            let Ok(kind) = serde_json::from_value::<BackendKind>(Value::String(key)) else {
+                continue;
+            };
+            let Some(raw) = value.as_str() else { continue };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > API_KEY_MAX {
+                continue;
+            }
+            out.insert(kind, trimmed.to_string());
+        }
+        out
+    }
+
+    pub fn api_key_kinds(&self) -> Vec<BackendKind> {
+        self.read_api_keys().into_keys().collect()
+    }
+
+    pub fn api_key(&self, kind: BackendKind) -> Option<String> {
+        self.read_api_keys().get(&kind).cloned()
+    }
+
+    pub fn set_api_key(&self, kind: BackendKind, key: Option<&str>) -> bool {
+        let mut keys = self.read_api_keys();
+        match key {
+            None => {
+                keys.remove(&kind);
+            }
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.len() > API_KEY_MAX {
+                    return false;
+                }
+                keys.insert(kind, trimmed.to_string());
+            }
+        }
+        let map: BTreeMap<String, String> = keys
+            .into_iter()
+            .filter_map(|(kind, value)| serde_json::to_value(kind).ok()?.as_str().map(|key| (key.to_string(), value)))
+            .collect();
+        let value = serde_json::to_value(map).unwrap_or_else(|_| json!({}));
+        if write_json(&self.api_keys_file(), &value).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.api_keys_file(), fs::Permissions::from_mode(0o600));
+        }
+        true
+    }
+
+    pub fn load(&self) -> Value {
+        let projects = self.read_projects();
+        let mut browse = serde_json::Map::new();
+        let mut browse_log_path = serde_json::Map::new();
+        for project in &projects {
+            browse.insert(
+                project.root.clone(),
+                serde_json::to_value(self.read_browse(&project.root)).unwrap_or_else(|_| json!([])),
+            );
+            browse_log_path.insert(
+                project.root.clone(),
+                Value::String(self.browse_log_path(&project.root).to_string_lossy().to_string()),
+            );
+        }
+        let permission_rules = self.read_permission_rules();
+        let permission_value: Value = permission_rules
+            .iter()
+            .map(|(root, rules)| (root.clone(), serde_json::to_value(rules).unwrap_or_else(|_| json!([]))))
+            .collect::<serde_json::Map<String, Value>>()
+            .into();
+        let engine_settings = self.read_engine_settings();
+        let engine_value: Value = engine_settings
+            .into_iter()
+            .collect::<serde_json::Map<String, Value>>()
+            .into();
+        json!({
+            "ok": true,
+            "storePath": self.dir.to_string_lossy(),
+            "projects": projects,
+            "sessions": self.read_sessions(),
+            "modes": self.read_modes(),
+            "settings": self.read_settings(),
+            "permissionRules": permission_value,
+            "blocked": self.read_blocked(),
+            "engineSettings": engine_value,
+            "browse": Value::Object(browse),
+            "browseLogPath": Value::Object(browse_log_path),
+        })
+    }
+}
+
+pub fn parse_project_record(value: &Value) -> Option<ProjectRecord> {
+    sanitize_project(value)
+}
+
+pub fn parse_session_record(value: &Value) -> Option<SessionRecord> {
+    sanitize_session(value)
+}
+
+pub fn parse_settings(value: &Value) -> Option<AppSettings> {
+    sanitize_settings(value)
+}
+
+pub fn parse_conversation(value: &Value, id: &str) -> Option<ConversationFile> {
+    sanitize_conversation(value, id)
+}
+
+/// Minimal export filename helper matching the TS slug rule.
+pub fn export_file_name(title: &str) -> String {
+    let slug: String = title
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let clip: String = slug.chars().take(60).collect();
+    format!("{}.md", if clip.is_empty() { "session".to_string() } else { clip })
+}
+
+pub fn default_attachment_placeholder(_attachments: &[UserAttachment]) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_round_trips_projects_sessions_and_conversations() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let root = temp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let project = ProjectRecord {
+            id: project_id_for(&root_str),
+            name: "project".into(),
+            root: root_str.clone(),
+            git_root: None,
+            branch: None,
+            isolate_by_default: false,
+            created_at: 1,
+            last_opened_at: 2,
+        };
+        store.write_projects(&[project.clone()]).unwrap();
+        assert_eq!(store.read_projects(), vec![project]);
+
+        let session = SessionRecord {
+            id: "s-1".into(),
+            title: "Chat".into(),
+            project_id: "unbound".into(),
+            project_root: root_str.clone(),
+            workdir: root_str.clone(),
+            worktree: None,
+            backend: BackendConfig { kind: BackendKind::Ollama, base_url: None, api_key: None },
+            model_id: Some("m".into()),
+            modes: WorkspaceModes { think: "medium".into(), verbose: "standard".into(), permission: "approve".into(), focus: false },
+            created_at: 1,
+            updated_at: 2,
+            preview: "hello".into(),
+            turns: 1,
+            pinned: None,
+            queued: None,
+        };
+        store.write_sessions(&[session.clone()]).unwrap();
+        assert_eq!(store.read_sessions(), vec![session]);
+
+        let conversation = ConversationFile {
+            version: 1,
+            id: "s-1".into(),
+            saved_at: 2,
+            blocks: vec![json!({"kind": "user", "content": "hi"})],
+            engine_messages: Some("[]".into()),
+        };
+        store.write_conversation(&conversation).unwrap();
+        assert_eq!(store.read_conversation("s-1"), Some(conversation));
+    }
+
+    #[test]
+    fn settings_default_and_cloud_keys_never_enter_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        assert_eq!(store.read_settings(), AppSettings::default());
+        let raw = json!({"version": 1, "settings": {"backend": {"kind": "ollama", "apiKey": "secret"}, "theme": "dark"}});
+        write_json(&store.settings_file(), &raw).unwrap();
+        assert_eq!(store.read_settings(), AppSettings::default());
+        assert!(store.set_api_key(BackendKind::Openai, Some("sk-test")));
+        assert_eq!(store.api_key(BackendKind::Openai).as_deref(), Some("sk-test"));
+        let loaded = store.load();
+        assert!(loaded.get("apiKeys").is_none());
+    }
+}

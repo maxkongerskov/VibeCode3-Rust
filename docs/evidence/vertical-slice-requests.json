@@ -1,0 +1,27 @@
+{
+  "note": "Raw mock-provider request summary captured from the real packaged VibeCode3.app (Tauri) during the vertical-slice turn on 2026-12-31.",
+  "requests": [
+    {
+      "path": "/v1/chat/completions",
+      "model": "mock-model",
+      "messageCount": 2,
+      "toolCount": 18,
+      "roles": [
+        "system",
+        "user"
+      ]
+    },
+    {
+      "path": "/v1/chat/completions",
+      "model": "mock-model",
+      "messageCount": 4,
+      "toolCount": 18,
+      "roles": [
+        "system",
+        "user",
+        "assistant",
+        "tool"
+      ]
+    }
+  ]
+}
