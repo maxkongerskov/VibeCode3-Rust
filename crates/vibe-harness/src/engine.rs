@@ -187,6 +187,17 @@ pub struct HarnessSession {
     client: reqwest::Client,
     interaction: Arc<InteractionDesk>,
     hooks: Arc<crate::hooks::HookDispatcher>,
+    /// MCP OAuth coordinator for this session's HTTP/SSE servers. The
+    /// Tauri shell drives the (browser-less) flow through
+    /// [`HarnessSession::mcp_oauth`] — status via `is_authenticated`,
+    /// the interactive flow via `begin_authorization` /
+    /// `complete_authorization`. Shell UI integration itself is out of
+    /// scope here.
+    mcp_oauth: Arc<crate::mcp_oauth::McpOAuthCoordinator>,
+    /// Cross-turn MCP pool holder (Swift `MCPSessionHolder`): consecutive
+    /// turns reuse the connected pool instead of re-spawning stdio
+    /// servers and re-running tools/list on every send.
+    mcp_holder: Arc<crate::mcp_oauth::McpSessionHolder>,
     state: Mutex<SessionState>,
 }
 
@@ -373,6 +384,16 @@ impl HarnessSession {
         let jobs = Arc::new(crate::jobs::BackgroundJobs::new());
         jobs.set_wake_sink(Arc::clone(&options.sink));
 
+        // MCP OAuth coordinator + cross-turn pool holder. Token store
+        // lives under the session store dir (the harness adaptation of
+        // Swift's ~/.vibecoder path — see mcp_oauth's module docs).
+        let mcp_oauth = Arc::new(crate::mcp_oauth::McpOAuthCoordinator::new(
+            crate::mcp_oauth::McpTokenStore::default_path(&options.store_dir),
+        ));
+        let mcp_holder = Arc::new(crate::mcp_oauth::McpSessionHolder::new(Some(Arc::clone(
+            &mcp_oauth,
+        ))));
+
         Ok(Arc::new(Self {
             id: session_id,
             jobs,
@@ -385,6 +406,8 @@ impl HarnessSession {
             client: options.client.unwrap_or_else(http_client),
             interaction: Arc::new(InteractionDesk::new()),
             hooks,
+            mcp_oauth,
+            mcp_holder,
             state: Mutex::new(state),
         }))
     }
@@ -1039,6 +1062,30 @@ impl HarnessSession {
             state.resumable_turn_id = None;
         }
         self.interaction.cancel_all();
+        // Session-scoped MCP pool teardown (Swift MCPSessionHolder.release
+        // on app quit). Async release when a runtime is running; without
+        // one, dropping the holder at session drop tears the pool down
+        // via `Drop` (stdio children die by kill_on-drop).
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let holder = Arc::clone(&self.mcp_holder);
+            handle.spawn(async move {
+                holder.release().await;
+            });
+        }
+    }
+
+    /// This session's MCP OAuth coordinator — the status/begin/complete
+    /// hooks for the Tauri shell (the shell opens the authorize URL; the
+    /// harness never opens a user agent). The token store lives at
+    /// `<store_dir>/engine/mcp_credentials.json`.
+    pub fn mcp_oauth(&self) -> &Arc<crate::mcp_oauth::McpOAuthCoordinator> {
+        &self.mcp_oauth
+    }
+
+    /// The cross-turn MCP pool holder (Swift `MCPSessionHolder.shared`,
+    /// scoped per session here).
+    pub fn mcp_session_holder(&self) -> &Arc<crate::mcp_oauth::McpSessionHolder> {
+        &self.mcp_holder
     }
 
     pub fn history_json(&self) -> Option<String> {
@@ -1122,15 +1169,18 @@ impl HarnessSession {
             next
         };
 
-        // Connect user-configured MCP servers for this turn (Swift's
-        // AgentLoop acquires an MCPServerPool at turn start). The pool
-        // drops — killing stdio children — when the turn ends.
+        // Connect user-configured MCP servers for this turn via the
+        // session holder (Swift AgentLoop acquires an MCPServerPool from
+        // MCPSessionHolder at turn start). The pool is session-shared:
+        // consecutive turns with the same config reuse it instead of
+        // re-spawning stdio servers and re-running tools/list, and it is
+        // NOT torn down at turn end (`mcpPoolIsSessionShared` in Swift) —
+        // release happens on session close / config change (the holder
+        // reconnects when the fingerprint changes).
         let mcp_pool = if snapshot.mcp_servers.is_empty() {
             None
         } else {
-            Some(Arc::new(
-                crate::mcp::McpPool::connect(snapshot.mcp_servers.clone()).await,
-            ))
+            self.mcp_holder.acquire(snapshot.mcp_servers.clone()).await.0
         };
 
         let runtime = ToolRuntime {

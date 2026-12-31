@@ -12,6 +12,10 @@
 //! | [`McpHttpClient`]             | `MCPHttpClient.swift` (Streamable HTTP) |
 //! | [`McpSseClient`]              | `MCPSSEClient.swift` (legacy GET /sse)   |
 //! | [`McpPool`]                   | `MCPServerPool.swift`                    |
+//! | OAuth (PKCE, token store,     | `MCPPKCE.swift`, `MCPOAuthCoordinator`  |
+//! | callback server, coordinator, | `.swift`, `MCPCallbackServer.swift`,    |
+//! | session holder) in             | `MCPTokenStore.swift`,                   |
+//! | [`crate::mcp_oauth`]          | `MCPSessionHolder.swift`                 |
 //! | [`trim_output`] /            | `OutputBudget.swift` (`MCPOutputBudget`) |
 //! | [`bound_tool_result`]         | via `MCPProxy.swift`                    |
 //!
@@ -30,13 +34,16 @@
 //!   `VIBECODE2_MCP_MAX_OUTPUT_BYTES` env var clamped to `[64, 1 000 000]`
 //!   (`MCPOutputBudget.defaultMaxBytes` / `MCPOutputBudget.limit`).
 //!
+//! The HTTP/SSE clients carry the Swift OAuth hooks
+//! (`setOAuthTokenProvider` / `setOAuthOnUnauthorized`): when a server has
+//! an OAuth config, requests carry a provider-resolved bearer token, and a
+//! **401 triggers exactly one** invalidate-refresh-retry before the error
+//! surfaces (`MCPHttpClient.request`, `MCPSSEClient.postJSON`).
+//!
 //! Deliberately absent (Swift-side extras that are out of scope for this
-//! port, and therefore not stubbed): `MCPOAuthCoordinator` (OAuth token
-//! provider + 401-refresh retry), `MCPCallbackServer`, the token store,
-//! `MCPSessionHolder` cross-turn reuse, and the Xcode `mcpbridge` bridge.
-//! The HTTP clients therefore have no OAuth provider hooks and never retry
-//! on 401 — a 401 surfaces as `McpError::HttpStatus(401, ..)` exactly like
-//! the Swift client does when no OAuth provider is configured.
+//! port, and therefore not stubbed): the Xcode `mcpbridge` bridge. The
+//! OAuth flow itself is ported in [`crate::mcp_oauth`] — see that module's
+//! docs for the browser-less begin/complete split and the other deviations.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +57,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
 use tokio::time::Duration;
 
+use crate::mcp_oauth::{
+    McpOAuthConfig, McpOAuthCoordinator, McpOAuthOnUnauthorized, McpOAuthTokenProvider,
+};
 use crate::tools::ToolSchema;
 
 // ───────────────────────────── constants ─────────────────────────────
@@ -222,6 +232,14 @@ pub struct McpServerConfig {
         skip_serializing_if = "HashMap::is_empty"
     )]
     pub tool_timeouts: HashMap<String, f64>,
+    /// Optional OAuth configuration for this server (Swift
+    /// `MCPServerConfig.oauth`). Only meaningful for HTTP/SSE servers —
+    /// stdio servers don't make HTTP requests and have no use for OAuth.
+    /// When present, the pool wires the HTTP/SSE client with the
+    /// coordinator's token provider + 401 handler (see
+    /// `MCPServerPool.connectHTTP` / `connectSSE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuthConfig>,
 }
 
 fn default_startup_timeout() -> f64 {
@@ -247,6 +265,7 @@ impl From<vibe_protocol::MCPServerSpec> for McpServerConfig {
             startup_timeout: DEFAULT_STARTUP_TIMEOUT_SECS,
             tool_timeout: DEFAULT_TOOL_TIMEOUT_SECS,
             tool_timeouts: HashMap::new(),
+            oauth: None,
         }
     }
 }
@@ -1251,6 +1270,15 @@ pub struct McpHttpClient {
     config: McpServerConfig,
     http: reqwest::Client,
     inner: Arc<Mutex<HttpInner>>,
+    /// OAuth token provider (Swift `oauthTokenProvider`): returns a fresh
+    /// (possibly just-refreshed) access token per request; `None` means
+    /// no credentials are available and the request goes out without an
+    /// `Authorization` header.
+    oauth_token_provider: Option<McpOAuthTokenProvider>,
+    /// Called once on HTTP 401 before the single retry so the coordinator
+    /// can mark the access token expired and attempt a refresh
+    /// (Swift `oauthOnUnauthorized`).
+    oauth_on_unauthorized: Option<McpOAuthOnUnauthorized>,
 }
 
 impl McpHttpClient {
@@ -1262,7 +1290,22 @@ impl McpHttpClient {
                 next_id: 1,
                 ..HttpInner::default()
             })),
+            oauth_token_provider: None,
+            oauth_on_unauthorized: None,
         }
+    }
+
+    /// Set the OAuth token provider (Swift `setOAuthTokenProvider`). The
+    /// provider wins over the static `bearerTokenEnvVar` path because it
+    /// can refresh; set before `connect`.
+    pub fn set_oauth_token_provider(&mut self, provider: McpOAuthTokenProvider) {
+        self.oauth_token_provider = Some(provider);
+    }
+
+    /// Install the 401 handler (Swift `setOAuthOnUnauthorized`) —
+    /// invalidate + refresh before the single retry.
+    pub fn set_oauth_on_unauthorized(&mut self, handler: McpOAuthOnUnauthorized) {
+        self.oauth_on_unauthorized = Some(handler);
     }
 
     /// Establish the MCP session via `initialize` + the
@@ -1304,9 +1347,11 @@ impl McpHttpClient {
     }
 
     /// Sends a JSON-RPC request and awaits its response (Swift `request`).
-    /// The Swift OAuth 401-refresh retry is out of scope; a 401 surfaces
-    /// as `McpError::HttpStatus(401, ..)` like the Swift client without a
-    /// token provider.
+    ///
+    /// On 401 Unauthorized with an OAuth provider configured, the client
+    /// calls the 401 handler once (invalidate → refresh) and retries the
+    /// request exactly once (Swift's 401 → refresh → retry pattern). If
+    /// the retry also fails, the *first* attempt's error surfaces.
     pub async fn request(
         &self,
         method: &str,
@@ -1321,12 +1366,31 @@ impl McpHttpClient {
             .clone()
             .ok_or_else(|| McpError::ConnectionFailed("Not connected".into()))?;
 
+        // First attempt.
         let result = self
             .send_one_request(&url, method, &params, timeout)
             .await?;
         if let Some(payload) = result.payload {
             return Ok(payload);
         }
+
+        // If we got a 401 and have an OAuth provider, invalidate the access
+        // token so the provider re-enters ensureAuthenticated → tryRefresh,
+        // then retry once. A bare retry would re-send the same still-"valid"
+        // token.
+        if result.status == Some(401) && self.oauth_token_provider.is_some() {
+            if let Some(handler) = self.oauth_on_unauthorized.clone() {
+                handler().await;
+            }
+            let retry = self
+                .send_one_request(&url, method, &params, timeout)
+                .await?;
+            if let Some(payload) = retry.payload {
+                return Ok(payload);
+            }
+        }
+
+        // Non-401 error, or 401 without OAuth, or failed retry — surface it.
         if let Some(status) = result.status {
             if !(200..=299).contains(&status) {
                 return Err(McpError::HttpStatus(
@@ -1376,7 +1440,7 @@ impl McpHttpClient {
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .body(body);
-        request = self.apply_headers(request);
+        request = self.apply_headers(request).await;
 
         let response = self.send_with_backoff(request).await?;
         let status = response.status().as_u16();
@@ -1453,17 +1517,22 @@ impl McpHttpClient {
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .body(body);
-        request = self.apply_headers(request);
+        request = self.apply_headers(request).await;
         // Fire-and-forget: neither transport errors nor the response body
         // surface, matching Swift's `try?` discard.
         let _ = request.send().await;
         Ok(())
     }
 
-    /// Applies session id + configured headers + bearer token. A
-    /// user-configured `Authorization` header never overrides the
-    /// bearer-token path (Swift `applyHeaders`, matching Grok Build).
-    fn apply_headers(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    /// Applies session id + configured headers + bearer token
+    /// (Swift `applyHeaders`). Token resolution order:
+    ///   1. OAuth token provider (if set) — the coordinator handles
+    ///      proactive refresh;
+    ///   2. `bearerTokenEnvVar` (legacy static env-var path).
+    ///
+    /// The OAuth provider wins because it can refresh; a user-configured
+    /// `Authorization` header never overrides either (Grok Build parity).
+    async fn apply_headers(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(session_id) = self
             .inner
             .lock()
@@ -1481,6 +1550,13 @@ impl McpHttpClient {
                     continue;
                 }
                 request = request.header(key, value);
+            }
+        }
+        if let Some(provider) = self.oauth_token_provider.clone() {
+            if let Some(token) = provider().await {
+                if !token.is_empty() {
+                    return request.header("Authorization", format!("Bearer {token}"));
+                }
             }
         }
         if let Some(env_var) = self.config.bearer_token_env_var.as_ref() {
@@ -1551,6 +1627,15 @@ fn parse_response_body(
 
 // ───────────────────────────── legacy SSE client ─────────────────────────────
 
+/// OAuth hooks carried by the legacy SSE transport (Swift
+/// `MCPSSEClient.oauthTokenProvider` / `oauthOnUnauthorized`), threaded
+/// into the GET stream and every POST.
+#[derive(Clone, Default)]
+struct SseAuth {
+    token_provider: Option<McpOAuthTokenProvider>,
+    on_unauthorized: Option<McpOAuthOnUnauthorized>,
+}
+
 /// State for one legacy SSE connection, shared with the GET stream task.
 struct SseConnection {
     sse_url: reqwest::Url,
@@ -1616,6 +1701,7 @@ pub struct McpSseClient {
     http: reqwest::Client,
     stream: Mutex<Option<tokio::task::AbortHandle>>,
     conn: Mutex<Option<Arc<SseConnection>>>,
+    oauth: SseAuth,
 }
 
 impl McpSseClient {
@@ -1625,7 +1711,18 @@ impl McpSseClient {
             http: reqwest::Client::new(),
             stream: Mutex::new(None),
             conn: Mutex::new(None),
+            oauth: SseAuth::default(),
         }
+    }
+
+    /// Set the OAuth token provider (Swift `setOAuthTokenProvider`).
+    pub fn set_oauth_token_provider(&mut self, provider: McpOAuthTokenProvider) {
+        self.oauth.token_provider = Some(provider);
+    }
+
+    /// Install the 401 handler (Swift `setOAuthOnUnauthorized`).
+    pub fn set_oauth_on_unauthorized(&mut self, handler: McpOAuthOnUnauthorized) {
+        self.oauth.on_unauthorized = Some(handler);
     }
 
     pub async fn connect(&self) -> Result<(), McpError> {
@@ -1647,6 +1744,7 @@ impl McpSseClient {
         let handle = tokio::spawn(pump_stream(
             self.config.clone(),
             self.http.clone(),
+            self.oauth.clone(),
             Arc::clone(&conn),
         ));
         *self.stream.lock().expect("sse state lock") = Some(handle.abort_handle());
@@ -1726,10 +1824,12 @@ impl McpSseClient {
         let post_conn = Arc::clone(&conn);
         let post_config = self.config.clone();
         let post_http = self.http.clone();
+        let post_auth = self.oauth.clone();
         let post_task = tokio::spawn(async move {
             match post_json(
                 &post_config,
                 &post_http,
+                &post_auth,
                 &post_url,
                 &payload,
                 seconds(SSE_REQUEST_POST_TIMEOUT_SECS),
@@ -1780,6 +1880,7 @@ impl McpSseClient {
         post_json(
             &self.config,
             &self.http,
+            &self.oauth,
             &post_url,
             &payload,
             seconds(SSE_NOTIFY_POST_TIMEOUT_SECS),
@@ -1825,7 +1926,12 @@ async fn wait_for_endpoint(
 
 /// The long-lived GET `text/event-stream` reader (Swift `pumpStream` +
 /// `ingestSSELine` + `dispatchEvent`).
-async fn pump_stream(config: McpServerConfig, http: reqwest::Client, conn: Arc<SseConnection>) {
+async fn pump_stream(
+    config: McpServerConfig,
+    http: reqwest::Client,
+    auth: SseAuth,
+    conn: Arc<SseConnection>,
+) {
     let mut request = http
         .get(conn.sse_url.clone())
         .header("Accept", "text/event-stream")
@@ -1835,7 +1941,7 @@ async fn pump_stream(config: McpServerConfig, http: reqwest::Client, conn: Arc<S
             request = request.header("Last-Event-ID", last_id);
         }
     }
-    request = apply_sse_headers(&config, request);
+    request = apply_sse_headers(&config, &auth, request).await;
 
     let response = match request.send().await {
         Ok(response) => response,
@@ -1846,6 +1952,14 @@ async fn pump_stream(config: McpServerConfig, http: reqwest::Client, conn: Arc<S
             return;
         }
     };
+    // Swift: on 401 with an OAuth provider, invalidate the access token
+    // before failing the waiters — the stream itself is not retried; a
+    // reconnect (or the POST path's retry) picks up the refreshed token.
+    if response.status().as_u16() == 401 && auth.token_provider.is_some() {
+        if let Some(handler) = auth.on_unauthorized.clone() {
+            handler().await;
+        }
+    }
     if !response.status().is_success() {
         let error = McpError::HttpStatus(response.status().as_u16(), "SSE GET failed".into());
         conn.fail_endpoint_waiters(error.clone());
@@ -1960,8 +2074,11 @@ fn dispatch_sse_block(state: SseBlock, conn: &Arc<SseConnection>) {
 
 /// Applies configured headers + bearer token to a legacy SSE request
 /// (Swift `MCPSSEClient.applyHeaders`; no session id on this transport).
-fn apply_sse_headers(
+/// Token resolution order matches the HTTP client: OAuth provider first,
+/// then the static env-var bearer.
+async fn apply_sse_headers(
     config: &McpServerConfig,
+    auth: &SseAuth,
     mut request: reqwest::RequestBuilder,
 ) -> reqwest::RequestBuilder {
     if let Some(headers) = config.headers.as_ref() {
@@ -1970,6 +2087,13 @@ fn apply_sse_headers(
                 continue;
             }
             request = request.header(key, value);
+        }
+    }
+    if let Some(provider) = auth.token_provider.clone() {
+        if let Some(token) = provider().await {
+            if !token.is_empty() {
+                return request.header("Authorization", format!("Bearer {token}"));
+            }
         }
     }
     if let Some(env_var) = config.bearer_token_env_var.as_ref() {
@@ -1985,28 +2109,50 @@ fn apply_sse_headers(
 /// POST JSON-RPC for the legacy SSE transport (Swift `postJSON`). Returns
 /// `Ok(Some(payload))` when the POST body itself is the JSON-RPC result;
 /// 202 or an empty body means the reply arrives on the GET stream.
+///
+/// On 401 with an OAuth provider, invalidates the token (401 handler),
+/// rebuilds the request — re-applying headers so the provider's refreshed
+/// token travels — and retries once (Swift's `postJSON` 401 branch).
 async fn post_json(
     config: &McpServerConfig,
     http: &reqwest::Client,
+    auth: &SseAuth,
     url: &reqwest::Url,
     payload: &Value,
     timeout: Duration,
     expect_result_for_id: Option<i64>,
 ) -> Result<Option<Value>, McpError> {
     let body = serde_json::to_vec(payload).map_err(|_| McpError::EncodingFailed)?;
-    let request = http
-        .post(url.clone())
-        .timeout(timeout)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .body(body);
-    let request = apply_sse_headers(config, request);
-    // The legacy SSE client has no OAuth retry; 401s surface directly.
-    let response = request
+    let build_request = || async {
+        let request = http
+            .post(url.clone())
+            .timeout(timeout)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(body.clone());
+        apply_sse_headers(config, auth, request).await
+    };
+
+    let mut request = build_request().await;
+    let mut response = request
         .send()
         .await
         .map_err(|error| McpError::ConnectionFailed(error.to_string()))?;
-    let status = response.status().as_u16();
+    let mut status = response.status().as_u16();
+
+    if status == 401 && auth.token_provider.is_some() {
+        if let Some(handler) = auth.on_unauthorized.clone() {
+            handler().await;
+        }
+        // Rebuild so apply_sse_headers re-resolves the (refreshed) token.
+        request = build_request().await;
+        response = request
+            .send()
+            .await
+            .map_err(|error| McpError::ConnectionFailed(error.to_string()))?;
+        status = response.status().as_u16();
+    }
+
     let content_type = response
         .headers()
         .get("content-type")
@@ -2103,13 +2249,27 @@ impl McpPool {
     /// block the others, and failures land in `connection_errors`
     /// (Swift `connectAll`).
     pub async fn connect(servers: Vec<McpServerConfig>) -> Self {
+        Self::connect_with_oauth(servers, None).await
+    }
+
+    /// [`McpPool::connect`], wiring OAuth for servers that carry an
+    /// [`McpOAuthConfig`]: the HTTP/SSE client gets the coordinator's
+    /// token provider + 401 handler, and a non-interactive
+    /// `ensure_authenticated` (refresh only, no browser) runs before
+    /// connecting (Swift `MCPServerPool.connectHTTP` / `connectSSE`).
+    pub async fn connect_with_oauth(
+        servers: Vec<McpServerConfig>,
+        oauth: Option<Arc<McpOAuthCoordinator>>,
+    ) -> Self {
         let enabled: Vec<McpServerConfig> = servers
             .into_iter()
             .filter(|server| server.enabled)
             .collect();
         let max_output_bytes = mcp_output_limit();
 
-        let futures = enabled.iter().map(connect_one);
+        let futures = enabled
+            .iter()
+            .map(|server| connect_one(server, oauth.clone()));
         let results = futures_util::future::join_all(futures).await;
 
         let mut clients = HashMap::new();
@@ -2254,6 +2414,7 @@ impl McpPool {
 /// the discovered tools, and an optional connection error.
 async fn connect_one(
     server: &McpServerConfig,
+    oauth: Option<Arc<McpOAuthCoordinator>>,
 ) -> (Option<McpClient>, Vec<McpTool>, Option<String>) {
     match server.transport {
         vibe_protocol::MCPServerTransport::Stdio => {
@@ -2302,7 +2463,8 @@ async fn connect_one(
             (Some(client), discovered, error)
         }
         vibe_protocol::MCPServerTransport::Http => {
-            let client = McpHttpClient::new(server.clone());
+            let mut client = McpHttpClient::new(server.clone());
+            wire_http_oauth(&mut client, oauth.as_ref(), server).await;
             if let Err(error) = client.connect().await {
                 return (
                     None,
@@ -2315,7 +2477,8 @@ async fn connect_one(
             (Some(client), discovered, error)
         }
         vibe_protocol::MCPServerTransport::Sse => {
-            let client = McpSseClient::new(server.clone());
+            let mut client = McpSseClient::new(server.clone());
+            wire_sse_oauth(&mut client, oauth.as_ref(), server).await;
             if let Err(error) = client.connect().await {
                 return (
                     None,
@@ -2327,6 +2490,47 @@ async fn connect_one(
             let (discovered, error) = list_tools(&client, server).await;
             (Some(client), discovered, error)
         }
+    }
+}
+
+/// Wire a server's OAuth config into an HTTP client before connecting
+/// (Swift `MCPServerPool.connectHTTP`): token provider + 401 handler,
+/// then a non-interactive `ensure_authenticated` (refresh only —
+/// `_ = try? await` in Swift; if it fails, the connect itself will 401
+/// and the client's retry path handles it). The interactive (browser)
+/// flow is never triggered at turn start — fail closed in non-interactive
+/// mode, matching Grok Build.
+async fn wire_http_oauth(
+    client: &mut McpHttpClient,
+    oauth: Option<&Arc<McpOAuthCoordinator>>,
+    server: &McpServerConfig,
+) {
+    if let (Some(oauth), Some(config), Some(url)) =
+        (oauth, server.oauth.as_ref(), server.url.as_deref())
+    {
+        client.set_oauth_token_provider(oauth.token_provider(&server.id, url, config.clone()));
+        client.set_oauth_on_unauthorized(oauth.on_unauthorized(&server.id, url));
+        let _ = oauth
+            .ensure_authenticated(&server.id, url, config, false)
+            .await;
+    }
+}
+
+/// Mirror of [`wire_http_oauth`] for the legacy SSE client
+/// (Swift `MCPServerPool.connectSSE`).
+async fn wire_sse_oauth(
+    client: &mut McpSseClient,
+    oauth: Option<&Arc<McpOAuthCoordinator>>,
+    server: &McpServerConfig,
+) {
+    if let (Some(oauth), Some(config), Some(url)) =
+        (oauth, server.oauth.as_ref(), server.url.as_deref())
+    {
+        client.set_oauth_token_provider(oauth.token_provider(&server.id, url, config.clone()));
+        client.set_oauth_on_unauthorized(oauth.on_unauthorized(&server.id, url));
+        let _ = oauth
+            .ensure_authenticated(&server.id, url, config, false)
+            .await;
     }
 }
 
@@ -2546,6 +2750,7 @@ for line in sys.stdin:
             startup_timeout: DEFAULT_STARTUP_TIMEOUT_SECS,
             tool_timeout: DEFAULT_TOOL_TIMEOUT_SECS,
             tool_timeouts: HashMap::new(),
+            oauth: None,
         }
     }
 
@@ -3026,6 +3231,7 @@ for line in sys.stdin:
             startup_timeout: DEFAULT_STARTUP_TIMEOUT_SECS,
             tool_timeout: DEFAULT_TOOL_TIMEOUT_SECS,
             tool_timeouts: HashMap::new(),
+            oauth: None,
         }
     }
 
@@ -3313,6 +3519,399 @@ for line in sys.stdin:
             assert_eq!(
                 get.get("cache-control").map(String::as_str),
                 Some("no-cache")
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .unwrap();
+    }
+
+    // ── OAuth 401 refresh + retry (Swift MCPHttpClient.request /
+    //     MCPSSEClient.postJSON + MCPServerPool wiring) ──
+
+    use crate::mcp_oauth::test_support::{parse_form_body, spawn_standard_token_mock};
+    use crate::mcp_oauth::{McpOAuthCredential, McpTokenStore};
+
+    fn now_secs() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    }
+
+    /// Mock MCP HTTP server answering 401 unless the request carries the
+    /// accepted bearer token (`None` = accept anything). Captures the
+    /// headers of every JSON-RPC POST in order.
+    async fn spawn_oauth_gated_http_mock(
+        accepted_bearer: Option<&'static str>,
+        always_401: bool,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<HashMap<String, String>>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_writer = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((socket, _method, _path, headers, body)) = read_http_request(socket).await
+                else {
+                    continue;
+                };
+                {
+                    let mut seen = seen_writer.lock().unwrap();
+                    seen.push(headers.clone());
+                }
+                let gate_ok = match accepted_bearer {
+                    Some(bearer) => {
+                        headers.get("authorization").map(String::as_str) == Some(bearer)
+                    }
+                    None => true,
+                };
+                if always_401 || !gate_ok {
+                    write_http_response(socket, 401, "text/plain", "unauthorized").await;
+                    continue;
+                }
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                let (status, content_type, response_body) = match method {
+                    "initialize" => (
+                        200,
+                        "application/json",
+                        mock_jsonrpc_response(&body, json!({"capabilities": {}})),
+                    ),
+                    "tools/list" => (
+                        200,
+                        "application/json",
+                        mock_jsonrpc_response(&body, http_mock_tools_result()),
+                    ),
+                    "tools/call" => (
+                        200,
+                        "application/json",
+                        mock_jsonrpc_response(
+                            &body,
+                            json!({"content": [{"type": "text", "text": "oauth http reply"}]}),
+                        ),
+                    ),
+                    _ => (202, "application/json", String::new()),
+                };
+                write_http_response(socket, status, content_type, &response_body).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    /// OAuth config for a mock MCP server whose token endpoint is the
+    /// standard token mock.
+    fn mock_oauth_config(token_addr: std::net::SocketAddr) -> crate::mcp_oauth::McpOAuthConfig {
+        crate::mcp_oauth::McpOAuthConfig {
+            client_id: "cid".into(),
+            authorization_url: format!("http://{token_addr}/authorize"),
+            token_url: format!("http://{token_addr}/token"),
+            scopes: vec![],
+            client_secret: None,
+            callback_port: None,
+        }
+    }
+
+    /// A still-valid credential (no proactive refresh) whose access token
+    /// the mock MCP server rejects — the exact state that forces the 401
+    /// → invalidate → refresh → retry path.
+    fn seed_stale_live_credential(
+        coordinator: &crate::mcp_oauth::McpOAuthCoordinator,
+        server_url: &str,
+    ) {
+        let key = crate::mcp_oauth::McpOAuthCoordinator::token_key("httpmock", server_url);
+        coordinator.token_store().save(
+            &key,
+            &McpOAuthCredential::new(
+                "cid",
+                "stale-access",
+                Some("rt-1".into()),
+                vec![],
+                Some(now_secs() + 3600.0),
+            ),
+        ).unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_oauth_401_refreshes_once_and_retries_through_pool() {
+        let body = async {
+            let dir = tempfile::tempdir().unwrap();
+            let coordinator = std::sync::Arc::new(crate::mcp_oauth::McpOAuthCoordinator::new(
+                McpTokenStore::default_path(dir.path()),
+            ));
+            let (mcp_addr, seen) =
+                spawn_oauth_gated_http_mock(Some("Bearer refreshed-access"), false).await;
+            let (token_addr, token_seen) = spawn_standard_token_mock().await;
+            let server_url = format!("http://{mcp_addr}/mcp");
+            let mut config = http_mock_config(mcp_addr, None);
+            config.oauth = Some(mock_oauth_config(token_addr));
+            seed_stale_live_credential(&coordinator, &server_url);
+
+            let pool = McpPool::connect_with_oauth(vec![config], Some(coordinator.clone())).await;
+            assert!(
+                pool.connection_errors().is_empty(),
+                "unexpected errors: {:?}",
+                pool.connection_errors()
+            );
+            let names: Vec<String> = pool.tools().into_iter().map(|t| t.name).collect();
+            assert_eq!(names, vec!["httpmock__echo".to_string()]);
+            let content = pool
+                .call("httpmock", "echo", json!({"text": "hi"}))
+                .await
+                .unwrap();
+            assert_eq!(content, "oauth http reply");
+
+            // Exactly ONE refresh happened (during the single 401 retry).
+            let token_requests = token_seen.lock().unwrap();
+            assert_eq!(token_requests.len(), 1);
+            let params = parse_form_body(&token_requests[0].1);
+            assert_eq!(params.get("grant_type").unwrap(), "refresh_token");
+            assert_eq!(params.get("refresh_token").unwrap(), "rt-1");
+            assert_eq!(params.get("client_id").unwrap(), "cid");
+
+            // The wire: first request carried the stale token, everything
+            // after the 401-retry carries the refreshed one.
+            let requests = seen.lock().unwrap().clone();
+            assert!(requests.len() >= 3, "{requests:?}");
+            assert_eq!(
+                requests[0].get("authorization").map(String::as_str),
+                Some("Bearer stale-access")
+            );
+            assert_eq!(
+                requests[1].get("authorization").map(String::as_str),
+                Some("Bearer refreshed-access")
+            );
+            assert_eq!(
+                requests[2].get("authorization").map(String::as_str),
+                Some("Bearer refreshed-access")
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_oauth_401_fails_honestly_after_one_retry() {
+        let body = async {
+            let dir = tempfile::tempdir().unwrap();
+            let coordinator = std::sync::Arc::new(crate::mcp_oauth::McpOAuthCoordinator::new(
+                McpTokenStore::default_path(dir.path()),
+            ));
+            // Server rejects EVERYTHING, including the refreshed token.
+            let (mcp_addr, seen) = spawn_oauth_gated_http_mock(None, true).await;
+            let (token_addr, token_seen) = spawn_standard_token_mock().await;
+            let server_url = format!("http://{mcp_addr}/mcp");
+            let mut config = http_mock_config(mcp_addr, None);
+            config.oauth = Some(mock_oauth_config(token_addr));
+            seed_stale_live_credential(&coordinator, &server_url);
+
+            let pool = McpPool::connect_with_oauth(vec![config], Some(coordinator.clone())).await;
+            let errors = pool.connection_errors();
+            let message = errors.get("httpmock").expect("connect error recorded");
+            assert!(
+                message.contains("HTTP 401"),
+                "first attempt's status must surface: {message}"
+            );
+            assert!(message.contains("unauthorized"));
+
+            // One retry only: initialize + its single retry, nothing more.
+            let requests = seen.lock().unwrap().len();
+            assert_eq!(requests, 2, "original + exactly one retry");
+            // Exactly one refresh for that request (the retried request's
+            // provider call found the fresh token and did not refresh again).
+            assert_eq!(token_seen.lock().unwrap().len(), 1);
+            assert!(pool.tools().is_empty());
+        };
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .unwrap();
+    }
+
+    /// Mock legacy SSE server with per-request-type bearer gating: the GET
+    /// stream and the message POSTs each accept only the required bearer
+    /// (`None` = ungated). Captures GET headers and POST headers in order.
+    #[allow(clippy::type_complexity)]
+    async fn spawn_oauth_gated_sse_mock(
+        get_requires: Option<&'static str>,
+        post_requires: Option<&'static str>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<HashMap<String, String>>>>,
+        Arc<Mutex<Vec<HashMap<String, String>>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gets: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let posts: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let gets_writer = Arc::clone(&gets);
+        let posts_writer = Arc::clone(&posts);
+        let stream_writer: Arc<tokio::sync::Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((socket, method, _path, headers, body)) = read_http_request(socket).await
+                else {
+                    continue;
+                };
+                let authorized = |required: Option<&'static str>| match required {
+                    Some(bearer) => headers.get("authorization").map(String::as_str) == Some(bearer),
+                    None => true,
+                };
+                if method == "GET" {
+                    gets_writer.lock().unwrap().push(headers.clone());
+                    if !authorized(get_requires) {
+                        write_http_response(socket, 401, "text/plain", "unauthorized").await;
+                        continue;
+                    }
+                    let (read_half, mut write_half) = socket.into_split();
+                    let head =
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+                    let _ = write_half.write_all(head.as_bytes()).await;
+                    let _ = write_half
+                        .write_all(b"event: endpoint\ndata: /messages\n\n")
+                        .await;
+                    *stream_writer.lock().await = Some(write_half);
+                    tokio::spawn(async move {
+                        let mut read_half = read_half;
+                        let mut sink = [0u8; 512];
+                        loop {
+                            match read_half.read(&mut sink).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                    });
+                    continue;
+                }
+                posts_writer.lock().unwrap().push(headers.clone());
+                if !authorized(post_requires) {
+                    write_http_response(socket, 401, "application/json", "").await;
+                    continue;
+                }
+                if let Some(id) = body.get("id").cloned() {
+                    let result = match body.get("method").and_then(Value::as_str) {
+                        Some("initialize") => json!({"capabilities": {}}),
+                        Some("tools/list") => http_mock_tools_result(),
+                        Some("tools/call") => json!({
+                            "content": [{"type": "text", "text": "sse oauth reply"}]
+                        }),
+                        _ => Value::Null,
+                    };
+                    let message = format!(
+                        "event: message\ndata: {}\n\n",
+                        json!({"jsonrpc": "2.0", "id": id, "result": result})
+                    );
+                    let mut slot = stream_writer.lock().await;
+                    if let Some(writer) = slot.as_mut() {
+                        let _ = writer.write_all(message.as_bytes()).await;
+                    }
+                }
+                write_http_response(socket, 202, "application/json", "").await;
+            }
+        });
+        (addr, gets, posts)
+    }
+
+    fn sse_oauth_config(addr: std::net::SocketAddr, token_addr: std::net::SocketAddr) -> McpServerConfig {
+        let mut config = http_mock_config(addr, None);
+        config.id = "httpmock".into();
+        config.transport = vibe_protocol::MCPServerTransport::Sse;
+        config.url = Some(format!("http://{addr}/sse"));
+        config.oauth = Some(mock_oauth_config(token_addr));
+        config
+    }
+
+    #[tokio::test]
+    async fn sse_oauth_get_401_invalidates_then_fails_closed() {
+        let body = async {
+            let dir = tempfile::tempdir().unwrap();
+            let coordinator = std::sync::Arc::new(crate::mcp_oauth::McpOAuthCoordinator::new(
+                McpTokenStore::default_path(dir.path()),
+            ));
+            // The GET stream demands the refreshed token; the seeded
+            // credential only has the stale one.
+            let (addr, _gets, _posts) =
+                spawn_oauth_gated_sse_mock(Some("Bearer refreshed-access"), None).await;
+            let (token_addr, token_seen) = spawn_standard_token_mock().await;
+            let server_url = format!("http://{addr}/sse");
+            let config = sse_oauth_config(addr, token_addr);
+            seed_stale_live_credential(&coordinator, &server_url);
+
+            let pool = McpPool::connect_with_oauth(vec![config], Some(coordinator.clone())).await;
+            let errors = pool.connection_errors();
+            let message = errors.get("httpmock").expect("connect error recorded");
+            assert!(
+                message.contains("HTTP 401") && message.contains("SSE GET failed"),
+                "unexpected message: {message}"
+            );
+
+            // The GET path invalidates but never refreshes (Swift's
+            // pumpStream calls the 401 handler, then fails the waiters).
+            assert_eq!(token_seen.lock().unwrap().len(), 0);
+            let key = crate::mcp_oauth::McpOAuthCoordinator::token_key("httpmock", &server_url);
+            let cred = coordinator.token_store().load(&key).expect("credential kept");
+            assert!(cred.is_expired(), "401 must invalidate the stored access token");
+            assert!(pool.tools().is_empty());
+        };
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_oauth_post_401_refreshes_once_and_retries() {
+        let body = async {
+            let dir = tempfile::tempdir().unwrap();
+            let coordinator = std::sync::Arc::new(crate::mcp_oauth::McpOAuthCoordinator::new(
+                McpTokenStore::default_path(dir.path()),
+            ));
+            // GET ungated; message POSTs demand the refreshed token.
+            let (addr, _gets, posts) = spawn_oauth_gated_sse_mock(None, Some("Bearer refreshed-access")).await;
+            let (token_addr, token_seen) = spawn_standard_token_mock().await;
+            let server_url = format!("http://{addr}/sse");
+            let config = sse_oauth_config(addr, token_addr);
+            seed_stale_live_credential(&coordinator, &server_url);
+
+            let pool = McpPool::connect_with_oauth(vec![config], Some(coordinator.clone())).await;
+            assert!(
+                pool.connection_errors().is_empty(),
+                "unexpected errors: {:?}",
+                pool.connection_errors()
+            );
+            let names: Vec<String> = pool.tools().into_iter().map(|t| t.name).collect();
+            assert_eq!(names, vec!["httpmock__echo".to_string()]);
+            let content = pool
+                .call("httpmock", "echo", json!({"text": "hi"}))
+                .await
+                .unwrap();
+            assert_eq!(content, "sse oauth reply");
+
+            // Exactly one refresh, triggered by the initialize POST's 401.
+            assert_eq!(token_seen.lock().unwrap().len(), 1);
+            // First POST carried the stale token; the single retry and all
+            // later POSTs carry the refreshed one.
+            let posts = posts.lock().unwrap().clone();
+            assert!(posts.len() >= 3, "{posts:?}");
+            assert_eq!(
+                posts[0].get("authorization").map(String::as_str),
+                Some("Bearer stale-access")
+            );
+            assert_eq!(
+                posts[1].get("authorization").map(String::as_str),
+                Some("Bearer refreshed-access")
+            );
+            assert_eq!(
+                posts[2].get("authorization").map(String::as_str),
+                Some("Bearer refreshed-access")
             );
         };
         tokio::time::timeout(Duration::from_secs(30), body)
