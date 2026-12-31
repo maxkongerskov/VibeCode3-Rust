@@ -197,6 +197,9 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
         ("create_directory", "Create a directory, including missing parents. No-op if it already exists.", P::Mutates),
         ("load_skill", "Load a reusable skill (SKILL.md) by name into this turn. Use when a listed skill matches the task.", P::ReadOnly),
         ("ask_user", "Pause and ask the user a clarifying question before proceeding. Use only when genuinely blocked.", P::ReadOnly),
+        ("memory", "Persist project memory across sessions: log_decision (DECISIONS.md), write_handoff (SESSION_HANDOFF.md), read, and remember (workspace memory index).", P::Mutates),
+        ("memory_search", "Search cross-session project memory (hybrid keyword recall). Returns relevant snippets with source tags.", P::ReadOnly),
+        ("memory_get", "Fetch a full memory chunk by id from a prior memory_search result.", P::ReadOnly),
         ("get_task_output", "Snapshot status and output for a background shell or subagent task_id.", P::ReadOnly),
         ("wait_tasks", "Wait for one or more background tasks. mode=wait_all (default) or wait_any.", P::ReadOnly),
         ("kill_task", "Terminate a background shell or subagent task.", P::Executes),
@@ -401,6 +404,45 @@ pub fn tool_schemas() -> Vec<ToolSchema> {
                 "question": string_prop("The question to show the user. Be specific and concise."),
                 "options": array_prop("Optional 2–4 pre-set answer chips.", "string")
             }), &["question"]),
+        },
+        ToolSchema {
+            name: "memory_search".into(),
+            description: "Search cross-session project memory (hybrid keyword recall). Returns relevant snippets with source tags.".into(),
+            parameters: object(json!({
+                "query": string_prop("Natural language or keyword query."),
+                "max_results": int_prop("Max hits (1-20). Default 8.")
+            }), &["query"]),
+        },
+        ToolSchema {
+            name: "memory_get".into(),
+            description: "Fetch a full memory chunk by id from a prior memory_search result.".into(),
+            parameters: object(json!({
+                "chunk_id": string_prop("Chunk id from memory_search.")
+            }), &["chunk_id"]),
+        },
+        ToolSchema {
+            name: "memory".into(),
+            description: "Persist project memory across sessions. Actions:\n  • log_decision  — append a Decision/Rationale/Avoid entry to DECISIONS.md.\n  • write_handoff — overwrite SESSION_HANDOFF.md with a summary, current state, and next steps.\n  • read          — read DECISIONS.md or SESSION_HANDOFF.md (specify via `file`).\n  • remember      — write durable text into workspace memory index (Grok-class).\nFiles live at the project root unless `path` is provided.".into(),
+            parameters: object(json!({
+                "action": {
+                    "type": "string",
+                    "description": "One of: log_decision, write_handoff, read, remember.",
+                    "enum": ["log_decision", "write_handoff", "read", "remember"]
+                },
+                "decision": string_prop("log_decision: the design choice."),
+                "rationale": string_prop("log_decision: why this choice."),
+                "avoid": string_prop("log_decision: optional 'don't do X' note."),
+                "summary": string_prop("write_handoff: what was accomplished."),
+                "currentState": string_prop("write_handoff: current build/test state."),
+                "nextSteps": string_prop("write_handoff: priority-ordered TODOs."),
+                "text": string_prop("remember: durable fact/note to store in workspace memory."),
+                "file": {
+                    "type": "string",
+                    "description": "read: which memory file to read (decisions, handoff, or memory).",
+                    "enum": ["decisions", "handoff", "memory"]
+                },
+                "path": string_prop("Optional override for the target file path.")
+            }), &["action"]),
         },
         ToolSchema {
             name: "get_task_output".into(),
@@ -2209,6 +2251,9 @@ pub async fn execute_tool(
         "create_directory" => tool_create_directory(runtime, &args, cancel).await,
         "load_skill" => tool_load_skill(runtime, &args),
         "ask_user" => tool_ask_user(runtime, &args, cancel).await,
+        "memory" => crate::memory::tool_memory(runtime, &args),
+        "memory_search" => crate::memory::tool_memory_search(runtime, &args),
+        "memory_get" => crate::memory::tool_memory_get(runtime, &args),
         "get_task_output" => tool_get_task_output(runtime, &args).await,
         "wait_tasks" => tool_wait_tasks(runtime, &args, cancel).await,
         "kill_task" => tool_kill_task(runtime, &args),

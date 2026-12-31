@@ -241,8 +241,10 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
 2. ~~Manual compaction + safe-point resume/turn journal recovery~~ done
    (remaining: full interruption matrix qualification).
 3. ~~Hooks dispatch~~ done; ~~MCP stdio/HTTP/SSE~~ done (OAuth tasks remain);
-   ~~edit cascade~~ done; ~~execute_code/project_diagnostics/git tools~~ done.
-4. Browser/computer-use tools + policies; subagents/task; memory search/consolidation;
+   ~~edit cascade~~ done; ~~execute_code/project_diagnostics/git tools~~ done;
+   ~~memory backend + memory/memory_search/memory_get tools + extractive dream~~ done
+   (LLM consolidator remains).
+4. Browser/computer-use tools + policies; subagents/task;
    tool allowlist gating after `load_skill`.
 5. Hunk ledger/diff cards; remaining read-before-edit edge cases; large output budgets.
 6. MCP OAuth coordinator; cross-turn session-shared pools; provider compatibility

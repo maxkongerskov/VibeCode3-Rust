@@ -828,3 +828,86 @@ async fn background_shell_job_reports_completion_and_task_tools_round_trip() {
     assert!(list.contains("completed"), "job list: {list}");
     server.stop();
 }
+
+#[tokio::test]
+async fn memory_recall_injects_only_when_enabled_via_settings_patch() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // Plant a durable memory under the engine memory root, keyed by the
+    // workspace hash exactly like MemoryStorage lays it out.
+    let hash = vibe_harness::memory::MemoryStorage::workspace_hash(&workspace);
+    let memory_dir = store.join("memory").join(&hash);
+    std::fs::create_dir_all(&memory_dir).unwrap();
+    std::fs::write(
+        memory_dir.join("MEMORY.md"),
+        "# Memory\n\n## 2026-01-01T00:00:00Z\n\nUse widgetizer calibration sequence 7 for the flux capacitor.\n",
+    )
+    .unwrap();
+
+    let server = MockServer::start(vec![
+        text_response("No memory."),
+        text_response("With memory."),
+    ])
+    .await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = make_session_with(
+        &workspace,
+        &store,
+        "s-memory",
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx)),
+        None,
+        false,
+    );
+
+    // Default is off (VibeCode2 desk parity): no recall block even though the
+    // memory file exists.
+    session
+        .start_turn("Please calibrate the widgetizer".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    assert!(events.iter().any(|event| matches!(event, EventMessage::TextDelta { text } if text == "No memory.")));
+    let requests = server.requests();
+    let system_off = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system_off.contains("# VibeCode3 harness rules"));
+    assert!(
+        !system_off.contains("# Retrieved project memory"),
+        "memory off must not inject recall"
+    );
+    assert!(!system_off.contains("widgetizer"));
+
+    // Enabling through the settings patch path makes the next turn real:
+    // the recall block appears in the system prompt with the planted fact.
+    let report = session
+        .update_settings(&serde_json::from_value(serde_json::json!({
+            "memory": {"enabled": true, "injectProjectMemory": true, "consolidate": false}
+        }))
+        .unwrap())
+        .unwrap();
+    assert!(report.memory.enabled);
+    assert!(report.memory.inject_project_memory);
+    assert!(!report.memory.consolidate);
+
+    session
+        .start_turn("Calibrate the widgetizer now".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    assert!(events.iter().any(|event| matches!(event, EventMessage::TextDelta { text } if text == "With memory.")));
+    let requests = server.requests();
+    let system_on = requests[1]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system_on.contains("# Retrieved project memory (not exhaustive)"),
+        "recall block missing: {system_on}"
+    );
+    assert!(system_on.contains("widgetizer calibration"));
+    // The recall bullets are real chunks from storage, tagged with source.
+    assert!(
+        system_on.contains("\n- [workspace]"),
+        "recall bullets must carry source tags: {system_on}"
+    );
+    server.stop();
+}

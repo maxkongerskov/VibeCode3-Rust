@@ -112,8 +112,10 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 These return explicit errors/defaults in this build — they never pretend to work:
 
 - **Engine**: MCP OAuth coordinator/token store/callback server, cross-turn session-shared
-  MCP pools, browser tools, computer-use tools, subagents/`task` tool, memory
-  search/consolidation, provider compatibility overrides, prompt-cache keys per transport,
+  MCP pools, browser tools, computer-use tools, subagents/`task` tool, the LLM memory
+  consolidator (the memory backend, `memory`/`memory_search`/`memory_get` tools and the
+  extractive dream are ported — `consolidate` runs extractive-only), provider
+  compatibility overrides, prompt-cache keys per transport,
   list-models enrichment parity (LM Studio/Ollama native APIs), tool allowlist gating after
   `load_skill`.
 - **Workspace/UI**: remote control gateways, MCP OAuth/tasks UI, folder selection in the
