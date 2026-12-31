@@ -78,6 +78,12 @@ is recorded in the isolated store's `conversations/` and quoted in the v2 receip
 | `qualification/ollama.md` (+ wire log, 6 screenshots) | `fa12003` — 50 tools, binary sha not recorded | 2026-12-31 | Current for the live-model claims |
 | `qualification/lmstudio.md`, `qualification/unsloth.md` | `fa12003` | 2026-12-31 | Current as honest NOT-RUN receipts |
 
+## F. Scoped truth-audit — `crates/vibe-harness` (current)
+
+| Artifact | Scope | Date | Verdict |
+|---|---|---|---|
+| `audit-harness.md` | Astra-style scoped audit of the harness crate: engine, tools, permissions, recovery (journal), compaction, MCP pool + output budget, subagents, checkpoints, hooks, interaction, memory, skills, browser, CUA — each finding diffed against the Swift originals and re-verified by a second reader | 2026-12-31 | **16 truth-failures · 11 would-mislead · 6 cosmetic**, plus the recomputed clean list. Top three: plan-mode/Approve shell heuristic bypass (SafeBash wrapper-peeling regression, `env rm -rf src` passes as read-only); seatbelt writable roots include the store's `engine/` control plane (hooks.json executed unsandboxed, api-keys/OAuth tokens readable); `updatedInput` applied after authorization with no re-check (Swift re-authorizes). Modules passing clean: compaction core, journal `resumable()` scope/row rules, output budget, subagent privilege model, `McpSessionHolder`, PortableHistory, plugin-tool confinement, browser allow-list geometry, CUA gate chokepoint |
+
 ## How the v2 receipts were captured (2026-12-31, `3909988`)
 
 1. Clean tree at `3909988`; `cargo tauri build` → `VibeCode3.app` (+ DMG); `npm run verify` PASS;
