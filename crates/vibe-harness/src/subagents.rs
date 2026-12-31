@@ -617,6 +617,10 @@ fn child_runtime(parent: &ToolRuntime) -> ToolRuntime {
         // (Swift's BrowserUseRuntime is process-wide, so a child loop sees
         // the same host driver as the parent).
         browser: parent.browser.clone(),
+        // Children inherit the host plan-approval reviewer (Swift
+        // `AgentDefinition.planApprovalReviewer` reads the shared
+        // loopConfig).
+        plan_approval_reviewer: parent.plan_approval_reviewer.clone(),
     }
 }
 

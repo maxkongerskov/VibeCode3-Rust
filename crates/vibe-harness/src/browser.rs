@@ -837,6 +837,7 @@ mod tests {
             subagent: SubagentInputs::default(),
             subagent_depth: 0,
             browser: BrowserContext { policy, driver },
+            plan_approval_reviewer: None,
         };
         TestEnv {
             _workspace: workspace,

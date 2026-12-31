@@ -189,6 +189,11 @@ pub struct ToolRuntime {
     /// so the four `browser_*` tools fail closed with an explicit error
     /// (see the `browser` module docs).
     pub browser: crate::browser::BrowserContext,
+    /// Optional host gate for `exit_plan_mode` (Swift
+    /// `ToolContext.planApprovalReviewer`). `None` — what the VibeCode2
+    /// sidecar configures — auto-approves the plan; children inherit
+    /// their parent's reviewer (Swift reads it from the shared loopConfig).
+    pub plan_approval_reviewer: Option<Arc<dyn crate::planmode::PlanApprovalReviewer>>,
 }
 
 impl ToolRuntime {
@@ -245,6 +250,18 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
         // tool_search reveals deferred tools for the conversation.
         ("find_symbol", "Find symbols under the project root via the SymbolIndex text scan (Swift/Python/TypeScript/JS/Rust/Go/ObjC files). Every result carries backend: text-index and an honesty line.", P::ReadOnly),
         ("tool_search", "Search for tools by keyword. Returns matching tool names and descriptions; deferred matches are unlocked for this conversation and appear in later tool schemas.", P::ReadOnly),
+        // AgentCore CronTools: all four register `.mutates` in Swift;
+        // the three mutations are the confirm-card family and Plan mode
+        // denies them with the Swift copy (see `permissions.rs` and the
+        // `cron` module docs).
+        ("cron_create", "Create a persistent scheduled automation. Persists until deleted (maximum 20); runs only while the app is open.", P::Mutates),
+        ("cron_list", "List scheduled automations (id, name, frequency, time, last fired). Use before cron_update or cron_delete when the id is not known.", P::Mutates),
+        ("cron_update", "Update selected fields of an existing scheduled automation, keeping its id and run history.", P::Mutates),
+        ("cron_delete", "Delete a scheduled automation by id.", P::Mutates),
+        // AgentCore PlanModeTools: read-only verbs — the exit gate is the
+        // approval reviewer, not the permission system.
+        ("enter_plan_mode", "Transition into plan mode: explore the codebase read-only and design an implementation approach for user approval.", P::ReadOnly),
+        ("exit_plan_mode", "Present the finished implementation plan for approval and leave plan mode.", P::ReadOnly),
     ]
 }
 
@@ -656,6 +673,56 @@ pub fn all_registered_schemas() -> Vec<ToolSchema> {
                 "query": string_prop("Keyword to match in tool names and descriptions."),
                 "limit": int_prop("Max matches to return. Default 8.")
             }), &["query"]),
+        // AgentCore CronTools schemas, verbatim (descriptions unescaped
+        // from Swift line continuations). Offered like VibeCode2 offers
+        // them: in the catalog, never withheld.
+        ToolSchema {
+            name: "cron_create".into(),
+            description: "Create a persistent scheduled automation. Use this only when the user explicitly asks to schedule future automatic work.\n\nFrequency is one of manual, hourly, daily, weekdays, weekly (user's local timezone). For daily / weekdays / weekly, optional timeOfDayMinutes (0–1439, minutes after local midnight) sets the wall-clock time; omit it to fire on the first matching tick. Hourly and manual ignore timeOfDayMinutes. Manual never auto-fires — the user runs it from the Scheduled UI.\n\nWrite prompt as a complete instruction that can run later without unstated conversation context. Never ask the scheduled run to create, schedule, or configure another automation, and never ask it to call cron_create.\n\nSchedules persist until deleted (maximum 20) and run only while the app is open — this is not a background daemon. Honor exact user times without adding jitter.".into(),
+            parameters: object(json!({
+                "name": string_prop("Concise title. Preserve the user's natural-language schedule phrase (e.g. 'every weekday at 9')."),
+                "prompt": string_prop("Complete prompt sent at every scheduled fire. Include all instructions the run will need."),
+                "frequency": {"type": "string", "description": "How often to fire.", "enum": crate::cron::ALL_FREQUENCIES},
+                "timeOfDayMinutes": int_prop("Local minutes after midnight (0–1439), e.g. 540 = 09:00. Omit for no specific time. Ignored for hourly and manual."),
+                "projectFolder": string_prop("Optional project folder the run should operate in. Defaults to the current workspace.")
+            }), &["name", "prompt", "frequency"]),
+        },
+        ToolSchema {
+            name: "cron_list".into(),
+            description: "List scheduled automations (id, name, frequency, time, last fired). Use this before cron_update or cron_delete when the id is not already known. Never guess an id. Schedules run only while the app is open.".into(),
+            parameters: object(json!({}), &[]),
+        },
+        ToolSchema {
+            name: "cron_update".into(),
+            description: "Update selected fields of an existing scheduled automation while keeping its id and run history. Use cron_list first when the id is not already known. Never guess an id. Do not delete and recreate.\n\nOnly pass fields the user asked to change; omitted fields keep their current values. After a successful update, reply with a brief confirmation — do not restate every field.\n\nSchedules run only while the app is open.".into(),
+            parameters: object(json!({
+                "id": string_prop("Automation id returned by cron_create or cron_list."),
+                "name": string_prop("Replacement title. Omit to keep the current name."),
+                "prompt": string_prop("Replacement prompt for future fires. Omit to keep the current prompt."),
+                "frequency": {"type": "string", "description": "Replacement frequency.", "enum": crate::cron::ALL_FREQUENCIES},
+                "timeOfDayMinutes": int_prop("Replacement local minutes after midnight (0–1439). Omit to keep the current time."),
+                "projectFolder": string_prop("Replacement project folder. Pass an empty string to clear. Omit to keep the current folder.")
+            }), &["id"]),
+        },
+        ToolSchema {
+            name: "cron_delete".into(),
+            description: "Delete a scheduled automation by id. Use cron_list first when the id is not already known. Never guess an id. Schedules run only while the app is open.".into(),
+            parameters: object(json!({
+                "id": string_prop("Automation id returned by cron_create or cron_list.")
+            }), &["id"]),
+        },
+        // AgentCore PlanModeTools schemas, verbatim.
+        ToolSchema {
+            name: "enter_plan_mode".into(),
+            description: "Use this tool proactively when you're about to start a non-trivial implementation task. Getting user sign-off on your approach before writing code prevents wasted effort and ensures alignment. This tool transitions you into plan mode where you can explore the codebase and design an implementation approach for user approval.\n\nPrefer enter_plan_mode for implementation tasks unless they're simple. Use it when any of these apply: new feature work, multiple valid approaches, changes that affect existing behavior, architectural choices, multi-file edits, or unclear requirements. Skip it for single-line fixes, a single function with clear requirements, tasks the user has specified in detail, or pure research.\n\nIn plan mode you thoroughly explore with read_file, glob_files, and grep_code; design an approach; use ask_user only to clarify requirements (not to ask if the plan is ready); then call exit_plan_mode with the complete plan. This tool requires the host to switch into plan mode. If unsure, err on the side of planning.".into(),
+            parameters: object(json!({}), &[]),
+        },
+        ToolSchema {
+            name: "exit_plan_mode".into(),
+            description: "Use this tool when you are in plan mode and have finished writing your plan and are ready for user approval.\n\nYou should have already explored the codebase and finalized the plan. Pass the complete plan in the required `plan` field; the user will review that content before approving implementation. Do not use ask_user to ask \"Is this plan okay?\" — this tool is the approval gate.\n\nOnly use this when the task requires planning implementation steps that will write code. For research-only work (searching, reading, understanding the codebase) do not call this tool.".into(),
+            parameters: object(json!({
+                "plan": string_prop("The implementation plan to present to the user for approval.")
+            }), &["plan"]),
         },
     ]
 }
@@ -2601,6 +2668,16 @@ pub async fn execute_tool(
         "browser_snapshot" => crate::browser::tool_browser_snapshot(runtime, &args).await,
         "browser_click" => crate::browser::tool_browser_click(runtime, &args).await,
         "browser_type" => crate::browser::tool_browser_type(runtime, &args).await,
+        // Scheduled automations (AgentCore CronTools) over the persistent
+        // schedule store under `<store>/scheduledTasks`.
+        "cron_create" => crate::cron::tool_cron_create(runtime, &args),
+        "cron_list" => crate::cron::tool_cron_list(runtime),
+        "cron_update" => crate::cron::tool_cron_update(runtime, &args),
+        "cron_delete" => crate::cron::tool_cron_delete(runtime, &args),
+        // Plan-mode verbs (AgentCore PlanModeTools): enter is a constant
+        // handoff, exit runs the approval reviewer and records the plan.
+        "enter_plan_mode" => crate::planmode::tool_enter_plan_mode(),
+        "exit_plan_mode" => crate::planmode::tool_exit_plan_mode(runtime, &args).await,
         // Namespaced MCP tools (`server__tool`) route through the pool
         // before the unknown-tool fallback (Swift `AgentLoop.dispatchOne`
         // checks `isMCPToolName` before the registry).
@@ -2657,19 +2734,31 @@ pub(crate) mod test_support {
 
     pub(crate) fn harness(workspace: &Path) -> HarnessEnv {
         let store = tempfile::tempdir().expect("engine store tempdir");
-        let runtime = ToolRuntime {
+        let runtime = runtime_with_store(workspace, store.path());
+        HarnessEnv {
+            _store: store,
+            runtime,
+        }
+    }
+
+    /// A fully wired runtime over caller-owned workspace *and* store
+    /// directories — for tests that own the store dir themselves (cron
+    /// persistence-across-restart cases) and cannot rely on `HarnessEnv`
+    /// keeping it alive.
+    pub(crate) fn runtime_with_store(workspace: &Path, store_dir: &Path) -> ToolRuntime {
+        ToolRuntime {
             jobs: Arc::new(BackgroundJobs::new()),
             hooks: Arc::new(crate::hooks::HookDispatcher::empty()),
             mcp: None,
             workspace: workspace.to_path_buf(),
             project_root: workspace.to_path_buf(),
             main_checkout: None,
-            store_dir: store.path().to_path_buf(),
+            store_dir: store_dir.to_path_buf(),
             permission: ExecutionMode::Full,
             sandbox_on: false,
             read_paths: Arc::new(Mutex::new(HashSet::new())),
             skills: Arc::new(Vec::new()),
-            checkpoints: CheckpointStore::new(store.path(), workspace),
+            checkpoints: CheckpointStore::new(store_dir, workspace),
             interaction: Arc::new(InteractionDesk::new()),
             sink: Arc::new(crate::engine::NoopEventSink),
             turn_id: Uuid::new_v4().to_string(),
@@ -2680,10 +2769,7 @@ pub(crate) mod test_support {
             subagent: crate::subagents::SubagentInputs::default(),
             subagent_depth: 0,
             browser: crate::browser::BrowserContext::default(),
-        };
-        HarnessEnv {
-            _store: store,
-            runtime,
+            plan_approval_reviewer: None,
         }
     }
 
@@ -2841,6 +2927,7 @@ mod tests {
             subagent: crate::subagents::SubagentInputs::default(),
             subagent_depth: 0,
             browser: crate::browser::BrowserContext::default(),
+            plan_approval_reviewer: None,
         };
         let cancel = CancellationToken::new();
 
@@ -2953,6 +3040,7 @@ mod tests {
             subagent: crate::subagents::SubagentInputs::default(),
             subagent_depth: 0,
             browser: crate::browser::BrowserContext::default(),
+            plan_approval_reviewer: None,
         };
         (store, runtime)
     }

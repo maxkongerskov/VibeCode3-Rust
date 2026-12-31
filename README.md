@@ -90,10 +90,10 @@ cargo tauri build      # release binary, VibeCode3.app and DMG
 npm run verify         # native bundle assertions: no sidecar / no libswift
 ```
 
-- `cargo test --workspace`: **348 passing** (319 harness unit incl. provider wire,
+- `cargo test --workspace`: **367 passing** (305 harness unit incl. provider wire,
   journal, compaction, hooks, edit cascade, MCP + OAuth, browser, cua, memory, subagents,
-  skill gate + 21 harness integration with real TCP/stdio mocks (session, subagents, MCP
-  holder, browser, cua) + 12 workspace + 18 src-tauri models/remote/shell tests).
+  skill gate, cron suite + plan-mode pair + 19 harness integration with real TCP/stdio
+  mocks (session, subagents, cua) + 12 workspace + 31 src-tauri models/remote/shell tests).
 - `npm run test:js`: **385 passing in 37 files** — VibeCode2's module suite (transcript,
   modes, permissions, composer, session/workspace, engine-bridge pure surface, projects,
   protocol, design-system) ported to vitest; 23 sidecar/Electron-main/benchmark-only test
@@ -113,13 +113,16 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 
 These return explicit errors/defaults in this build — they never pretend to work:
 
-- **Engine**: the tool long tail (~14 tools: `web_search`/`fetch_url`/`apple_docs`/
-  `fetch_rss`, `find_symbol`/CodeIndex, `tool_search` + deferred tier, cron suite,
+- **Engine**: the tool long tail (~11 tools: `web_search`/`fetch_url`/`apple_docs`/
+  `fetch_rss`, `find_symbol`/CodeIndex, `tool_search` + deferred tier,
   `monitor_jobs`, `send_message`, `read_session_context`, xcode pair), plugin executable
   tools, LSP diagnostics, ACP fork-replay journal, prepare-ahead compaction, the browser
   WKWebView host driver (tools/policy are ported and tested; the driver is the Tauri
   shell's to inject), and the LLM memory consolidator (`consolidate` runs extractive-only;
-  custom markdown agents fall back to general-purpose).
+  custom markdown agents fall back to general-purpose). Ported already: the cron suite
+  (`cron_create`/`cron_list`/`cron_update`/`cron_delete` over the persistent
+  `<store>/scheduledTasks` JSON store) and the plan-mode pair
+  (`enter_plan_mode`/`exit_plan_mode` with the optional host approval reviewer).
 - **Workspace/UI**: MCP task IPC (the TS `mcp-tasks` feature has no harness counterpart —
   evidence recorded in-code), synchronous `putSessionSync` (async fallback is used), PDF
   text extraction when `pdftotext` is absent (doc/rtf/html via macOS `textutil` works),

@@ -39,6 +39,8 @@ src-tauri  (Tauri v2 shell, single process)
         │    backend.rs       URL policy, OpenAI-compatible streaming client
         │    tools.rs         built-ins + permission kinds + availability tiers + plan state
         │    codeindex.rs     SymbolIndex text scan + find_symbol (CodeNav text backend)
+        │    cron.rs          cron suite over <store>/scheduledTasks (one JSON per task)
+        │    planmode.rs      enter/exit_plan_mode + host plan-approval reviewer
         │    permissions.rs   modes, rules, confinement, risk heuristics
         │    interaction.rs   approvals/questions/patch review oneshot desk
         │    checkpoints.rs   per-turn file snapshots + restore

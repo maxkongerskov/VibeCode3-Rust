@@ -222,6 +222,11 @@ pub struct HarnessSession {
     /// every `browser_*` tool fail closed with the explicit no-driver
     /// error (see the `browser` module docs).
     browser_driver: Mutex<Option<Arc<dyn crate::browser::BrowserDriver>>>,
+    /// Host plan-approval reviewer slot (Swift
+    /// `ToolContext.planApprovalReviewer`, installed by the host at
+    /// bootstrap). `None` — the VibeCode2 sidecar default — makes
+    /// `exit_plan_mode` auto-approve.
+    plan_approval_reviewer: Mutex<Option<Arc<dyn crate::planmode::PlanApprovalReviewer>>>,
     state: Mutex<SessionState>,
 }
 
@@ -460,6 +465,7 @@ impl HarnessSession {
             mcp_oauth,
             mcp_holder,
             browser_driver: Mutex::new(None),
+            plan_approval_reviewer: Mutex::new(None),
             state: Mutex::new(state),
         }))
     }
@@ -490,6 +496,28 @@ impl HarnessSession {
     /// The currently injected host browser driver, if any.
     pub fn browser_driver(&self) -> Option<Arc<dyn crate::browser::BrowserDriver>> {
         self.browser_driver.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Install (or remove) the host plan-approval reviewer for
+    /// `exit_plan_mode` (Swift `PlanApprovalReviewer`, handed to
+    /// `AgentRunBootstrap.prepareChatRun`). `None` — the sidecar default —
+    /// auto-approves every plan; a reviewer receives the complete plan text
+    /// and its verdict gates the mode-switch extras.
+    pub fn set_plan_approval_reviewer(
+        &self,
+        reviewer: Option<Arc<dyn crate::planmode::PlanApprovalReviewer>>,
+    ) {
+        if let Ok(mut slot) = self.plan_approval_reviewer.lock() {
+            *slot = reviewer;
+        }
+    }
+
+    /// The currently installed plan-approval reviewer, if any.
+    pub fn plan_approval_reviewer(&self) -> Option<Arc<dyn crate::planmode::PlanApprovalReviewer>> {
+        self.plan_approval_reviewer
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     /// Stable hash of the configuration that owns a recovery point.
@@ -1415,6 +1443,10 @@ impl HarnessSession {
                 policy: crate::browser::BrowserPolicy::from_settings(&snapshot.browser),
                 driver: self.browser_driver(),
             },
+            // Host plan-approval gate for exit_plan_mode (None today: the
+            // VibeCode2 sidecar configures no reviewer, so plans
+            // auto-approve).
+            plan_approval_reviewer: self.plan_approval_reviewer(),
         };
 
         // Swift AgentLoop: the loop owns a MemoryBackend when memoryEnabled,
