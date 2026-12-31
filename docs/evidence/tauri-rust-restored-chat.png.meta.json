@@ -1,0 +1,12 @@
+{
+  "$schema": "vibe3-evidence-provenance/1",
+  "file": "tauri-rust-restored-chat.png",
+  "captureDate": "2026-12-31",
+  "builtAt": "packaged build of the stamped revision",
+  "capturedAt": "2026-12-31 (initial-revision run)",
+  "commit": "0ad1afcaaba24d497cad9772118eae9097177562",
+  "binarySha256": "not recorded at capture time",
+  "status": "SUPERSEDED by restore-v2.png (commit 3909988)",
+  "builtInToolCatalog": 18,
+  "captureMethod": "screenshot of the packaged app window (method not recorded at capture time)"
+}

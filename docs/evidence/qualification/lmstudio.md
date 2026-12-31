@@ -1,5 +1,11 @@
 # Live-model qualification — LM Studio
 
+> **Receipt provenance** — captured on branch `port/qualification`, committed in
+> `fa12003ee24a333153a4db5d5373a5918943d0f2` (2026-12-31) · built-in tools at that revision: **50** ·
+> packaged binary sha256: **not recorded at capture time**. **Status:** current as an honest
+> "NOT RUN" receipt — no live LM Studio bytes crossed the wire at `fa12003`, and none have since;
+> re-run the flow above (now against the 52-tool catalog at HEAD `3909988`) when a server is up.
+
 **Date:** 2026-12-31 · **Endpoint:** `http://127.0.0.1:1234/v1` (LM Studio default, the URL VibeCode3's backend catalog uses)
 
 ## Result: **NOT RUN — server not available**

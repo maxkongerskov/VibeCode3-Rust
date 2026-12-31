@@ -1,5 +1,14 @@
 # Live-model qualification — Ollama
 
+> **Receipt provenance** — captured on branch `port/qualification`, committed in
+> `fa12003ee24a333153a4db5d5373a5918943d0f2` (2026-12-31) · tests at that revision: **442 passing**
+> per the README receipt of the day (the in-receipt note counts 449 unit tests) · built-in tools at
+> that revision: **50** · packaged binary sha256: **not recorded at capture time** (the binary was
+> rebuilt after the two launch-blocker fixes `7e25288` + `51fa448`; `npm run verify` PASS is recorded
+> below). **Status:** current for the live-model claims. The tool catalog has since grown to 52 with
+> 47 offered on a default-project wire — re-verified at HEAD `3909988` in
+> [`../vertical-slice-requests-v2.json`](../vertical-slice-requests-v2.json).
+
 **Date:** 2026-12-31 · **Branch:** `port/qualification` · **App:** packaged `VibeCode3.app` (cargo tauri build, `npm run verify` PASS)
 
 ## Environment

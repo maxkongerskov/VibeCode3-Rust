@@ -1,0 +1,161 @@
+{
+  "note": "Raw mock-provider request summary captured from the real packaged VibeCode3.app (Tauri) during the vertical-slice turn on 2026-12-31, commit 3909988a99d93c862482c32c074c08c82e4d7180. The packaged binary (sha256 9cd41df8ab06795e1290daf0a0d9badb5ebcb16424fe2c9a77d866d17674983e) offered the current-build tool schema on the wire: 47 tools per request (52-tool built-in catalog minus the 4 browser_* verbs gated by the project browsing switch and the deferred revise_plan unlocked only via tool_search).",
+  "probes": [
+    {
+      "path": "/v1/models",
+      "method": "GET"
+    },
+    {
+      "path": "/v1/models",
+      "method": "GET"
+    },
+    {
+      "path": "/health",
+      "method": "GET"
+    },
+    {
+      "path": "/health",
+      "method": "GET"
+    },
+    {
+      "path": "/v1/models",
+      "method": "GET"
+    },
+    {
+      "path": "/v1/models",
+      "method": "GET"
+    },
+    {
+      "path": "/health",
+      "method": "GET"
+    },
+    {
+      "path": "/health",
+      "method": "GET"
+    }
+  ],
+  "requests": [
+    {
+      "path": "/v1/chat/completions",
+      "model": "mock-model",
+      "messageCount": 2,
+      "roles": [
+        "system",
+        "user"
+      ],
+      "toolCount": 47,
+      "toolNames": [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "apply_patch",
+        "list_directory",
+        "grep_code",
+        "glob_files",
+        "run_shell",
+        "execute_code",
+        "git_status",
+        "git_diff",
+        "git_commit",
+        "create_pull_request",
+        "project_diagnostics",
+        "delete_file",
+        "move_file",
+        "create_directory",
+        "xcode_build",
+        "xcode_project_editor",
+        "load_skill",
+        "ask_user",
+        "memory_search",
+        "memory_get",
+        "memory",
+        "get_task_output",
+        "wait_tasks",
+        "kill_task",
+        "list_background_jobs",
+        "create_plan",
+        "update_todo",
+        "task",
+        "web_search",
+        "fetch_url",
+        "apple_docs",
+        "fetch_rss",
+        "read_session_context",
+        "send_message",
+        "monitor_jobs",
+        "restore_checkpoint",
+        "find_symbol",
+        "tool_search",
+        "cron_create",
+        "cron_list",
+        "cron_update",
+        "cron_delete",
+        "enter_plan_mode",
+        "exit_plan_mode"
+      ],
+      "stream": true
+    },
+    {
+      "path": "/v1/chat/completions",
+      "model": "mock-model",
+      "messageCount": 4,
+      "roles": [
+        "system",
+        "user",
+        "assistant",
+        "tool"
+      ],
+      "toolCount": 47,
+      "toolNames": [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "apply_patch",
+        "list_directory",
+        "grep_code",
+        "glob_files",
+        "run_shell",
+        "execute_code",
+        "git_status",
+        "git_diff",
+        "git_commit",
+        "create_pull_request",
+        "project_diagnostics",
+        "delete_file",
+        "move_file",
+        "create_directory",
+        "xcode_build",
+        "xcode_project_editor",
+        "load_skill",
+        "ask_user",
+        "memory_search",
+        "memory_get",
+        "memory",
+        "get_task_output",
+        "wait_tasks",
+        "kill_task",
+        "list_background_jobs",
+        "create_plan",
+        "update_todo",
+        "task",
+        "web_search",
+        "fetch_url",
+        "apple_docs",
+        "fetch_rss",
+        "read_session_context",
+        "send_message",
+        "monitor_jobs",
+        "restore_checkpoint",
+        "find_symbol",
+        "tool_search",
+        "cron_create",
+        "cron_list",
+        "cron_update",
+        "cron_delete",
+        "enter_plan_mode",
+        "exit_plan_mode"
+      ],
+      "stream": true
+    }
+  ]
+}
