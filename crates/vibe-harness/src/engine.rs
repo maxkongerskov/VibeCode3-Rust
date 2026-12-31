@@ -1547,6 +1547,11 @@ impl HarnessSession {
             if let Some(pool) = runtime.mcp.as_ref() {
                 schemas.extend(pool.tools());
             }
+            // Expose executable plugin tools discovered from the active
+            // root's .vibecoder/plugins manifests (Swift registers them
+            // as dynamic tools at session start; re-discovering per turn
+            // keeps the offer and the dispatcher in agreement).
+            schemas.extend(crate::plugin_tools::plugin_tool_schemas(&runtime.workspace));
             schemas
         };
         let tool_chars: usize = schemas
