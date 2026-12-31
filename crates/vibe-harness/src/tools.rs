@@ -278,6 +278,13 @@ pub fn permission_for(name: &str) -> Option<crate::permissions::ToolPermissionKi
     if crate::mcp::is_mcp_tool_name(name) {
         return Some(crate::permissions::ToolPermissionKind::Executes);
     }
+    // Plugin executable tools run a child process per call: same
+    // Executes classification as the Swift registry metadata
+    // (`PluginTool.install` registers `.executes`), so Plan mode blocks
+    // them and Ask mode prompts.
+    if crate::plugin_tools::is_plugin_tool_name(name) {
+        return Some(crate::permissions::ToolPermissionKind::Executes);
+    }
     None
 }
 
@@ -2622,6 +2629,13 @@ pub async fn execute_tool(
         }
     }
 
+    // Pre-edit LSP capture (sidecar DeskTools.swift wraps every tool
+    // with `DiagnosticLSP.capture` before the body runs): snapshot the
+    // original file contents for write_file / edit_file / apply_patch so
+    // the post-edit comparison can diff language-server diagnostics.
+    // A no-op unless the host configured VIBECODE(2|3)_LSP_<LANGUAGE>.
+    let lsp_documents = crate::diagnostic_lsp::capture(name, &args, runtime);
+
     let outcome = match name {
         "read_file" => tool_read_file(runtime, &args),
         "write_file" => tool_write_file(runtime, &args, cancel).await,
@@ -2697,7 +2711,25 @@ pub async fn execute_tool(
                 Err(error) => ToolOutcome::error(format!("MCP error: {error}")),
             }
         }
+        // Plugin executable tools (`plugin_<bundle>_<tool>`): dispatch
+        // re-discovers the manifest, re-checks command confinement, and
+        // spawns the plugin binary once per call (sidecar
+        // `PluginTool.install`'s dynamic executor; the permission gate,
+        // plan-mode block and repeat-failure guard run upstream in the
+        // engine like every other tool).
+        other if crate::plugin_tools::is_plugin_tool_name(other) => {
+            crate::plugin_tools::execute_plugin_tool(runtime, other, &args, cancel).await
+        }
         other => ToolOutcome::error(format!("Unknown tool `{other}`.")),
+    };
+
+    // Post-edit LSP diagnostics (sidecar DeskToolPolicy.annotated): a
+    // successful write/edit/patch gets the captured documents compared
+    // against a language server and the new issues appended.
+    let outcome = if lsp_documents.is_empty() {
+        outcome
+    } else {
+        crate::diagnostic_lsp::annotate(outcome, &lsp_documents, runtime, cancel).await
     };
 
     // PostToolUse is informational in this port: the dispatcher captures the
