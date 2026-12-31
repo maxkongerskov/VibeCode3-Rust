@@ -638,6 +638,10 @@ pub async fn handle_workspace(
                 return Ok(json!(false));
             }
             store.delete_conversation(id);
+            // Swift parity: ConversationStore.delete clears the in-session
+            // skill tool gate for the conversation (SkillToolGate.clear)
+            // so a reused id never inherits a stale allowlist.
+            vibe_harness::skillgate::SkillToolGate::shared().clear(id);
             if let Some(record) = record {
                 if record.project_id == "unbound" {
                     let scratch = store.store_path().join("scratch");

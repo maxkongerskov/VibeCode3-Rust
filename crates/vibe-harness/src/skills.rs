@@ -21,6 +21,11 @@ pub struct DiscoveredSkill {
     pub scope: SkillScope,
     pub model_invocable: bool,
     pub managed: bool,
+    /// Tool allowlist from frontmatter (`allowed-tools`). Empty = no extra
+    /// session restriction; enforced in-session by the skill tool gate
+    /// (last successful `load_skill` wins; not persisted) — Swift
+    /// `DiscoveredSkill.allowedTools`.
+    pub allowed_tools: Vec<String>,
 }
 
 const ROOT_SEGMENTS: &[&[&str]] = &[
@@ -63,6 +68,7 @@ fn scan_root(dir: &Path, scope: SkillScope, managed_root: Option<&Path>, out: &m
             scope,
             model_invocable: !parsed.disable_model_invocation,
             managed,
+            allowed_tools: parsed.allowed_tools,
         });
     }
 }
@@ -72,6 +78,7 @@ struct ParsedSkill {
     description: String,
     body: String,
     disable_model_invocation: bool,
+    allowed_tools: Vec<String>,
 }
 
 fn parse_skill_md(text: &str, dir: &Path) -> ParsedSkill {
@@ -84,6 +91,8 @@ fn parse_skill_md(text: &str, dir: &Path) -> ParsedSkill {
     let mut name = fallback_name;
     let mut description = String::new();
     let mut disable = false;
+    let mut allowed_dash: Option<String> = None;
+    let mut allowed_under: Option<String> = None;
     let mut body = normalized.clone();
 
     if normalized.starts_with("---\n") {
@@ -120,6 +129,44 @@ fn parse_skill_md(text: &str, dir: &Path) -> ParsedSkill {
                     } else {
                         parts.join("\n")
                     };
+                } else if value.is_empty() {
+                    // YAML block list: `key:` followed by indented `- item`
+                    // lines (Swift parseFrontmatterFields' empty-value
+                    // branch — the Grok/Claude `allowed-tools:` format).
+                    // Empty lines inside the block are consumed; a
+                    // non-indented line closes it.
+                    let mut items: Vec<String> = Vec::new();
+                    while let Some(next) = lines.peek() {
+                        let item_line = next.trim();
+                        if item_line.is_empty() {
+                            lines.next();
+                            continue;
+                        }
+                        if !next.chars().next().is_some_and(char::is_whitespace) {
+                            break;
+                        }
+                        if item_line.starts_with('-') {
+                            let mut item = item_line
+                                .trim_start_matches(|c: char| c == '-' || c.is_whitespace())
+                                .to_string();
+                            if (item.starts_with('"') && item.ends_with('"') && item.len() >= 2)
+                                || (item.starts_with('\'')
+                                    && item.ends_with('\'')
+                                    && item.len() >= 2)
+                            {
+                                item = item[1..item.len() - 1].to_string();
+                            }
+                            if !item.is_empty() {
+                                items.push(item);
+                            }
+                            lines.next();
+                            continue;
+                        }
+                        break;
+                    }
+                    if !items.is_empty() {
+                        value = items.join("\n");
+                    }
                 } else if (value.starts_with('"') && value.ends_with('"'))
                     || (value.starts_with('\'') && value.ends_with('\''))
                 {
@@ -133,11 +180,28 @@ fn parse_skill_md(text: &str, dir: &Path) -> ParsedSkill {
                     "disable-model-invocation" => {
                         disable = matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1");
                     }
+                    "allowed-tools" => allowed_dash = Some(value.clone()),
+                    "allowed_tools" => allowed_under = Some(value.clone()),
                     _ => {}
                 }
             }
         }
     }
+
+    // Swift `firstFrontmatterValue(fields, keys: ["allowed-tools",
+    // "allowed_tools"])`: the first non-empty value among the alias keys
+    // wins (a blank `allowed-tools:` falls through to `allowed_tools`),
+    // then `parseAllowedTools` normalizes it into name list.
+    let allowed_tools = match allowed_dash
+        .as_deref()
+        .filter(|raw| !raw.trim().is_empty())
+        .or(allowed_under
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty()))
+    {
+        Some(raw) => parse_allowed_tools(raw),
+        None => Vec::new(),
+    };
 
     if description.is_empty() {
         for line in body.lines() {
@@ -155,7 +219,58 @@ fn parse_skill_md(text: &str, dir: &Path) -> ParsedSkill {
         description,
         body,
         disable_model_invocation: disable,
+        allowed_tools,
     }
+}
+
+/// Trimmed unique names from a skill's `allowed-tools`. `None` means no
+/// extra session restriction (empty list). Does not add `load_skill`;
+/// [`crate::skillgate::SkillToolGate::record`] unions that name when
+/// storing (Swift `SkillDiscovery.sessionToolAllowlist`).
+pub fn session_tool_allowlist(allowed_tools: &[String]) -> Option<HashSet<String>> {
+    let mut seen = HashSet::new();
+    for raw in allowed_tools {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        seen.insert(name.to_string());
+    }
+    if seen.is_empty() { None } else { Some(seen) }
+}
+
+/// `allowed-tools` as a YAML-ish list or comma/space-separated string
+/// (Swift `SkillDiscovery.parseAllowedTools`): optional `[...]` brackets,
+/// leading block-list dashes, surrounding quotes, `,`/`;`/newline/whitespace
+/// separators; every part is trimmed and empty parts are dropped.
+pub fn parse_allowed_tools(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Inline YAML list: [a, b] or - a\n- b (block already joined with \n).
+    let text = if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    text.split(|c: char| c == ',' || c == ';' || c == '\n' || c.is_whitespace())
+        .filter_map(|part| {
+            let mut out = part.trim();
+            out = out.trim_start_matches(|c: char| c == '-' || c.is_whitespace());
+            if (out.starts_with('"') && out.ends_with('"') && out.len() >= 2)
+                || (out.starts_with('\'') && out.ends_with('\'') && out.len() >= 2)
+            {
+                out = &out[1..out.len() - 1];
+            }
+            let out = out.trim();
+            if out.is_empty() {
+                None
+            } else {
+                Some(out.to_string())
+            }
+        })
+        .collect()
 }
 
 /// Discover model-visible skills in precedence order: worktree, project,
@@ -287,6 +402,111 @@ mod tests {
         assert!(demo.managed);
         let index = index_block(&skills, false).unwrap();
         assert!(index.contains("- `demo`: A test skill"));
+    }
+
+    fn write_skill(root: &Path, dir: &str, markdown: &str) {
+        let skill_dir = root.join(format!(".vibecoder/skills/{dir}"));
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), markdown).unwrap();
+    }
+
+    #[test]
+    fn parses_allowed_tools_comma_separated() {
+        let temp = tempfile::tempdir().unwrap();
+        write_skill(
+            temp.path(),
+            "gated",
+            "---\nname: gated\ndescription: Limits tools\nallowed-tools: read_file, grep_code\n---\n\nBody.\n",
+        );
+        let skills = discover(temp.path(), None);
+        let gated = skills.iter().find(|skill| skill.name == "gated").unwrap();
+        assert_eq!(gated.allowed_tools, vec!["read_file".to_string(), "grep_code".to_string()]);
+    }
+
+    #[test]
+    fn allowed_tools_missing_key_yields_empty_list() {
+        let temp = tempfile::tempdir().unwrap();
+        write_skill(temp.path(), "open", "---\nname: open\ndescription: Free\n---\n\nBody.\n");
+        let skills = discover(temp.path(), None);
+        let open = skills.iter().find(|skill| skill.name == "open").unwrap();
+        assert!(open.allowed_tools.is_empty());
+        assert_eq!(session_tool_allowlist(&open.allowed_tools), None);
+    }
+
+    #[test]
+    fn allowed_tools_accepts_swift_parser_forms() {
+        // Block list (Grok/Claude `allowed-tools:` + indented `- item`).
+        let block = parse_allowed_tools("read_file\ngrep_code");
+        assert_eq!(block, vec!["read_file".to_string(), "grep_code".to_string()]);
+        // Inline YAML brackets.
+        let brackets = parse_allowed_tools("[read_file, grep_code]");
+        assert_eq!(brackets, vec!["read_file".to_string(), "grep_code".to_string()]);
+        // Semicolons, quotes, dashes, blanks, dedup — same rules as Swift.
+        let messy = parse_allowed_tools("\"read_file\"; 'grep_code' , -  write_file ,,  ");
+        assert_eq!(
+            messy,
+            vec![
+                "read_file".to_string(),
+                "grep_code".to_string(),
+                "write_file".to_string()
+            ]
+        );
+        // Whitespace-only value parses to no restriction.
+        assert!(parse_allowed_tools("   ").is_empty());
+    }
+
+    #[test]
+    fn allowed_tools_block_list_frontmatter_parses_end_to_end() {
+        let temp = tempfile::tempdir().unwrap();
+        write_skill(
+            temp.path(),
+            "blocked",
+            "---\nname: blocked\ndescription: Block list form\nallowed-tools:\n  - read_file\n  - grep_code\n---\n\nBody.\n",
+        );
+        let skills = discover(temp.path(), None);
+        let blocked = skills.iter().find(|skill| skill.name == "blocked").unwrap();
+        assert_eq!(blocked.allowed_tools, vec!["read_file".to_string(), "grep_code".to_string()]);
+    }
+
+    #[test]
+    fn allowed_tools_dash_key_wins_and_blank_falls_through() {
+        let temp = tempfile::tempdir().unwrap();
+        // Both alias keys non-empty: `allowed-tools` has priority
+        // (Swift firstFrontmatterValue key order).
+        write_skill(
+            temp.path(),
+            "both",
+            "---\nname: both\ndescription: Both keys\nallowed-tools: read_file\nallowed_tools: grep_code\n---\n\nBody.\n",
+        );
+        // A blank `allowed-tools:` falls through to `allowed_tools`.
+        write_skill(
+            temp.path(),
+            "alias",
+            "---\nname: alias\ndescription: Alias keys\nallowed-tools:\nallowed_tools: grep_code\n---\n\nBody.\n",
+        );
+        let skills = discover(temp.path(), None);
+        let both = skills.iter().find(|skill| skill.name == "both").unwrap();
+        assert_eq!(both.allowed_tools, vec!["read_file".to_string()]);
+        let alias = skills.iter().find(|skill| skill.name == "alias").unwrap();
+        assert_eq!(alias.allowed_tools, vec!["grep_code".to_string()]);
+    }
+
+    #[test]
+    fn session_tool_allowlist_trims_dedupes_and_treats_blank_as_none() {
+        let list = vec![
+            " read_file ".to_string(),
+            "read_file".to_string(),
+            String::new(),
+            "   ".to_string(),
+        ];
+        let mut expected = HashSet::new();
+        expected.insert("read_file".to_string());
+        assert_eq!(session_tool_allowlist(&list), Some(expected));
+        assert_eq!(session_tool_allowlist(&[]), None);
+        assert_eq!(
+            session_tool_allowlist(&[String::new(), " \t ".to_string()]),
+            None
+        );
     }
 }
 

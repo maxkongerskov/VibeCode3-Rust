@@ -1229,6 +1229,9 @@ impl HarnessSession {
                 .map(|state| Arc::clone(&state.plan))
                 .unwrap_or_else(|_| Arc::new(Mutex::new(None))),
             hooks: Arc::clone(&self.hooks),
+            conversation_id: self.id.clone(),
+            disabled_tools: Arc::new(snapshot.disabled_tools.clone()),
+            skill_gate: crate::skillgate::SkillToolGate::shared(),
             mcp: mcp_pool,
             // Subagent spawn inputs (Swift: what TaskTool captures from
             // ToolContext for SubAgentRunner). Depth 0 = parent loop.
