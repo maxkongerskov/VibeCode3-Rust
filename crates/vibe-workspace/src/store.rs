@@ -264,7 +264,11 @@ fn sanitize_worktree(value: &Value) -> Option<WorktreeRef> {
     let object = value.as_object()?;
     let path = normalize_absolute(object.get("path")?.as_str()?)?;
     let branch = object.get("branch")?.as_str()?.to_string();
-    let rest = branch.strip_prefix("vibecode2/")?;
+    // Both the vibecode3/ prefix (this harness) and the legacy vibecode2/
+    // prefix (VibeCode2-created worktrees) name valid session worktrees.
+    let rest = branch
+        .strip_prefix("vibecode3/")
+        .or_else(|| branch.strip_prefix("vibecode2/"))?;
     if rest.is_empty()
         || rest.len() > 80
         || !rest
@@ -510,22 +514,50 @@ fn sanitize_conversation(value: &Value, id: &str) -> Option<ConversationFile> {
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct WorkspaceStore {
     dir: PathBuf,
+    /// Serializes read-modify-write cycles (sessions, projects, automations).
+    /// The audit found concurrent IPC (two chats flushing, scheduler vs
+    /// renderer) silently lost updates with last-writer-wins.
+    /// Arc Mutex: cheap to share across Tauri state, not Clone-able.
+    lock: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+impl Clone for WorkspaceStore {
+    fn clone(&self) -> Self {
+        Self {
+            dir: self.dir.clone(),
+            lock: std::sync::Arc::clone(&self.lock),
+        }
+    }
 }
 
 impl WorkspaceStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        let dir = dir.into();
-        let _ = fs::create_dir_all(&dir);
-        let _ = fs::create_dir_all(dir.join("conversations"));
-        let _ = fs::create_dir_all(dir.join("scratch"));
-        Self { dir }
+        let store = Self {
+            dir: dir.into(),
+            lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        };
+        let _ = fs::create_dir_all(&store.dir);
+        let _ = fs::create_dir_all(store.dir.join("conversations"));
+        let _ = fs::create_dir_all(store.dir.join("scratch"));
+        store
     }
 
     pub fn store_path(&self) -> &Path {
         &self.dir
+    }
+
+    /// Acquire the store's serialization lock for a read-modify-write cycle.
+    /// Hold the guard for the whole read→modify→write sequence; concurrent
+    /// IPC (session flushes, scheduler, automation completions) then queue
+    /// instead of silently losing updates.
+    pub fn mutation_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        match self.lock.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        }
     }
 
     pub fn worktrees_root(&self) -> PathBuf {
@@ -1316,5 +1348,77 @@ mod tests {
         assert_eq!(store.api_key(BackendKind::Openai).as_deref(), Some("sk-test"));
         let loaded = store.load();
         assert!(loaded.get("apiKeys").is_none());
+    }
+}
+
+#[cfg(test)]
+mod worktree_regression_tests {
+    use super::*;
+
+    /// Regression for the audit's CRITICAL finding: worktree chats could
+    /// never be saved because the sanitizer rejected vibecode3/ branches
+    /// while worktree.rs generates them.
+    #[test]
+    fn worktree_session_with_vibecode3_branch_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        let record = SessionRecord {
+            id: "s-worktree-test".into(),
+            title: "Worktree chat".into(),
+            project_id: "p-test".into(),
+            project_root: temp.path().join("project").to_string_lossy().to_string(),
+            workdir: temp.path().join("wt").to_string_lossy().to_string(),
+            worktree: Some(WorktreeRef {
+                path: temp.path().join("wt").to_string_lossy().to_string(),
+                branch: "vibecode3/s-worktree-test".into(),
+                base: "main".into(),
+                created_at: 1,
+            }),
+            backend: BackendConfig { kind: vibe_protocol::BackendKind::Ollama, base_url: None, api_key: None },
+            model_id: None,
+            modes: WorkspaceModes { think: "medium".into(), verbose: "standard".into(), permission: "approve".into(), focus: false },
+            created_at: 1,
+            updated_at: 2,
+            preview: "hello".into(),
+            turns: 1,
+            pinned: None,
+            queued: None,
+        };
+        assert!(store.write_sessions(&[record.clone()]).is_ok());
+        let loaded = store.read_sessions();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].worktree.as_ref().unwrap().branch, "vibecode3/s-worktree-test");
+    }
+
+    /// Legacy vibecode2/ branches still round-trip (VibeCode2-created worktrees).
+    #[test]
+    fn legacy_vibecode2_branch_still_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        let record = SessionRecord {
+            id: "s-legacy".into(),
+            title: "Legacy".into(),
+            project_id: "p-test".into(),
+            project_root: temp.path().to_string_lossy().to_string(),
+            workdir: temp.path().to_string_lossy().to_string(),
+            worktree: Some(WorktreeRef {
+                path: temp.path().to_string_lossy().to_string(),
+                branch: "vibecode2/s-legacy".into(),
+                base: "main".into(),
+                created_at: 1,
+            }),
+            backend: BackendConfig { kind: vibe_protocol::BackendKind::Ollama, base_url: None, api_key: None },
+            model_id: None,
+            modes: WorkspaceModes { think: "medium".into(), verbose: "standard".into(), permission: "approve".into(), focus: false },
+            created_at: 1,
+            updated_at: 2,
+            preview: "legacy".into(),
+            turns: 0,
+            pinned: None,
+            queued: None,
+        };
+        assert!(store.write_sessions(&[record]).is_ok());
+        let loaded = store.read_sessions();
+        assert_eq!(loaded[0].worktree.as_ref().unwrap().branch, "vibecode2/s-legacy");
     }
 }

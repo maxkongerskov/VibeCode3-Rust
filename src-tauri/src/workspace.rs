@@ -241,6 +241,9 @@ fn write_session_put(
     conversation: Option<&ConversationFile>,
 ) -> bool {
     let store = &state.store;
+    // Serialize the read-modify-write: concurrent chat flushes otherwise
+    // silently lose each other's updates (audit finding, HIGH #3).
+    let _guard = store.mutation_lock();
     let mut sessions = store.read_sessions();
     if record.id.is_empty() || record.project_id.is_empty() {
         return false;
