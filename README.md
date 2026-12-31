@@ -58,12 +58,9 @@ renderer snapshots.
 - **MCP clients**: stdio JSON-RPC + Streamable HTTP + legacy SSE transports, per-turn pool,
   `server__tool` namespaced schemas and dispatch, 65,536-byte output budget with head+tail
   elision, per-tool timeouts (30/120s), server validation (≤50, name rules).
-- **26 built-in tools**: `read_file`, `write_file`, `edit_file`, `apply_patch`,
-  `list_directory`, `grep_code`, `glob_files`, `run_shell`, `git_status`, `git_diff`,
-  `git_commit`, `create_pull_request`, `execute_code`, `project_diagnostics`,
-  `delete_file`, `move_file`, `create_directory`, `load_skill`, `ask_user`, `create_plan`,
-  `update_todo`, `revise_plan`, `get_task_output`, `wait_tasks`, `kill_task`,
-  `list_background_jobs`.
+- **30 built-in tools**: the 26 above plus `task` (subagents with explore/plan/general-
+  purpose toolsets, foreground + background) and `memory`/`memory_search`/`memory_get`
+  (hybrid recall with Swift's exact scoring, extractive dream consolidation).
 - **Permissions and safety**: `plan`/`ask`/`approve`/`auto`/`full` + legacy modes; deny/ask
   rules; workspace write confinement; Ask-mode approval + patch-review events; Always/Never
   grants; fail-closed cancellation; macOS Seatbelt write fence for `run_shell` when sandboxed;
@@ -93,10 +90,10 @@ cargo tauri build      # release binary, VibeCode3.app and DMG
 npm run verify         # native bundle assertions: no sidecar / no libswift
 ```
 
-- `cargo test --workspace`: **180 passing** (157 harness unit incl. provider wire,
-  journal, compaction, hooks, edit cascade, MCP, extra tools + 9 harness integration with a
-  real TCP mock provider + 12 workspace/store/worktree/automations/attachments + 2 model
-  probe/catalog).
+- `cargo test --workspace`: **232 passing** (203 harness unit incl. provider wire,
+  journal, compaction, hooks, edit cascade, MCP, extra tools, memory, subagents
+  + 15 harness integration with real TCP mock providers (session, subagents)
+  + 12 workspace/store/worktree/automations/attachments + 2 model probe/catalog).
 - `npm run test:js`: **385 passing in 37 files** — VibeCode2's module suite (transcript,
   modes, permissions, composer, session/workspace, engine-bridge pure surface, projects,
   protocol, design-system) ported to vitest; 23 sidecar/Electron-main/benchmark-only test
@@ -117,10 +114,10 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 These return explicit errors/defaults in this build — they never pretend to work:
 
 - **Engine**: MCP OAuth coordinator/token store/callback server, cross-turn session-shared
-  MCP pools, browser tools, computer-use tools, subagents/`task` tool, the LLM memory
-  consolidator (the memory backend, `memory`/`memory_search`/`memory_get` tools and the
-  extractive dream are ported — `consolidate` runs extractive-only), provider
-  compatibility overrides, prompt-cache keys per transport,
+  MCP pools, browser tools, computer-use tools, the LLM memory consolidator (the memory
+  backend, `memory`/`memory_search`/`memory_get` tools, the extractive dream and the
+  `task` subagent tool with explore/plan/general-purpose toolsets are ported —
+  `consolidate` runs extractive-only; custom markdown agents fall back to general-purpose),
   list-models enrichment parity (LM Studio/Ollama native APIs), tool allowlist gating after
   `load_skill`.
 - **Workspace/UI**: remote control gateways, MCP OAuth/tasks UI, folder selection in the
