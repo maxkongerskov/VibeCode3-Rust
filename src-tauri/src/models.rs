@@ -216,38 +216,84 @@ fn string_field(item: &Map<String, Value>, keys: &[&str]) -> Option<String> {
     None
 }
 
-fn probed_model(item: &Map<String, Value>) -> Option<Value> {
-    let id = item
-        .get("id")
-        .or_else(|| item.get("name"))
-        .or_else(|| item.get("model"))
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
-    if id.is_empty() || is_embedding_model_id(&id) {
+/// Read a provider's loaded/resident hint without inventing one when it is
+/// absent (TS `loadedFlagFromItem`): `loaded` bool, `status.value`, `state`
+/// string, then `loaded_instances` presence.
+fn loaded_flag_from_item(item: &Map<String, Value>) -> Option<bool> {
+    if let Some(Value::Bool(loaded)) = item.get("loaded") {
+        return Some(*loaded);
+    }
+    if let Some(Value::Object(status)) = item.get("status") {
+        if let Some(Value::String(value)) = status.get("value") {
+            match value.trim().to_lowercase().as_str() {
+                "loaded" => return Some(true),
+                "unloaded" | "not-loaded" | "not loaded" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+    if let Some(Value::String(state)) = item.get("state") {
+        match state.trim().to_lowercase().as_str() {
+            "loaded" | "ready" => return Some(true),
+            "unloaded" | "not-loaded" | "not loaded" => return Some(false),
+            _ => {}
+        }
+    }
+    if let Some(Value::Array(instances)) = item.get("loaded_instances") {
+        return Some(!instances.is_empty());
+    }
+    None
+}
+
+/// Parse a human parameter label ("8.0B", "26B-A4B", "671B", "500M") into
+/// billions (TS `parseParameterCountB`).
+fn parse_parameter_count_b(value: &Value) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        return if number.is_finite() && number > 0.0 {
+            Some(number)
+        } else {
+            None
+        };
+    }
+    let text = value.as_str()?;
+    let regex = Regex::new(r"(?i)([0-9]+(?:\.[0-9]+)?)\s*([BM])").ok()?;
+    let captures = regex.captures(text)?;
+    let number: f64 = captures[1].parse().ok()?;
+    if !number.is_finite() || number <= 0.0 {
         return None;
     }
+    // TS: Number((n / 1000).toFixed(3)) — millions scaled to billions,
+    // rounded to the same 3 decimals.
+    if captures[2].eq_ignore_ascii_case("M") {
+        Some(number.round() / 1000.0)
+    } else {
+        Some(number)
+    }
+}
+
+/// Quantization labels arrive as strings or `{name}` objects (TS `quantizationLabel`).
+fn quantization_label(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Some(Value::Object(object)) => string_field(object, &["name"]),
+        _ => None,
+    }
+}
+
+fn finalize_probed_model(object: &mut Map<String, Value>) {
+    let id = object.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
     let catalog = lookup_catalog(&id);
-    let (tools, vision, thinking) = parse_capabilities(item);
-    let mut context_length = advertised_context_length(item);
-    let mut context_from_catalog = false;
-    let mut parameter_count_b = parse_parameter_count(item, &id);
-    let mut supports_tools = tools;
-    let mut supports_vision = vision;
-    let mut supports_thinking = thinking;
-    let mut family = string_field(item, &["family", "architecture"]);
-    let mut quantization = string_field(item, &["quantization", "quantization_level", "quant"]);
-    let runtime = string_field(item, &["runtime", "owned_by", "provider"]);
-    let loaded = item
-        .get("loaded")
+    let mut context_length = object.get("contextLength").and_then(Value::as_i64);
+    let mut context_from_catalog = object
+        .get("contextFromCatalog")
         .and_then(Value::as_bool)
-        .or_else(|| {
-            item.get("status")
-                .and_then(Value::as_object)
-                .and_then(|status| status.get("value"))
-                .and_then(Value::as_str)
-                .map(|value| matches!(value.trim().to_lowercase().as_str(), "loaded" | "ready" | "idle"))
-        });
+        .unwrap_or(false);
+    let mut parameter_count_b = object.get("parameterCountB").and_then(Value::as_f64);
+    let mut supports_tools = object.get("supportsTools").and_then(Value::as_bool);
+    let mut supports_thinking = object.get("supportsThinking").and_then(Value::as_bool);
+    let mut supports_vision = object.get("supportsVision").and_then(Value::as_bool);
+    let mut family = object.get("family").and_then(Value::as_str).map(str::to_string);
+    let mut quantization = object.get("quantization").and_then(Value::as_str).map(str::to_string);
 
     if let Some(catalog) = catalog {
         if context_length.is_none() {
@@ -282,74 +328,113 @@ fn probed_model(item: &Map<String, Value>) -> Option<Value> {
         }
     }
 
+    // The merged models.dev-style profile: catalog ⊕ advertised (runtime
+    // patch) ⊕ resolved fields — never exposing undefined catalog fields.
     let mut profile = catalog.cloned().unwrap_or_else(|| json!({}));
     if let Some(map) = profile.as_object_mut() {
-        if let Some(value) = context_length {
-            map.insert("contextLength".into(), json!(value));
+        if let Some(Value::Object(advertised)) = object.get("profile") {
+            for (key, value) in advertised {
+                if !value.is_null() {
+                    map.insert(key.clone(), value.clone());
+                }
+            }
         }
-        if let Some(value) = parameter_count_b {
-            map.insert("parameterCountB".into(), json!(value));
-        }
-        if let Some(value) = supports_tools {
-            map.insert("supportsTools".into(), json!(value));
-        }
-        if let Some(value) = supports_thinking {
-            map.insert("supportsThinking".into(), json!(value));
-        }
-        if let Some(value) = supports_vision {
-            map.insert("supportsVision".into(), json!(value));
-        }
-        if let Some(value) = family.as_ref() {
-            map.insert("family".into(), json!(value));
-        }
-        if let Some(value) = quantization.as_ref() {
-            map.insert("quantization".into(), json!(value));
-        }
-        if let Some(value) = runtime.as_ref() {
-            map.insert("runtime".into(), json!(value));
-        }
-        if let Some(value) = loaded {
-            map.insert("loaded".into(), json!(value));
+        for (key, value) in [
+            ("contextLength", context_length.map(|value| json!(value))),
+            ("parameterCountB", parameter_count_b.map(|value| json!(value))),
+            ("supportsTools", supports_tools.map(|value| json!(value))),
+            ("supportsThinking", supports_thinking.map(|value| json!(value))),
+            ("supportsVision", supports_vision.map(|value| json!(value))),
+            ("family", family.clone().map(|value| json!(value))),
+            ("quantization", quantization.clone().map(|value| json!(value))),
+            (
+                "runtime",
+                object.get("runtime").filter(|value| !value.is_null()).cloned(),
+            ),
+            (
+                "loaded",
+                object.get("loaded").filter(|value| !value.is_null()).cloned(),
+            ),
+        ] {
+            if let Some(value) = value {
+                map.insert(key.into(), value);
+            }
         }
     }
     let has_profile = profile.as_object().map(|map| !map.is_empty()).unwrap_or(false);
 
-    let mut model = Map::new();
-    model.insert("id".into(), json!(id));
-    model.insert("displayName".into(), json!(id));
-    if let Some(value) = context_length {
-        model.insert("contextLength".into(), json!(value));
-    }
+    let write = |object: &mut Map<String, Value>, key: &str, value: Option<Value>| {
+        match value {
+            Some(value) => {
+                object.insert(key.into(), value);
+            }
+            None => {
+                object.remove(key);
+            }
+        }
+    };
+    write(object, "contextLength", context_length.map(|value| json!(value)));
+    write(object, "parameterCountB", parameter_count_b.map(|value| json!(value)));
+    write(object, "supportsTools", supports_tools.map(|value| json!(value)));
+    write(object, "supportsThinking", supports_thinking.map(|value| json!(value)));
+    write(object, "supportsVision", supports_vision.map(|value| json!(value)));
+    write(object, "family", family.map(|value| json!(value)));
+    write(object, "quantization", quantization.map(|value| json!(value)));
     if context_from_catalog {
-        model.insert("contextFromCatalog".into(), json!(true));
-    }
-    if let Some(value) = parameter_count_b {
-        model.insert("parameterCountB".into(), json!(value));
-    }
-    if let Some(value) = supports_tools {
-        model.insert("supportsTools".into(), json!(value));
-    }
-    if let Some(value) = supports_thinking {
-        model.insert("supportsThinking".into(), json!(value));
-    }
-    if let Some(value) = supports_vision {
-        model.insert("supportsVision".into(), json!(value));
-    }
-    if let Some(value) = family {
-        model.insert("family".into(), json!(value));
-    }
-    if let Some(value) = quantization {
-        model.insert("quantization".into(), json!(value));
-    }
-    if let Some(value) = runtime {
-        model.insert("runtime".into(), json!(value));
-    }
-    if let Some(value) = loaded {
-        model.insert("loaded".into(), json!(value));
+        object.insert("contextFromCatalog".into(), json!(true));
+    } else {
+        object.remove("contextFromCatalog");
     }
     if has_profile {
-        model.insert("profile".into(), profile);
+        object.insert("profile".into(), profile);
+    } else {
+        object.remove("profile");
     }
+}
+
+fn probed_model(item: &Map<String, Value>) -> Option<Value> {
+    let id = item
+        .get("id")
+        .or_else(|| item.get("name"))
+        .or_else(|| item.get("model"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if id.is_empty() || is_embedding_model_id(&id) {
+        return None;
+    }
+    let (tools, vision, thinking) = parse_capabilities(item);
+    let mut model = Map::new();
+    model.insert("id".into(), json!(id.clone()));
+    model.insert("displayName".into(), json!(id));
+    if let Some(value) = advertised_context_length(item) {
+        model.insert("contextLength".into(), json!(value));
+    }
+    if let Some(value) = parse_parameter_count(item, &id) {
+        model.insert("parameterCountB".into(), json!(value));
+    }
+    if let Some(value) = tools {
+        model.insert("supportsTools".into(), json!(value));
+    }
+    if let Some(value) = thinking {
+        model.insert("supportsThinking".into(), json!(value));
+    }
+    if let Some(value) = vision {
+        model.insert("supportsVision".into(), json!(value));
+    }
+    if let Some(value) = string_field(item, &["family", "architecture"]) {
+        model.insert("family".into(), json!(value));
+    }
+    if let Some(value) = string_field(item, &["quantization", "quantization_level", "quant"]) {
+        model.insert("quantization".into(), json!(value));
+    }
+    if let Some(value) = string_field(item, &["runtime", "owned_by", "provider"]) {
+        model.insert("runtime".into(), json!(value));
+    }
+    if let Some(value) = loaded_flag_from_item(item) {
+        model.insert("loaded".into(), json!(value));
+    }
+    finalize_probed_model(&mut model);
     Some(Value::Object(model))
 }
 
@@ -374,6 +459,585 @@ fn parse_models_payload(payload: &Value) -> Vec<Value> {
         }
     }
     out
+}
+
+// ───────────────────── kind-specific enrichment (TS models.ts) ─────────────────────
+//
+// Ported from `parseLmStudioV0/V1Models`, `parseOllamaTags/Show/Ps`,
+// `enrichLmStudio`/`enrichOllama`/`enrichVllm` in
+// `src/modules/engine-bridge/models.ts`: which native endpoints each kind
+// answers, how patches merge over the generic `/v1/models` inventory, and
+// what wins (runtime values over catalog defaults).
+
+/// TS `nativeRoot`: the server root under `/v1` (native APIs live beside it).
+fn native_root(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.len() >= 3 && trimmed[trimmed.len() - 3..].eq_ignore_ascii_case("/v1") {
+        trimmed[..trimmed.len() - 3].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Merge a native patch over a model (TS `mergeModel`): a runtime context
+/// length displaces any catalog fallback, and defined patch fields win.
+fn merge_model_patch(target: &mut Value, patch: &Map<String, Value>) {
+    let Some(object) = target.as_object_mut() else { return };
+    if patch.get("contextLength").is_some_and(|value| !value.is_null()) {
+        object.remove("contextFromCatalog");
+    }
+    for (key, value) in patch {
+        if !value.is_null() {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// TS `upsertModel`: merge into the lowercase-id match or create the model.
+fn upsert_model(models: &mut Vec<Value>, by_id: &mut HashMap<String, usize>, id: &str, patch: Map<String, Value>) {
+    let key = id.to_lowercase();
+    if let Some(index) = by_id.get(&key).copied() {
+        merge_model_patch(&mut models[index], &patch);
+        return;
+    }
+    let mut model = Map::new();
+    model.insert("id".into(), json!(id));
+    model.insert("displayName".into(), json!(id));
+    let mut value = Value::Object(model);
+    merge_model_patch(&mut value, &patch);
+    by_id.insert(key, models.len());
+    models.push(value);
+}
+
+fn index_models(models: &[Value]) -> HashMap<String, usize> {
+    models
+        .iter()
+        .enumerate()
+        .filter_map(|(index, model)| {
+            model
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| (id.to_lowercase(), index))
+        })
+        .collect()
+}
+
+/// TS `applyCatalogDefaults` + the sort every enriched list ends with.
+fn finalize_and_sort(models: &mut Vec<Value>) {
+    for model in models.iter_mut() {
+        if let Some(object) = model.as_object_mut() {
+            finalize_probed_model(object);
+        }
+    }
+    models.sort_by(|a, b| {
+        let a_id = a.get("id").and_then(Value::as_str).unwrap_or_default();
+        let b_id = b.get("id").and_then(Value::as_str).unwrap_or_default();
+        a_id.to_lowercase()
+            .cmp(&b_id.to_lowercase())
+            .then_with(|| a_id.cmp(b_id))
+    });
+}
+
+/// TS `advertisedReasoningProfile`: map a server's effort-level list onto the
+/// catalog ladder; a bare on/off presence flag is not a ladder.
+fn advertised_reasoning_profile(levels: Option<&Value>, default_level: Option<&Value>, always_on: Option<&Value>) -> Option<Value> {
+    let aliases = |raw: &str| -> Option<&'static str> {
+        match raw.trim().to_lowercase().as_str() {
+            "none" | "off" | "disabled" => Some("off"),
+            "minimal" | "lowest" | "low" => Some("low"),
+            "medium" | "med" => Some("medium"),
+            "high" | "highest" => Some("high"),
+            "xhigh" | "max" => Some("max"),
+            _ => None,
+        }
+    };
+    let raw_levels = levels.and_then(Value::as_array).map(|list| {
+        list.iter()
+            .filter_map(Value::as_str)
+            .filter_map(|raw| aliases(raw))
+            .collect::<Vec<&'static str>>()
+    });
+    let mut mapped: Vec<&'static str> = raw_levels.unwrap_or_default();
+    if !mapped.iter().any(|level| *level != "off") {
+        return None;
+    }
+    if always_on == Some(&Value::Bool(false)) {
+        mapped.push("off");
+    }
+    let ladder = ["off", "low", "medium", "high", "max"];
+    let levels: Vec<&str> = ladder
+        .iter()
+        .copied()
+        .filter(|level| mapped.contains(level))
+        .collect();
+    let default_level = default_level
+        .and_then(Value::as_str)
+        .and_then(aliases)
+        .filter(|level| levels.contains(level))
+        .or_else(|| {
+            if levels.contains(&"medium") {
+                Some("medium")
+            } else if levels.contains(&"high") {
+                Some("high")
+            } else {
+                levels.iter().find(|level| **level != "off").copied().or(levels.first().copied())
+            }
+        })?;
+    Some(json!({
+        "toggle": levels.contains(&"off"),
+        "levels": levels,
+        "defaultLevel": default_level
+    }))
+}
+
+/// LM Studio `/api/v1/models` — rich capability/context/parameter metadata
+/// (TS `parseLmStudioV1Models`). Embedding-type entries are skipped.
+fn parse_lm_studio_v1_models(json: &Value) -> Vec<(String, Map<String, Value>)> {
+    let Some(list) = json.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in list {
+        let Some(item) = entry.as_object() else { continue };
+        let Some(id) = string_field(item, &["key", "id"]) else { continue };
+        let entry_type = item.get("type").and_then(Value::as_str).unwrap_or_default().to_lowercase();
+        if !entry_type.is_empty() && entry_type != "llm" && entry_type != "vlm" {
+            continue;
+        }
+        let mut patch = Map::new();
+        if let Some(display_name) = string_field(item, &["display_name", "displayName", "name"]) {
+            if display_name != id {
+                patch.insert("displayName".into(), json!(display_name));
+            }
+        }
+        let params = item
+            .get("params_string")
+            .filter(|value| !value.is_null())
+            .or_else(|| item.get("paramsString"))
+            .and_then(parse_parameter_count_b);
+        let max_context = int_field(item, &["max_context_length", "maxContextLength"]);
+        if let Some(Value::Array(instances)) = item.get("loaded_instances") {
+            patch.insert("loaded".into(), json!(!instances.is_empty()));
+            let loaded_context = instances.first().and_then(Value::as_object).and_then(|loaded| {
+                loaded
+                    .get("config")
+                    .and_then(Value::as_object)
+                    .and_then(|config| int_field(config, &["context_length", "contextLength"]))
+            });
+            if let Some(context) = loaded_context.or(max_context) {
+                patch.insert("contextLength".into(), json!(context));
+            }
+        } else if let Some(context) = max_context {
+            patch.insert("contextLength".into(), json!(context));
+        }
+        if let Some(params) = params {
+            patch.insert("parameterCountB".into(), json!(params));
+        }
+        if let Some(caps) = item.get("capabilities").and_then(Value::as_object) {
+            if let Some(Value::Bool(trained)) = caps.get("trained_for_tool_use") {
+                patch.insert("supportsTools".into(), json!(trained));
+            } else if let Some(Value::Bool(tools)) = caps.get("tools") {
+                patch.insert("supportsTools".into(), json!(tools));
+            }
+            if let Some(Value::Bool(vision)) = caps.get("vision") {
+                patch.insert("supportsVision".into(), json!(vision));
+            }
+            match caps.get("reasoning") {
+                Some(Value::Bool(reasoning)) => {
+                    patch.insert("supportsThinking".into(), json!(reasoning));
+                }
+                Some(Value::Object(_)) => {
+                    patch.insert("supportsThinking".into(), json!(true));
+                }
+                _ => {}
+            }
+            if patch.get("supportsThinking") != Some(&Value::Bool(false)) {
+                if let Some(reasoning) = advertised_reasoning_profile(
+                    caps.get("reasoning_effort_levels"),
+                    caps.get("reasoning_effort_default"),
+                    caps.get("reasoning_always_on"),
+                ) {
+                    patch.insert("supportsThinking".into(), json!(true));
+                    let mut profile = patch
+                        .get("profile")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    profile.insert("supportsThinking".into(), json!(true));
+                    profile.insert("reasoning".into(), reasoning);
+                    patch.insert("profile".into(), Value::Object(profile));
+                }
+            }
+        }
+        if let Some(quantization) = quantization_label(item.get("quantization")) {
+            patch.insert("quantization".into(), json!(quantization));
+        }
+        if let Some(family) = string_field(item, &["architecture", "arch"]) {
+            patch.insert("family".into(), json!(family));
+        }
+        out.push((id, patch));
+    }
+    out
+}
+
+/// LM Studio old `/api/v0/models` — context/quantization/architecture
+/// metadata and a loaded-state string (TS `parseLmStudioV0Models`).
+fn parse_lm_studio_v0_models(json: &Value) -> Vec<(String, Map<String, Value>)> {
+    let Some(list) = json.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in list {
+        let Some(item) = entry.as_object() else { continue };
+        let Some(id) = string_field(item, &["id", "key"]) else { continue };
+        let entry_type = item.get("type").and_then(Value::as_str).unwrap_or_default().to_lowercase();
+        if !entry_type.is_empty() && entry_type != "llm" && entry_type != "vlm" {
+            continue;
+        }
+        let mut patch = Map::new();
+        if let Some(Value::String(state)) = item.get("state") {
+            match state.trim().to_lowercase().as_str() {
+                "loaded" | "ready" => {
+                    patch.insert("loaded".into(), json!(true));
+                }
+                "not-loaded" | "unloaded" | "not loaded" => {
+                    patch.insert("loaded".into(), json!(false));
+                }
+                _ => {}
+            }
+        }
+        if let Some(context) = int_field(item, &["max_context_length", "maxContextLength"]) {
+            patch.insert("contextLength".into(), json!(context));
+        }
+        if let Some(quantization) = quantization_label(item.get("quantization")) {
+            patch.insert("quantization".into(), json!(quantization));
+        }
+        if let Some(family) = string_field(item, &["arch", "architecture"]) {
+            patch.insert("family".into(), json!(family));
+        }
+        out.push((id, patch));
+    }
+    out
+}
+
+/// Ollama `/api/tags` — installed models and their details
+/// (TS `parseOllamaTags`).
+fn parse_ollama_tags(json: &Value) -> Vec<(String, Map<String, Value>)> {
+    let Some(list) = json.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in list {
+        let Some(item) = entry.as_object() else { continue };
+        let Some(id) = string_field(item, &["name", "model"]) else { continue };
+        let mut patch = Map::new();
+        if let Some(details) = item.get("details").and_then(Value::as_object) {
+            if let Some(params) = details.get("parameter_size").and_then(parse_parameter_count_b) {
+                patch.insert("parameterCountB".into(), json!(params));
+            }
+            if let Some(quantization) = string_field(details, &["quantization_level"]) {
+                patch.insert("quantization".into(), json!(quantization));
+            }
+            if let Some(family) = string_field(details, &["family"]) {
+                patch.insert("family".into(), json!(family));
+            }
+        }
+        out.push((id, patch));
+    }
+    out
+}
+
+/// Ollama `/api/ps` — model names currently resident in memory
+/// (TS `parseOllamaPs`).
+fn parse_ollama_ps(json: &Value) -> Vec<String> {
+    let Some(list) = json.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|entry| entry.as_object())
+        .filter_map(|item| string_field(item, &["name", "model"]))
+        .collect()
+}
+
+/// Ollama `/api/show` — context window and native capabilities (tools,
+/// vision, thinking) (TS `parseOllamaShow`). `model_info` contributes the
+/// largest `*.context_length` value found.
+fn parse_ollama_show(json: &Value) -> Map<String, Value> {
+    let mut patch = Map::new();
+    let Some(item) = json.as_object() else { return patch };
+    if let Some(capabilities) = item.get("capabilities").and_then(Value::as_array) {
+        let caps: Vec<String> = capabilities
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_lowercase)
+            .collect();
+        if !caps.is_empty() {
+            patch.insert("supportsTools".into(), json!(caps.iter().any(|cap| cap == "tools")));
+            patch.insert("supportsVision".into(), json!(caps.iter().any(|cap| cap == "vision")));
+            patch.insert("supportsThinking".into(), json!(caps.iter().any(|cap| cap == "thinking")));
+        }
+    }
+    if let Some(info) = item.get("model_info").and_then(Value::as_object) {
+        let regex = Regex::new(r"(?i)(^|\.)context_length$").unwrap();
+        let context = info
+            .iter()
+            .filter(|(key, _)| regex.is_match(key))
+            .filter_map(|(_, value)| value.as_f64())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(|value| value.trunc() as i64)
+            .max();
+        if let Some(context) = context {
+            patch.insert("contextLength".into(), json!(context));
+        }
+    }
+    if let Some(details) = item.get("details").and_then(Value::as_object) {
+        if let Some(params) = details.get("parameter_size").and_then(parse_parameter_count_b) {
+            patch.insert("parameterCountB".into(), json!(params));
+        }
+        if let Some(quantization) = string_field(details, &["quantization_level"]) {
+            patch.insert("quantization".into(), json!(quantization));
+        }
+        if let Some(family) = string_field(details, &["family"]) {
+            patch.insert("family".into(), json!(family));
+        }
+    }
+    patch
+}
+
+/// Ollama marks chat models with the `completion` capability; models without
+/// it are embedding-only and get dropped (TS `ollamaEmbeddingOnly`).
+fn ollama_embedding_only(json: &Value) -> bool {
+    let Some(caps) = json.get("capabilities").and_then(Value::as_array) else {
+        return false;
+    };
+    if caps.is_empty() {
+        return false;
+    }
+    !caps
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|cap| cap.trim().to_lowercase() == "completion")
+}
+
+fn probe_headers(api_key: Option<&str>) -> Vec<(String, String)> {
+    let mut headers = vec![("accept".to_string(), "application/json".to_string())];
+    if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        headers.push(("authorization".to_string(), format!("Bearer {key}")));
+    }
+    headers
+}
+
+/// TS `fetchJson`: a failed request, non-2xx answer or invalid JSON all read
+/// as "no data" — a missing native endpoint never fails the probe.
+async fn fetch_json_value(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    timeout: Duration,
+) -> Option<Value> {
+    let mut request = client.get(url).timeout(timeout);
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<Value>().await.ok()
+}
+
+/// POST variant for Ollama `/api/show` (TS passes the same accept/auth
+/// headers plus the JSON content type).
+async fn post_json_value(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    timeout: Duration,
+    body: &Value,
+) -> Option<Value> {
+    let mut request = client.post(url).timeout(timeout);
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+    let response = request
+        .header("content-type", "application/json")
+        .json(body)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<Value>().await.ok()
+}
+
+/// TS `fetchOk`: a small health check that only needs a 2xx answer.
+async fn fetch_ok(client: &reqwest::Client, url: &str, headers: &[(String, String)], timeout: Duration) -> bool {
+    let mut request = client.get(url).timeout(timeout);
+    for (key, value) in headers {
+        request = request.header(key, value);
+    }
+    request
+        .send()
+        .await
+        .map(|response| response.status().is_success())
+        .unwrap_or(false)
+}
+
+/// TS `enrichLmStudio`: the native `/api/v1/models` shape first, the old
+/// `/api/v0/models` shape as fallback, merged over the OpenAI inventory.
+async fn enrich_lm_studio(
+    client: &reqwest::Client,
+    base_url: &str,
+    mut models: Vec<Value>,
+    api_key: Option<&str>,
+) -> Vec<Value> {
+    let root = native_root(base_url);
+    let timeout = Duration::from_millis(4_000);
+    let headers = probe_headers(api_key);
+    let mut by_id = index_models(&models);
+    let mut entries: Vec<(String, Map<String, Value>)> = Vec::new();
+    if let Some(v1) = fetch_json_value(client, &format!("{root}/api/v1/models"), &headers, timeout).await {
+        entries = parse_lm_studio_v1_models(&v1);
+    } else if let Some(v0) = fetch_json_value(client, &format!("{root}/api/v0/models"), &headers, timeout).await {
+        entries = parse_lm_studio_v0_models(&v0);
+    }
+    for (id, patch) in entries {
+        upsert_model(&mut models, &mut by_id, &id, patch);
+    }
+    finalize_and_sort(&mut models);
+    models
+}
+
+/// One `/api/show` worker: TS drains a shared queue with four concurrent
+/// workers so 32 shows are bounded, not serialized.
+async fn ollama_show_worker(
+    client: &reqwest::Client,
+    root: &str,
+    headers: &[(String, String)],
+    timeout: Duration,
+    queue: &std::sync::Mutex<std::collections::VecDeque<String>>,
+    results: &std::sync::Mutex<Vec<(String, Option<Value>)>>,
+) {
+    loop {
+        let next = queue.lock().ok().and_then(|mut queue| queue.pop_front());
+        let Some(id) = next else { return };
+        let body = json!({"model": id, "name": id});
+        let value = post_json_value(client, &format!("{root}/api/show"), headers, timeout, &body).await;
+        if let Ok(mut results) = results.lock() {
+            results.push((id, value));
+        }
+    }
+}
+
+/// TS `enrichOllama`: `/api/tags` upserts installed models, `/api/ps`
+/// overwrites the loaded flag for every model, and `/api/show` (bounded to
+/// the first 32 tagged, four concurrent) fills context + capabilities.
+/// Embedding-only models are dropped; a failed show never fails the probe.
+async fn enrich_ollama(
+    client: &reqwest::Client,
+    base_url: &str,
+    mut models: Vec<Value>,
+    api_key: Option<&str>,
+) -> Vec<Value> {
+    let root = native_root(base_url);
+    let timeout = Duration::from_millis(4_000);
+    let headers = probe_headers(api_key);
+    let Some(tags) = fetch_json_value(client, &format!("{root}/api/tags"), &headers, timeout).await else {
+        return models;
+    };
+    let mut by_id = index_models(&models);
+    let tagged = parse_ollama_tags(&tags);
+    for (id, patch) in &tagged {
+        upsert_model(&mut models, &mut by_id, id, patch.clone());
+    }
+    if let Some(ps) = fetch_json_value(client, &format!("{root}/api/ps"), &headers, timeout).await {
+        let running: std::collections::HashSet<String> =
+            parse_ollama_ps(&ps).into_iter().map(|id| id.to_lowercase()).collect();
+        for model in models.iter_mut() {
+            if let Some(object) = model.as_object_mut() {
+                let id = object.get("id").and_then(Value::as_str).unwrap_or_default().to_lowercase();
+                object.insert("loaded".into(), json!(running.contains(&id)));
+            }
+        }
+    }
+    let queue = std::sync::Mutex::new(
+        tagged
+            .iter()
+            .take(32)
+            .map(|(id, _)| id.clone())
+            .collect::<std::collections::VecDeque<String>>(),
+    );
+    let results = std::sync::Mutex::new(Vec::new());
+    let _ = tokio::join!(
+        ollama_show_worker(client, &root, &headers, timeout, &queue, &results),
+        ollama_show_worker(client, &root, &headers, timeout, &queue, &results),
+        ollama_show_worker(client, &root, &headers, timeout, &queue, &results),
+        ollama_show_worker(client, &root, &headers, timeout, &queue, &results),
+    );
+    let results = results.into_inner().unwrap_or_default();
+    let mut embedding_only: Vec<String> = Vec::new();
+    for (id, json) in results {
+        let Some(json) = json else { continue };
+        if ollama_embedding_only(&json) {
+            embedding_only.push(id.to_lowercase());
+            continue;
+        }
+        if let Some(index) = by_id.get(&id.to_lowercase()).copied() {
+            let patch = parse_ollama_show(&json);
+            merge_model_patch(&mut models[index], &patch);
+        }
+    }
+    if !embedding_only.is_empty() {
+        models.retain(|model| {
+            model
+                .get("id")
+                .and_then(Value::as_str)
+                .map(|id| !embedding_only.contains(&id.to_lowercase()))
+                .unwrap_or(true)
+        });
+    }
+    finalize_and_sort(&mut models);
+    models
+}
+
+/// TS `enrichVllm`: `/health` + `/version` (looking like `0.6.3`) confirms
+/// the runtime; every model without its own runtime hint is marked vllm.
+async fn enrich_vllm(
+    client: &reqwest::Client,
+    base_url: &str,
+    mut models: Vec<Value>,
+    api_key: Option<&str>,
+) -> Vec<Value> {
+    let root = native_root(base_url);
+    let timeout = Duration::from_millis(4_000);
+    let headers = probe_headers(api_key);
+    if !fetch_ok(client, &format!("{root}/health"), &headers, timeout).await {
+        return models;
+    }
+    let Some(version_json) = fetch_json_value(client, &format!("{root}/version"), &headers, timeout).await else {
+        return models;
+    };
+    let Some(version) = version_json.get("version").and_then(Value::as_str) else {
+        return models;
+    };
+    let version = version.trim();
+    let looks_like_vllm = Regex::new(r"^\d+\.\d+").map(|regex| regex.is_match(version)).unwrap_or(false);
+    if !looks_like_vllm {
+        return models;
+    }
+    for model in models.iter_mut() {
+        let Some(object) = model.as_object_mut() else { continue };
+        if !object.contains_key("runtime") {
+            object.insert("runtime".into(), json!("vllm"));
+        }
+        if let Some(profile) = object.get_mut("profile").and_then(Value::as_object_mut) {
+            if !profile.contains_key("runtime") {
+                profile.insert("runtime".into(), json!("vllm"));
+            }
+        }
+    }
+    models
 }
 
 fn now_ms() -> u64 {
@@ -459,6 +1123,17 @@ pub async fn probe_models(
             }
         }
     }
+    // Kind-specific enrichment (TS probeModels): LM Studio merges its native
+    // API shapes, Ollama merges /api/tags + /api/show + /api/ps, custom
+    // backends get the vLLM runtime hint.
+    let models = match kind {
+        Some(BackendKind::LmStudio) => enrich_lm_studio(client, &base_url, models, api_key).await,
+        Some(BackendKind::Ollama) => enrich_ollama(client, &base_url, models, api_key).await,
+        Some(BackendKind::Custom) if !models.is_empty() => {
+            enrich_vllm(client, &base_url, models, api_key).await
+        }
+        _ => models,
+    };
     json!({
         "ok": true,
         "baseURL": base_url,
@@ -572,6 +1247,8 @@ async fn probe_native_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loopback_mock::MockServer;
+    use std::sync::Arc;
 
     #[test]
     fn catalog_lookup_normalizes_quant_and_provider_prefixes() {
@@ -592,5 +1269,255 @@ mod tests {
         assert_eq!(models[0]["id"], "Qwen/Qwen3-8B");
         assert_eq!(models[0]["contextLength"], 32768);
         assert_eq!(models[0]["loaded"], true);
+    }
+
+    #[test]
+    fn loaded_flag_matches_ts_state_status_and_instances() {
+        let parse = |item: Value| {
+            loaded_flag_from_item(item.as_object().expect("object")).map(|flag| json!(flag))
+        };
+        assert_eq!(parse(json!({"loaded": true})), Some(json!(true)));
+        assert_eq!(
+            parse(json!({"status": {"value": "unloaded"}})),
+            Some(json!(false))
+        );
+        assert_eq!(parse(json!({"state": "ready"})), Some(json!(true)));
+        assert_eq!(parse(json!({"state": "not loaded"})), Some(json!(false)));
+        assert_eq!(parse(json!({"loaded_instances": []})), Some(json!(false)));
+        assert_eq!(parse(json!({"loaded_instances": [{"id": 1}]})), Some(json!(true)));
+        assert_eq!(parse(json!({"state": "idle"})), None);
+        assert_eq!(parse(json!({})), None);
+    }
+
+    #[test]
+    fn parameter_label_parsing_matches_ts() {
+        assert_eq!(parse_parameter_count_b(&json!("8.0B")), Some(8.0));
+        assert_eq!(parse_parameter_count_b(&json!("26B-A4B")), Some(26.0));
+        assert_eq!(parse_parameter_count_b(&json!("500M")), Some(0.5));
+        assert_eq!(parse_parameter_count_b(&json!("125.4M")), Some(0.125));
+        assert_eq!(parse_parameter_count_b(&json!(7.5)), Some(7.5));
+        assert_eq!(parse_parameter_count_b(&json!("small")), None);
+        assert_eq!(parse_parameter_count_b(&json!(0)), None);
+    }
+
+    #[tokio::test]
+    async fn lm_studio_v1_enrichment_merges_native_capabilities() {
+        let native = json!({"models": [
+            {
+                "key": "test-model-7b", "type": "llm", "display_name": "Test Model 7B",
+                "params_string": "7.5B", "max_context_length": 8192,
+                "loaded_instances": [{"config": {"context_length": 16384}}],
+                "capabilities": {
+                    "trained_for_tool_use": true, "vision": true, "reasoning": true,
+                    "reasoning_effort_levels": ["low", "medium", "high"]
+                },
+                "quantization": {"name": "Q4_K_M"}, "architecture": "testfamily"
+            },
+            {"key": "embed-helper", "type": "embedding"},
+            {"key": "extra-native-model", "type": "llm", "max_context_length": 2048}
+        ]});
+        let server = MockServer::spawn(Arc::new(move |_method, path, _body| match path {
+            "/v1/models" => Some((
+                200,
+                json!({"data": [{"id": "test-model-7b", "context_length": 4096}]}).to_string(),
+            )),
+            "/api/v1/models" => Some((200, native.to_string())),
+            _ => None,
+        }));
+        let client = reqwest::Client::new();
+        let result = probe_models(&client, &server.url(), Some(BackendKind::LmStudio), None).await;
+        assert_eq!(result["ok"], json!(true), "probe result: {result}");
+        let models = result["models"].as_array().expect("models array");
+        assert_eq!(models.len(), 2, "models: {models:?}");
+        let sorted: Vec<&str> = models
+            .iter()
+            .map(|model| model["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(sorted, vec!["extra-native-model", "test-model-7b"]);
+
+        let extra = &models[0];
+        assert_eq!(extra["contextLength"], json!(2048));
+        assert!(extra.get("loaded").is_none(), "no loaded hint without instances");
+
+        let model = &models[1];
+        assert_eq!(model["displayName"], json!("Test Model 7B"));
+        // The loaded instance's runtime context wins over both max_context_length
+        // (8192) and the OpenAI endpoint's context_length (4096).
+        assert_eq!(model["contextLength"], json!(16384));
+        assert_eq!(model["loaded"], json!(true));
+        assert_eq!(model["parameterCountB"], json!(7.5));
+        assert_eq!(model["supportsTools"], json!(true));
+        assert_eq!(model["supportsVision"], json!(true));
+        assert_eq!(model["supportsThinking"], json!(true));
+        assert_eq!(model["quantization"], json!("Q4_K_M"));
+        assert_eq!(model["family"], json!("testfamily"));
+        assert_eq!(model["profile"]["reasoning"]["levels"], json!(["low", "medium", "high"]));
+        assert_eq!(model["profile"]["reasoning"]["defaultLevel"], json!("medium"));
+        assert_eq!(model["profile"]["contextLength"], json!(16384));
+        // The runtime context displaces any catalog fallback marker.
+        assert!(model.get("contextFromCatalog").is_none());
+    }
+
+    #[tokio::test]
+    async fn lm_studio_v0_fallback_enriches_state_context_and_family() {
+        let server = MockServer::spawn(Arc::new(move |_method, path, _body| match path {
+            "/v1/models" => Some((200, json!({"data": [{"id": "v0-model"}]}).to_string())),
+            "/api/v1/models" => Some((404, String::new())),
+            "/api/v0/models" => Some((
+                200,
+                json!({"data": [
+                    {"id": "v0-model", "state": "loaded", "max_context_length": 4096,
+                     "quantization": "Q4_0", "arch": "v0fam"},
+                    {"id": "v0-idle", "state": "not-loaded"}
+                ]})
+                .to_string(),
+            )),
+            _ => None,
+        }));
+        let client = reqwest::Client::new();
+        let result = probe_models(&client, &server.url(), Some(BackendKind::LmStudio), None).await;
+        assert_eq!(result["ok"], json!(true));
+        let models = result["models"].as_array().expect("models array");
+        assert_eq!(models.len(), 2);
+        let by_id = |id: &str| {
+            models
+                .iter()
+                .find(|model| model["id"] == json!(id))
+                .unwrap_or_else(|| panic!("missing {id} in {models:?}"))
+        };
+        let loaded = by_id("v0-model");
+        assert_eq!(loaded["loaded"], json!(true));
+        assert_eq!(loaded["contextLength"], json!(4096));
+        assert_eq!(loaded["quantization"], json!("Q4_0"));
+        assert_eq!(loaded["family"], json!("v0fam"));
+        assert_eq!(by_id("v0-idle")["loaded"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn ollama_enrichment_merges_tags_ps_and_show() {
+        let server = MockServer::spawn(Arc::new(move |method, path, body| {
+            if path == "/v1/models" {
+                return Some((
+                    200,
+                    json!({"data": [{"id": "gemma2:2b"}, {"id": "llama3.1:8b"}]}).to_string(),
+                ));
+            }
+            if path == "/api/tags" {
+                return Some((
+                    200,
+                    json!({"models": [
+                        {"name": "llama3.1:8b",
+                         "details": {"parameter_size": "8.0B", "quantization_level": "Q4_K_M", "family": "llama"}},
+                        {"name": "embedder:x", "details": {"parameter_size": "1B"}}
+                    ]})
+                    .to_string(),
+                ));
+            }
+            if path == "/api/ps" {
+                return Some((
+                    200,
+                    json!({"models": [{"name": "llama3.1:8b"}]}).to_string(),
+                ));
+            }
+            if path == "/api/show" && method == "POST" {
+                let name = serde_json::from_str::<Value>(body)
+                    .ok()
+                    .and_then(|payload| payload.get("name").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                if name == "llama3.1:8b" {
+                    return Some((
+                        200,
+                        json!({
+                            "capabilities": ["completion", "tools", "thinking"],
+                            "model_info": {
+                                "llama.context_length": 131072,
+                                "general.context_length": 4096
+                            },
+                            "details": {"parameter_size": "8.0B", "quantization_level": "Q4_K_M", "family": "llama"}
+                        })
+                        .to_string(),
+                    ));
+                }
+                if name == "embedder:x" {
+                    // Embedding-only model (no `completion` capability): dropped.
+                    return Some((200, json!({"capabilities": ["embedding"]}).to_string()));
+                }
+            }
+            None
+        }));
+        let client = reqwest::Client::new();
+        let result = probe_models(&client, &server.url(), Some(BackendKind::Ollama), None).await;
+        assert_eq!(result["ok"], json!(true), "probe result: {result}");
+        let models = result["models"].as_array().expect("models array");
+        assert!(
+            !models.iter().any(|model| model["id"] == json!("embedder:x")),
+            "embedding-only models are dropped: {models:?}"
+        );
+        let llama = models
+            .iter()
+            .find(|model| model["id"] == json!("llama3.1:8b"))
+            .expect("llama3.1:8b present");
+        assert_eq!(llama["loaded"], json!(true), "resident per /api/ps");
+        // The largest model_info context_length wins.
+        assert_eq!(llama["contextLength"], json!(131072));
+        assert_eq!(llama["supportsTools"], json!(true));
+        assert_eq!(llama["supportsVision"], json!(false));
+        assert_eq!(llama["supportsThinking"], json!(true));
+        assert_eq!(llama["parameterCountB"], json!(8.0));
+        assert_eq!(llama["quantization"], json!("Q4_K_M"));
+        assert_eq!(llama["family"], json!("llama"));
+        let gemma = models
+            .iter()
+            .find(|model| model["id"] == json!("gemma2:2b"))
+            .expect("gemma2:2b present");
+        // /api/ps overwrites the loaded flag for every model, running or not.
+        assert_eq!(gemma["loaded"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn custom_backend_gets_vllm_runtime_hint() {
+        let server = MockServer::spawn(Arc::new(move |_method, path, _body| match path {
+            "/v1/models" => Some((
+                200,
+                json!({"data": [
+                    {"id": "vllm-model-a", "context_length": 8192},
+                    {"id": "branded-model", "owned_by": "other"}
+                ]})
+                .to_string(),
+            )),
+            "/health" => Some((200, String::new())),
+            "/version" => Some((200, json!({"version": "0.6.3.post1"}).to_string())),
+            _ => None,
+        }));
+        let client = reqwest::Client::new();
+        let result = probe_models(&client, &server.url(), Some(BackendKind::Custom), None).await;
+        assert_eq!(result["ok"], json!(true));
+        let models = result["models"].as_array().expect("models array");
+        let hinted = models
+            .iter()
+            .find(|model| model["id"] == json!("vllm-model-a"))
+            .expect("vllm-model-a present");
+        assert_eq!(hinted["runtime"], json!("vllm"));
+        assert_eq!(hinted["profile"]["runtime"], json!("vllm"));
+        let branded = models
+            .iter()
+            .find(|model| model["id"] == json!("branded-model"))
+            .expect("branded-model present");
+        assert_eq!(branded["runtime"], json!("other"));
+    }
+
+    #[tokio::test]
+    async fn custom_backend_without_vllm_health_leaves_runtime_alone() {
+        let server = MockServer::spawn(Arc::new(move |_method, path, _body| match path {
+            "/v1/models" => Some((200, json!({"data": [{"id": "plain-model"}]}).to_string())),
+            "/health" => Some((500, String::new())),
+            _ => None,
+        }));
+        let client = reqwest::Client::new();
+        let result = probe_models(&client, &server.url(), Some(BackendKind::Custom), None).await;
+        assert_eq!(result["ok"], json!(true));
+        let models = result["models"].as_array().expect("models array");
+        assert_eq!(models[0]["id"], json!("plain-model"));
+        assert!(models[0].get("runtime").is_none(), "no vllm hint without /health");
     }
 }

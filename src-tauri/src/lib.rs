@@ -9,6 +9,124 @@ pub mod models;
 pub mod state;
 pub mod workspace;
 
+#[cfg(test)]
+pub(crate) mod loopback_mock {
+    //! Loopback HTTP mock shared by the models.rs and workspace.rs test
+    //! modules: canned responses chosen by (method, path, body) on one
+    //! OS-assigned port. The accept loop parks in short intervals so
+    //! dropping the server stops its thread.
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    pub struct MockServer {
+        pub port: u16,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl MockServer {
+        pub fn spawn(
+            handler: Arc<dyn Fn(&str, &str, &str) -> Option<(u16, String)> + Send + Sync + 'static>,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            listener.set_nonblocking(true).expect("mock server nonblocking");
+            std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            // Accepted sockets can inherit the listener's
+                            // non-blocking mode (a macOS quirk); force the
+                            // stream back to blocking so the timed read
+                            // below waits for the request bytes instead of
+                            // racing them.
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let (method, path, body) = match read_request(&mut stream) {
+                                Some(request) => request,
+                                None => continue,
+                            };
+                            let (status, payload) =
+                                handler(&method, &path, &body).unwrap_or((404, String::new()));
+                            let response = format!(
+                                "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                                if (200..=299).contains(&status) { "OK" } else { "Error" },
+                                payload.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+            Self { port, stop }
+        }
+
+        pub fn url(&self) -> String {
+            format!("http://127.0.0.1:{}/v1", self.port)
+        }
+
+        pub fn origin(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Read one HTTP request head plus its Content-Length body.
+    fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, String, String)> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            if buffer.windows(4).any(|window| window == b"\r\n\r\n") || buffer.len() > 16_384 {
+                break;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Err(_) => return None,
+            }
+        }
+        let text = String::from_utf8(buffer).ok()?;
+        let head_end = text.find("\r\n\r\n")?;
+        let head = &text[..head_end];
+        let request_line = head.lines().next()?;
+        let mut parts = request_line.split(' ');
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let content_length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                if key.trim().eq_ignore_ascii_case("content-length") {
+                    value.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body = text[head_end + 4..].to_string();
+        while body.len() < content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => body.push_str(&String::from_utf8_lossy(&chunk[..read])),
+                Err(_) => break,
+            }
+        }
+        Some((method, path, body))
+    }
+}
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
