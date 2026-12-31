@@ -48,7 +48,9 @@ renderer snapshots.
   HTTP → Rust harness tool call (`write_file`) → file mutation + transcript cards + saved
   conversation/history (`docs/evidence/tauri-rust-vertical-slice.png`).
 - **In-process harness loop**: OpenAI-compatible streaming SSE + non-streaming fallback, tool-call
-  delta assembly, reasoning deltas, usage, history trimming at user boundaries, cancellation.
+  delta assembly, reasoning deltas, usage, history trimming at user boundaries, cancellation, and
+  prepare-ahead background compaction (the summary is pre-generated at 60% of the trigger and
+  swapped in while its prefix fingerprint still matches).
 - **Aider-style edit cascade** (`edit_file`): exact line-tuple → uniform leading-whitespace
   re-indent → `...` elision with back-off, ambiguity counting, `replace_all`, partial_ok,
   and Swift's byte-identical failure diagnostics (nearest-chunk "Did you mean…").
@@ -60,7 +62,7 @@ renderer snapshots.
   elision, per-tool timeouts (30/120s), server validation (≤50, name rules), and the
   Settings → MCP health probe (`workspace:mcp:probe`) that spawns a stdio server through the
   harness client, runs initialize + tools/list and reports its tools, bounded to 6 s.
-- **50 built-in tools**: the full AgentCore catalog — core file/shell/git tools, the edit
+- **52 built-in tools**: the full AgentCore catalog — core file/shell/git tools, the edit
   cascade, `task` (subagents with explore/plan/general-purpose toolsets), the memory trio
   (hybrid recall with Swift's exact scoring, extractive dream consolidation), network
   fetchers (`web_search` with DDG fallback, `fetch_url`, `apple_docs`, `fetch_rss`),
@@ -69,9 +71,10 @@ renderer snapshots.
   `enter_plan_mode`/`exit_plan_mode`, `read_session_context`, `send_message` (mailbox),
   `monitor_jobs`, `restore_checkpoint`, `get_task_output`/`wait_tasks`/`kill_task`/
   `list_background_jobs`, `browser_navigate`/`browser_snapshot`/`browser_click`/
-  `browser_type` (with the WKWebView host driver wired via wry), plus plugin executable
-  tools and LSP post-edit diagnostics. `revise_plan` is deferred (unlocked by `tool_search`);
-  browser verbs are offered only in a project whose browsing switch is on.
+  `browser_type` (with the WKWebView host driver wired via wry), the macOS-gated Xcode pair
+  (`xcode_build`, `xcode_project_editor`), plus plugin executable tools and LSP post-edit
+  diagnostics. `revise_plan` is deferred (unlocked by `tool_search`); browser verbs are
+  offered only in a project whose browsing switch is on.
 - **Permissions and safety**: `plan`/`ask`/`approve`/`auto`/`full` + legacy modes; deny/ask
   rules; workspace write confinement; Ask-mode approval + patch-review events; Always/Never
   grants; fail-closed cancellation; macOS Seatbelt write fence for `run_shell` when sandboxed;
@@ -101,18 +104,22 @@ cargo tauri build      # release binary, VibeCode3.app and DMG
 npm run verify         # native bundle assertions: no sidecar / no libswift
 ```
 
-- `cargo test --workspace`: **518 passing, 0 failed** (recomputed 2026-12-31: 422 harness unit
-  tests incl. provider wire, journal, compaction, hooks, edit cascade, MCP + OAuth, browser,
-  cua, memory, subagents, skill gate, the cron suite + plan-mode pair; 37 harness integration
-  tests with real TCP/stdio mocks (14 session, 12 interruption, 5 subagents, 2 cua, plus 4
-  opt-in **live-model** tests that skip without a local server); 12 workspace unit + 1
-  env-gated qualification store-seed helper; 46 src-tauri shell tests incl. the MCP probe).
+- `cargo test --workspace`: **552 passing, 0 failed** (recomputed 2026-12-31 for the v0.1.0
+  release gate: 424 harness unit tests incl. provider wire, journal, compaction, hooks, edit
+  cascade, MCP + OAuth, browser, cua, memory, subagents, skill gate, the cron suite, the
+  plan-mode pair and the Xcode pair; 64 harness integration tests with real TCP/stdio mocks
+  (14 session, 12 interruption, 5 subagents, 2 cua, 4 compaction, 8 invariants, 15 safety —
+  incl. the sandboxed Seatbelt fence — plus 4 opt-in **live-model** tests that skip without a
+  local server); 16 workspace unit + 1 env-gated qualification store-seed helper; 47 src-tauri
+  shell tests incl. the MCP probe). Both custom-main smoke binaries pass in the same run: the
+  real-WKWebView browser smoke and the engine-shell pool/rewind test.
 - `npm run test:js`: **384 passing in 36 files** — VibeCode2's module suite (transcript,
   modes, permissions, composer, session/workspace, engine-bridge pure surface, projects,
   protocol, design-system) ported to vitest; the node-only `mcp-probe` module test was
   removed once the probe became a real Rust handler with its own src-tauri tests;
   23 sidecar/Electron-main/benchmark-only test files excluded honestly (see the port
-  commit for the one-line reasons).
+  commit for the one-line reasons). Of the 384, 98 exercise Node-only twins of live
+  Rust paths — counted honestly in [docs/evidence/audit-js.md](./docs/evidence/audit-js.md).
 - `npm run typecheck`: clean.
 - `npm run verify`: PASS — 3 files in `VibeCode3.app` (native Mach-O binary, `Info.plist`,
   `icon.icns`), **no sidecar/Swift artifacts**, no `libswift` linkage.
@@ -137,12 +144,9 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 
 These return explicit errors/defaults in this build — they never pretend to work:
 
-- **Engine**: the xcode pair (`xcode_build`, `xcode_project_editor` — macOS-only,
-  absent from the catalog), prepare-ahead (background) compaction (compaction is
-  synchronous-at-trigger today), the LLM memory consolidator (`consolidate` runs
-  extractive-only; custom markdown agents fall back to general-purpose), and the
-  `hello` wire command (dead in an in-process harness; falls through to the explicit
-  unknown-type error).
+- **Engine**: the LLM memory consolidator (`consolidate` runs extractive-only; custom
+  markdown agents fall back to general-purpose) and the `hello` wire command (dead in an
+  in-process harness; falls through to the explicit unknown-type error).
 - **Workspace/UI**: synchronous `putSessionSync` (async fallback is used), PDF text extraction
   when `pdftotext` is absent (doc/rtf/html via macOS `textutil` works), code signing /
   notarization / updater. MCP task IPC (`mcp:task:*`) and the Settings MCP health probe
@@ -152,10 +156,13 @@ These return explicit errors/defaults in this build — they never pretend to wo
   `build.passed/failed/skipped`, `stalled`, `iteration.cap_hit`, `tool.updated`, `hunk.recorded`
   events, the `max_turn_requests` turn outcome, and the `hello` wire command — the renderer keeps
   handlers for the events; the harness cannot produce them.
-- **Tests**: the JS module suite is ported (384 tests); still not covered: the
+- **Tests**: the JS module suite is ported (384 tests, 36 files); still not covered: the
   Electron-main IPC tests (that layer is intentionally absent), sidecar-roundtrip
-  (no sidecar exists), the live/benchmark suites, and the Seatbelt fence integration
-  path (claimed, security-relevant, not yet driven by a sandboxed test).
+  (no sidecar exists), and the live/benchmark suites. The Seatbelt write fence now has
+  sandboxed integration tests (`crates/vibe-harness/tests/safety.rs`: fence-out,
+  fence-in, missing-`sandbox-exec` fail-closed, `[seatbelt: session]` marker). 98 of the
+  384 JS tests exercise Node-only twins of live Rust paths —
+  see [docs/evidence/audit-js.md](./docs/evidence/audit-js.md).
 
 See [docs/evidence/audit-prep.md](./docs/evidence/audit-prep.md) for the full claims
 audit: 54 capability claims mapped to evidence, with quality labels and prioritized
