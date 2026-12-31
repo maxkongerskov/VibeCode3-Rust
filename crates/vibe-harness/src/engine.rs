@@ -5,11 +5,13 @@
 //! key) and calls these methods directly; no child process, pipe or Swift
 //! engine is involved.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use sha2::{Digest, Sha256};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vibe_protocol::{
@@ -25,11 +27,14 @@ use crate::backend::{
     BackendError, ChatRequest, StreamDelta,
 };
 use crate::checkpoints::CheckpointStore;
+use crate::compaction::{active_messages, compact_history, estimate_tokens, trigger_tokens};
 use crate::conversation::{iso8601_from_reference, ChatImagePayload, ChatMessage, PortableHistory, Role};
+use crate::journal::{self, TurnJournal};
 use crate::interaction::{ApprovalPrompt, InteractionDesk};
 use crate::permissions::{authorize, PolicyDecision, PolicyInput, ToolPermissionKind};
 use crate::prompt::{assemble_system_prompt, PromptInput};
 use crate::skills::{self, DiscoveredSkill};
+use crate::thinking::{detect_thinking, ThinkingRequest};
 use crate::tools::{
     execute_tool, permission_for, tool_catalog, tool_schemas, Plan, ToolOutcome, ToolRuntime,
 };
@@ -76,6 +81,11 @@ impl EngineError {
             | EngineError::Internal(message) => message,
         }
     }
+}
+
+/// Whether the harness can encode thinking effort for this model.
+pub fn thinking_supported(model: &ModelSpec) -> bool {
+    detect_thinking(model).is_some()
 }
 
 impl std::fmt::Display for EngineError {
@@ -142,6 +152,7 @@ impl EnginePrefs {
 struct ActiveTurn {
     id: String,
     cancel: CancellationToken,
+    journal: Option<Arc<TurnJournal>>,
 }
 
 struct SessionState {
@@ -159,10 +170,14 @@ struct SessionState {
     checkpoints: CheckpointStore,
     read_paths: Arc<Mutex<HashSet<PathBuf>>>,
     plan: Arc<Mutex<Option<Plan>>>,
+    scope: String,
+    resumable_turn_id: Option<String>,
+    compacting: bool,
 }
 
 pub struct HarnessSession {
     id: String,
+    jobs: Arc<crate::jobs::BackgroundJobs>,
     workspace: PathBuf,
     project_root: PathBuf,
     main_checkout: Option<PathBuf>,
@@ -184,6 +199,7 @@ struct TurnSnapshot {
     memory_inject: bool,
     sandbox_on: bool,
     skills: Vec<DiscoveredSkill>,
+    effort: Option<vibe_protocol::ThinkingEffort>,
 }
 
 fn absolute_workspace(path: &Path) -> PathBuf {
@@ -223,6 +239,44 @@ fn session_backend_valid(backend: &BackendConfig) -> Result<(), EngineError> {
             .map_err(EngineError::BadRequest)?;
     }
     Ok(())
+}
+
+fn compute_scope(
+    session_id: &str,
+    workspace: &Path,
+    main_checkout: Option<&Path>,
+    backend: &BackendConfig,
+    model_id: &str,
+    permission: ExecutionMode,
+    effort: Option<vibe_protocol::ThinkingEffort>,
+    rules: &[PermissionRule],
+    prefs: &EnginePrefs,
+) -> String {
+    let sorted_bool_map = |map: &HashMap<String, bool>| -> BTreeMap<String, bool> {
+        map.iter().map(|(key, value)| (key.clone(), *value)).collect()
+    };
+    let components = serde_json::json!([
+        session_id,
+        workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf()).to_string_lossy(),
+        main_checkout
+            .map(|path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_string()),
+        serde_json::to_value(backend.kind).unwrap_or(Value::Null),
+        backend.base_url.clone(),
+        serde_json::to_value(permission).unwrap_or(Value::Null),
+        serde_json::to_value(effort).unwrap_or(Value::Null),
+        model_id,
+        serde_json::to_value(rules).unwrap_or(Value::Null),
+        sorted_bool_map(&prefs.tools),
+        sorted_bool_map(&prefs.skills),
+        serde_json::to_value(&prefs.hooks).unwrap_or(Value::Null),
+        serde_json::to_value(&prefs.mcp).unwrap_or(Value::Null),
+        serde_json::to_value(&prefs.memory).unwrap_or(Value::Null),
+        serde_json::to_value(&prefs.browser).unwrap_or(Value::Null),
+        serde_json::to_value(&prefs.computer_use).unwrap_or(Value::Null),
+    ]);
+    let mut hasher = Sha256::new();
+    hasher.update(serde_json::to_vec(&components).unwrap_or_default());
+    hex::encode(hasher.finalize())
 }
 
 impl HarnessSession {
@@ -265,6 +319,25 @@ impl HarnessSession {
         let mut model = options.model;
         model.id = model_id;
 
+        let scope = compute_scope(
+            &session_id,
+            &workspace,
+            main_checkout.as_deref(),
+            &options.backend,
+            &model.id,
+            options.permission,
+            options.effort,
+            &options.rules,
+            &prefs,
+        );
+        journal::reconcile_unfinished(&options.store_dir, &session_id);
+        let resumable_turn_id = if options.sandbox {
+            journal::resumable(&options.store_dir, &session_id, &scope, None)
+                .map(|point| point.turn_id)
+        } else {
+            None
+        };
+
         let state = SessionState {
             backend: options.backend,
             model,
@@ -280,10 +353,17 @@ impl HarnessSession {
             checkpoints,
             read_paths: Arc::new(Mutex::new(HashSet::new())),
             plan: Arc::new(Mutex::new(None)),
+            scope,
+            resumable_turn_id,
+            compacting: false,
         };
+
+        let jobs = Arc::new(crate::jobs::BackgroundJobs::new());
+        jobs.set_wake_sink(Arc::clone(&options.sink));
 
         Ok(Arc::new(Self {
             id: session_id,
+            jobs,
             workspace,
             project_root,
             main_checkout,
@@ -305,6 +385,44 @@ impl HarnessSession {
             .lock()
             .map(|state| state.active_turn.is_some())
             .unwrap_or(false)
+    }
+
+    /// Stable hash of the configuration that owns a recovery point.
+    pub fn recovery_scope(&self) -> String {
+        self.state
+            .lock()
+            .map(|state| state.scope.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn resumable_turn_id(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.resumable_turn_id.clone())
+    }
+
+    fn refresh_scope(&self, state: &mut SessionState) {
+        state.scope = compute_scope(
+            &self.id,
+            &self.workspace,
+            self.main_checkout.as_deref(),
+            &state.backend,
+            &state.model.id,
+            state.permission,
+            state.effort,
+            &state.rules,
+            &state.prefs,
+        );
+    }
+
+    fn block_active_resume(state: &mut SessionState) {
+        if let Some(active) = state.active_turn.as_ref() {
+            if let Some(journal) = &active.journal {
+                journal.block_resume();
+            }
+        }
+        state.resumable_turn_id = None;
     }
 
     fn emit(&self, event: EventMessage) {
@@ -440,6 +558,8 @@ impl HarnessSession {
             }
         }
         state.prefs = next;
+        Self::block_active_resume(&mut state);
+        self.refresh_scope(&mut state);
         drop(state);
         Ok(self.inspect_capabilities())
     }
@@ -450,6 +570,8 @@ impl HarnessSession {
             .lock()
             .map_err(|_| EngineError::Internal("session state is unavailable".into()))?;
         state.rules = rules;
+        Self::block_active_resume(&mut state);
+        self.refresh_scope(&mut state);
         Ok(())
     }
 
@@ -473,6 +595,8 @@ impl HarnessSession {
         if let Some(effort) = effort {
             state.effort = Some(effort);
         }
+        Self::block_active_resume(&mut state);
+        self.refresh_scope(&mut state);
         Ok(())
     }
 
@@ -505,6 +629,8 @@ impl HarnessSession {
         if let Some(backend) = backend {
             state.backend = backend;
         }
+        Self::block_active_resume(&mut state);
+        self.refresh_scope(&mut state);
         Ok(())
     }
 
@@ -522,6 +648,11 @@ impl HarnessSession {
         if state.active_turn.is_some() {
             return Err(EngineError::InvalidState(
                 "a turn is already running; cancel it or wait for turn.finished".into(),
+            ));
+        }
+        if state.compacting {
+            return Err(EngineError::InvalidState(
+                "wait for compaction to finish before sending a message".into(),
             ));
         }
         if text.trim().is_empty() {
@@ -542,10 +673,26 @@ impl HarnessSession {
         let turn_id = Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
         let snapshot = self.snapshot_from_state(&state);
+        let permission_label = serde_json::to_value(state.permission)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "approve".into());
+        let journal = TurnJournal::create(
+            &self.store_dir,
+            &self.id,
+            &turn_id,
+            &state.scope,
+            &text,
+            &permission_label,
+        )
+        .ok()
+        .map(Arc::new);
         state.active_turn = Some(ActiveTurn {
             id: turn_id.clone(),
             cancel: cancel.clone(),
+            journal: journal.clone(),
         });
+        state.resumable_turn_id = None;
         drop(state);
 
         let session = Arc::clone(self);
@@ -560,10 +707,175 @@ impl HarnessSession {
                     display_text,
                     attachments,
                     payloads,
+                    journal,
+                    None,
                 )
                 .await;
         });
         Ok(turn_id)
+    }
+
+    /// Resume the latest interrupted turn from its last validated safe point.
+    /// Does not append a new user message or replay completed work.
+    pub fn resume_turn(self: &Arc<Self>, requested_turn_id: Option<String>) -> Result<String, EngineError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| EngineError::Internal("session state is unavailable".into()))?;
+        if state.active_turn.is_some() {
+            return Err(EngineError::InvalidState(
+                "a turn is already running; cancel it or wait for turn.finished".into(),
+            ));
+        }
+        if state.compacting {
+            return Err(EngineError::InvalidState(
+                "wait for compaction to finish before resuming".into(),
+            ));
+        }
+        if !self.sandbox {
+            return Err(EngineError::InvalidState(
+                "Recovery requires a sandboxed session.".into(),
+            ));
+        }
+        let Some(expected) = requested_turn_id.filter(|id| !id.trim().is_empty()) else {
+            return Err(EngineError::InvalidState(
+                "no resumable safe point for this session".into(),
+            ));
+        };
+        match state.resumable_turn_id.as_deref() {
+            Some(stored) if stored == expected => {}
+            _ => {
+                return Err(EngineError::InvalidState(
+                    "no resumable safe point for this session".into(),
+                ))
+            }
+        }
+        let scope = state.scope.clone();
+        let Some(resumable) =
+            journal::resumable(&self.store_dir, &self.id, &scope, Some(&expected))
+        else {
+            state.resumable_turn_id = None;
+            return Err(EngineError::InvalidState(
+                "no resumable safe point for this session".into(),
+            ));
+        };
+        let new_turn_id = Uuid::new_v4().to_string();
+        let cancel = CancellationToken::new();
+        let snapshot = self.snapshot_from_state(&state);
+        let permission_label = serde_json::to_value(state.permission)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "approve".into());
+        let new_journal = TurnJournal::create(
+            &self.store_dir,
+            &self.id,
+            &new_turn_id,
+            &scope,
+            "[resume]",
+            &permission_label,
+        )
+        .ok()
+        .map(Arc::new);
+        let Some(old_journal) = TurnJournal::existing(&self.store_dir, &self.id, &expected) else {
+            state.resumable_turn_id = None;
+            return Err(EngineError::InvalidState(
+                "Recovery point changed or could not be recorded. Review the workspace before retrying.".into(),
+            ));
+        };
+        if !old_journal.mark_resumed(&new_turn_id) {
+            state.resumable_turn_id = None;
+            return Err(EngineError::InvalidState(
+                "Recovery point changed or could not be recorded. Review the workspace before retrying.".into(),
+            ));
+        }
+        let resumed_messages = resumable.messages.clone();
+        state.messages = resumed_messages.clone();
+        state.active_turn = Some(ActiveTurn {
+            id: new_turn_id.clone(),
+            cancel: cancel.clone(),
+            journal: new_journal.clone(),
+        });
+        state.resumable_turn_id = None;
+        drop(state);
+
+        let session = Arc::clone(self);
+        let task_turn_id = new_turn_id.clone();
+        tokio::spawn(async move {
+            session
+                .run_turn(
+                    task_turn_id,
+                    cancel,
+                    snapshot,
+                    String::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                    new_journal,
+                    Some(resumed_messages),
+                )
+                .await;
+        });
+        Ok(new_turn_id)
+    }
+
+    /// Manual compaction between turns. Summarizes older active history using
+    /// the session's model (extractive fallback) and inserts a boundary marker.
+    pub async fn compact(&self, focus: Option<String>) -> Result<(), EngineError> {
+        let (backend, model_id, context_length, messages) = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| EngineError::Internal("session state is unavailable".into()))?;
+            if state.active_turn.is_some() {
+                return Err(EngineError::InvalidState(
+                    "wait for turn.finished before compacting".into(),
+                ));
+            }
+            if state.compacting {
+                return Err(EngineError::InvalidState(
+                    "a compaction is already running".into(),
+                ));
+            }
+            state.compacting = true;
+            state.resumable_turn_id = None;
+            (
+                state.backend.clone(),
+                state.model.id.clone(),
+                state.model.context_length.unwrap_or(32_768).max(2048),
+                state.messages.clone(),
+            )
+        };
+        let result = compact_history(
+            &self.client,
+            &backend,
+            &model_id,
+            context_length,
+            &messages,
+            focus.as_deref(),
+        )
+        .await;
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return Err(EngineError::Internal("session state is unavailable".into())),
+        };
+        state.compacting = false;
+        let Some(result) = result else {
+            return Err(EngineError::InvalidState(
+                "Not enough conversation to compact".into(),
+            ));
+        };
+        state.messages = result.messages.clone();
+        state.resumable_turn_id = None;
+        drop(state);
+        journal::block_latest_resume(&self.store_dir, &self.id);
+        self.emit(EventMessage::ContextCompacted {
+            summary_preview: result.summary_preview,
+            dropped_messages: result.dropped as i64,
+        });
+        if let Ok(json) = PortableHistory::encode(&result.messages) {
+            self.emit(EventMessage::SessionHistory { messages: json });
+        }
+        Ok(())
     }
 
     fn snapshot_from_state(&self, state: &SessionState) -> TurnSnapshot {
@@ -585,6 +897,7 @@ impl HarnessSession {
             memory_inject: state.prefs.memory.inject_project_memory,
             sandbox_on,
             skills,
+            effort: state.effort,
         }
     }
 
@@ -602,12 +915,20 @@ impl HarnessSession {
             return Err(EngineError::BadRequest("steer text must not be empty".into()));
         }
         state.pending_steers.push(text);
+        if let Some(active) = state.active_turn.as_ref() {
+            if let Some(journal) = &active.journal {
+                journal.block_resume();
+            }
+        }
         Ok(())
     }
 
     pub fn cancel(&self) -> bool {
         if let Ok(state) = self.state.lock() {
             if let Some(active) = state.active_turn.as_ref() {
+                if let Some(journal) = &active.journal {
+                    journal.block_resume();
+                }
                 active.cancel.cancel();
                 self.interaction.cancel_all();
                 return true;
@@ -656,6 +977,10 @@ impl HarnessSession {
         let report = checkpoints
             .restore(turn_id.as_deref(), rewind)
             .map_err(EngineError::InvalidState)?;
+        journal::block_latest_resume(&self.store_dir, &self.id);
+        if let Ok(mut state) = self.state.lock() {
+            state.resumable_turn_id = None;
+        }
         let mut rewound_messages = None;
         if rewind {
             if let Some(messages) = report.conversation_before.clone() {
@@ -670,12 +995,24 @@ impl HarnessSession {
         Ok((report.turn_id, rewound_messages))
     }
 
+    pub fn list_jobs(&self) -> Vec<serde_json::Value> {
+        self.jobs.list()
+    }
+
+    pub fn kill_job(&self, task_id: &str) -> bool {
+        self.jobs.kill(task_id)
+    }
+
     pub fn close(&self) {
         if let Ok(mut state) = self.state.lock() {
             if let Some(active) = state.active_turn.take() {
+                if let Some(journal) = &active.journal {
+                    journal.block_resume();
+                }
                 active.cancel.cancel();
             }
             state.pending_steers.clear();
+            state.resumable_turn_id = None;
         }
         self.interaction.cancel_all();
     }
@@ -728,8 +1065,10 @@ impl HarnessSession {
         display_text: Option<String>,
         attachments: Option<Vec<UserAttachment>>,
         images: Vec<ChatImagePayload>,
+        journal: Option<Arc<TurnJournal>>,
+        resume_messages: Option<Vec<ChatMessage>>,
     ) {
-        let initial_messages = match self.state.lock() {
+        let stored_messages = match self.state.lock() {
             Ok(state) => state.messages.clone(),
             Err(_) => Vec::new(),
         };
@@ -737,23 +1076,30 @@ impl HarnessSession {
             Ok(state) => state.checkpoints.clone(),
             Err(_) => return,
         };
+        let initial_messages = resume_messages.clone().unwrap_or(stored_messages);
         checkpoints.set_conversation_before(&turn_id, &initial_messages);
         self.emit(EventMessage::TurnStarted {
             turn_id: turn_id.clone(),
         });
 
-        let mut user_message = ChatMessage::user(text.clone());
-        user_message.images = images;
-        self.emit(EventMessage::MessageUser {
-            id: user_message.id.clone(),
-            content: display_text.unwrap_or_else(|| text.clone()),
-            timestamp: iso8601_from_reference(user_message.timestamp),
-            attachments,
-        });
-        let mut messages = initial_messages.clone();
-        messages.push(user_message);
+        let mut messages = if let Some(resumed) = resume_messages {
+            resumed
+        } else {
+            let mut user_message = ChatMessage::user(text.clone());
+            user_message.images = images;
+            self.emit(EventMessage::MessageUser {
+                id: user_message.id.clone(),
+                content: display_text.unwrap_or_else(|| text.clone()),
+                timestamp: iso8601_from_reference(user_message.timestamp),
+                attachments,
+            });
+            let mut next = initial_messages.clone();
+            next.push(user_message);
+            next
+        };
 
         let runtime = ToolRuntime {
+            jobs: Arc::clone(&self.jobs),
             workspace: self.workspace.clone(),
             project_root: self.project_root.clone(),
             main_checkout: self.main_checkout.clone(),
@@ -778,14 +1124,24 @@ impl HarnessSession {
         };
 
         let result = self
-            .run_loop(&turn_id, &cancel, &snapshot, &runtime, &mut messages)
+            .run_loop(
+                &turn_id,
+                &cancel,
+                &snapshot,
+                &runtime,
+                &mut messages,
+                journal.as_deref(),
+            )
             .await;
 
         // Clear active-turn state before any terminal event so a quick next
         // user.message can never race turn_active.
         let mut committed_history: Option<String> = None;
         match &result {
-            Ok(TurnEnd::Completed { messages: final_messages, .. }) => {
+            Ok(TurnEnd::Completed {
+                messages: final_messages,
+                ..
+            }) => {
                 if let Ok(mut state) = self.state.lock() {
                     if state
                         .active_turn
@@ -813,6 +1169,27 @@ impl HarnessSession {
                 }
             }
         }
+
+        // Record the terminal journal boundary before telling the client the turn
+        // is over; a finished turn is never offered as resumable.
+        let (journal_reason, journal_outcome) = match &result {
+            Ok(TurnEnd::Completed { reason, outcome, .. }) => (
+                reason.clone(),
+                match outcome {
+                    TurnOutcome::Completed => "completed",
+                    TurnOutcome::Cancelled => "cancelled",
+                    TurnOutcome::MaxTurnRequests => "max_turn_requests",
+                    TurnOutcome::MaxTokens => "max_tokens",
+                    TurnOutcome::Error => "error",
+                },
+            ),
+            Ok(TurnEnd::Cancelled) => ("cancelled".to_string(), "cancelled"),
+            Err(_) => ("error".to_string(), "error"),
+        };
+        if let Some(journal) = journal.as_ref() {
+            journal.finish(&journal_reason, journal_outcome);
+        }
+
         if let Some(history) = committed_history {
             self.emit(EventMessage::SessionHistory { messages: history });
         }
@@ -849,6 +1226,7 @@ impl HarnessSession {
         snapshot: &TurnSnapshot,
         runtime: &ToolRuntime,
         messages: &mut Vec<ChatMessage>,
+        journal: Option<&TurnJournal>,
     ) -> Result<TurnEnd, EngineError> {
         let model = model_descriptor(&snapshot.model);
         let system_prompt = assemble_system_prompt(&PromptInput {
@@ -888,26 +1266,61 @@ impl HarnessSession {
         let mut previous_failed: Option<(String, String)> = None;
         let turn_started = Instant::now();
         let mut iteration: i64 = 0;
+        let mut safe_point_warning_emitted = false;
 
         loop {
             if cancel.is_cancelled() {
                 return Ok(TurnEnd::Cancelled);
             }
+            // Proactive compaction before the request when active context grows
+            // past the trigger. The persisted transcript keeps its inactive
+            // prefix; the boundary marker selects the active context.
+            if estimate_tokens(active_messages(messages)) >= trigger_tokens(context_length) {
+                if let Some(result) = compact_history(
+                    &self.client,
+                    &snapshot.backend,
+                    &snapshot.model.id,
+                    context_length,
+                    messages,
+                    None,
+                )
+                .await
+                {
+                    *messages = result.messages;
+                    self.emit(EventMessage::ContextCompacted {
+                        summary_preview: result.summary_preview,
+                        dropped_messages: result.dropped as i64,
+                    });
+                }
+            }
             iteration += 1;
             self.emit(EventMessage::IterationStarted { iteration });
             self.emit(EventMessage::StepStarted { iteration });
+            if let Some(journal) = journal {
+                if !journal.write_safe_point(messages, iteration as u64)
+                    && !safe_point_warning_emitted
+                {
+                    safe_point_warning_emitted = true;
+                    self.emit(EventMessage::Info {
+                        message: "Could not save the recovery point. Review changes before retrying an interrupted turn.".into(),
+                    });
+                }
+            }
 
             let request_messages = fit_messages_for_budget(
-                messages,
+                active_messages(messages),
                 system_prompt.len() + tool_chars,
                 budget_chars,
             );
-            let request = ChatRequest::new(
+            let mut request = ChatRequest::new(
                 snapshot.model.id.clone(),
                 system_prompt.clone(),
                 request_messages,
                 schemas.clone(),
             );
+            request.thinking = snapshot.effort.and_then(|effort| {
+                detect_thinking(&snapshot.model).map(|capability| ThinkingRequest::new(capability, effort))
+            });
             let stream_started = Instant::now();
             let completion = {
                 let mut on_delta = |delta: StreamDelta| match delta {
@@ -1022,6 +1435,9 @@ impl HarnessSession {
                     name: call.name.clone(),
                     label: label.clone(),
                 });
+                if let Some(journal) = journal {
+                    journal.record_tool_started(&call.id, &call.name);
+                }
                 let parsed_args: serde_json::Value =
                     serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
                 let key = format!("{}\0{}", call.name, canonical_json(&parsed_args));
@@ -1050,6 +1466,14 @@ impl HarnessSession {
                     mutated_paths: outcome.mutated_paths.clone(),
                     shell_exit_code: outcome.shell_exit_code,
                 };
+                if let Some(journal) = journal {
+                    journal.record_tool_result(
+                        &call.id,
+                        &call.name,
+                        outcome.is_error,
+                        &outcome.mutated_paths,
+                    );
+                }
                 self.emit(EventMessage::ToolFinished {
                     id: call.id.clone(),
                     name: call.name.clone(),

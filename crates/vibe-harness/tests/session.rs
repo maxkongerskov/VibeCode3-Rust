@@ -461,3 +461,370 @@ async fn invalid_requests_fail_before_any_network_call() {
     }
     let _ = HashSet::<String>::new();
 }
+
+fn make_session_with(
+    workspace: &std::path::Path,
+    store: &std::path::Path,
+    session_id: &str,
+    base_url: &str,
+    permission: ExecutionMode,
+    sink: Arc<dyn EventSink>,
+    history: Option<String>,
+    sandbox: bool,
+) -> Arc<HarnessSession> {
+    HarnessSession::new(SessionOptions {
+        session_id: session_id.into(),
+        project_root: workspace.to_path_buf(),
+        main_checkout: None,
+        backend: backend(base_url),
+        model: model(),
+        permission,
+        effort: None,
+        rules: Vec::new(),
+        engine: vibe_protocol::EngineSettings {
+            tools: None,
+            hooks: None,
+            skills: None,
+            mcp: None,
+            memory: None,
+            browser: None,
+            computer_use: None,
+        },
+        history,
+        store_dir: store.to_path_buf(),
+        sandbox,
+        sink,
+        client: None,
+    })
+    .unwrap()
+}
+
+fn text_response(text: &str) -> Vec<String> {
+    vec![
+        sse(json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 4}})),
+        "data: [DONE]\n\n".into(),
+    ]
+}
+
+#[tokio::test]
+async fn manual_compaction_summarizes_older_history_and_preserves_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let history_messages: Vec<vibe_harness::conversation::ChatMessage> = (0..4)
+        .flat_map(|index| {
+            [
+                vibe_harness::conversation::ChatMessage::user(format!(
+                    "OLD-REQUEST-{index}: do a long multi-step task number {index} with many details"
+                )),
+                vibe_harness::conversation::ChatMessage::assistant(format!(
+                    "OLD-ANSWER-{index}: completed step {index} and recorded the result"
+                )),
+            ]
+        })
+        .collect();
+    let history = vibe_harness::conversation::PortableHistory::encode(&history_messages).unwrap();
+    let server = MockServer::start(vec![text_response("MODEL SUMMARY"), text_response("OK")]).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = make_session_with(
+        &workspace,
+        &store,
+        "s-compact",
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx)),
+        Some(history),
+        false,
+    );
+    // Too little active history cannot be compacted.
+    let initial_requests = server.requests().len();
+    let _ = initial_requests;
+    session
+        .compact(Some("preserve the API contract".into()))
+        .await
+        .unwrap();
+    let mut saw_compacted = false;
+    let mut saw_history = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            EventMessage::ContextCompacted {
+                summary_preview,
+                dropped_messages,
+            } => {
+                saw_compacted = true;
+                assert!(dropped_messages > 0);
+                assert!(summary_preview.contains("preserve the API contract"));
+            }
+            EventMessage::SessionHistory { messages } => {
+                saw_history = true;
+                let rows: Vec<Value> = serde_json::from_str(&messages).unwrap();
+                assert!(rows.iter().any(|row| row["role"] == "system"
+                    && row["content"].as_str().unwrap().contains("[Compacted: ")));
+                assert!(rows.iter().any(|row| row["content"].as_str().unwrap_or("").contains("MODEL SUMMARY")));
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_compacted && saw_history);
+    // The summarizer request is tool-free.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].get("tools").is_none());
+
+    session
+        .start_turn("What is next?".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    assert!(events.iter().any(|event| matches!(event, EventMessage::TextDelta { text } if text == "OK")));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let second = requests[1]["messages"].as_array().unwrap();
+    let all_content = second
+        .iter()
+        .map(|message| message["content"].as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_content.contains("[Compacted: "));
+    assert!(all_content.contains("preserve the API contract"));
+    assert!(all_content.contains("OLD-REQUEST-3"));
+    assert!(!all_content.contains("OLD-REQUEST-0"));
+    server.stop();
+}
+
+#[tokio::test]
+async fn interrupted_turn_resumes_from_safe_point_without_replaying_user_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let session_id = "s-resume";
+    let server = MockServer::start(vec![text_response("Resumed answer")]).await;
+
+    // Session A establishes the exact scope and writes a safe point, then its
+    // journal is left as if the process died (dead pid, no turn.finish).
+    let (tx_a, _rx_a) = mpsc::unbounded_channel();
+    let session_a = make_session_with(
+        &workspace,
+        &store,
+        session_id,
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx_a)),
+        None,
+        true,
+    );
+    let scope = session_a.recovery_scope();
+    let journal = vibe_harness::journal::TurnJournal::create(
+        &store,
+        session_id,
+        "turn-old",
+        &scope,
+        "Continue the task",
+        "approve",
+    )
+    .unwrap();
+    let snapshot_messages = vec![
+        vibe_harness::conversation::ChatMessage::user("Continue the task"),
+    ];
+    assert!(journal.write_safe_point(&snapshot_messages, 1));
+    let journal_path = vibe_harness::journal::session_turns_dir(&store, session_id).join("turn-old.jsonl");
+    let text = std::fs::read_to_string(&journal_path).unwrap();
+    let rows: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let rewritten = rows
+        .into_iter()
+        .map(|mut row| {
+            if row.get("event").and_then(Value::as_str) == Some("turn.start") {
+                row["pid"] = json!(999_999);
+            }
+            serde_json::to_string(&row).unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&journal_path, rewritten).unwrap();
+    drop(session_a);
+
+    // Session B reconciles the dead journal and offers the safe point.
+    let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+    let session_b = make_session_with(
+        &workspace,
+        &store,
+        session_id,
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx_b)),
+        None,
+        true,
+    );
+    assert_eq!(session_b.resumable_turn_id().as_deref(), Some("turn-old"));
+    // Wrong id fails closed without touching the provider.
+    let error = session_b.resume_turn(Some("turn-wrong".into())).unwrap_err();
+    assert_eq!(error.code(), "invalid_state");
+    assert!(server.requests().is_empty());
+    let new_turn_id = session_b.resume_turn(Some("turn-old".into())).unwrap();
+    assert_ne!(new_turn_id, "turn-old");
+    let events = collect_until_finished(&mut rx_b).await;
+    assert!(events.iter().any(|event| matches!(event, EventMessage::TurnStarted { .. })));
+    assert!(!events.iter().any(|event| matches!(event, EventMessage::MessageUser { .. })));
+    assert!(events.iter().any(|event| matches!(event, EventMessage::TextDelta { text } if text == "Resumed answer")));
+    assert!(events.iter().any(|event| matches!(event, EventMessage::TurnFinished { outcome, .. } if *outcome == Some(TurnOutcome::Completed))));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let request_messages = requests[0]["messages"].as_array().unwrap();
+    let user_messages: Vec<&Value> = request_messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .collect();
+    assert_eq!(user_messages.len(), 1);
+    assert_eq!(user_messages[0]["content"], "Continue the task");
+    // Old recovery point is consumed and no longer offered.
+    assert!(session_b.resumable_turn_id().is_none());
+    assert!(session_b.resume_turn(Some("turn-old".into())).is_err());
+    server.stop();
+}
+
+#[tokio::test]
+async fn non_sandboxed_session_never_offers_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let server = MockServer::start(vec![]).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = make_session_with(
+        &workspace,
+        &store,
+        "s-unsandboxed",
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx)),
+        None,
+        false,
+    );
+    let journal = vibe_harness::journal::TurnJournal::create(
+        &store,
+        "s-unsandboxed",
+        "turn-1",
+        &session.recovery_scope(),
+        "task",
+        "approve",
+    )
+    .unwrap();
+    journal.write_safe_point(&[vibe_harness::conversation::ChatMessage::user("task")], 1);
+    let journal_path = vibe_harness::journal::session_turns_dir(&store, "s-unsandboxed").join("turn-1.jsonl");
+    let text = std::fs::read_to_string(&journal_path).unwrap();
+    let rows: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let rewritten = rows.into_iter().map(|mut row| {
+        if row.get("event").and_then(Value::as_str) == Some("turn.start") { row["pid"] = json!(999_999); }
+        serde_json::to_string(&row).unwrap()
+    }).collect::<Vec<_>>().join("\n") + "\n";
+    std::fs::write(&journal_path, rewritten).unwrap();
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let session2 = make_session_with(
+        &workspace,
+        &store,
+        "s-unsandboxed",
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx2)),
+        None,
+        false,
+    );
+    assert!(session2.resumable_turn_id().is_none());
+    assert!(session2.resume_turn(Some("turn-1".into())).is_err());
+    server.stop();
+}
+
+#[tokio::test]
+async fn background_shell_job_reports_completion_and_task_tools_round_trip() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let tool_call = |arguments: &str| {
+        sse(json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_bg", "type": "function", "function": {"name": "run_shell", "arguments": arguments}}
+        ]}}]}))
+    };
+    let tool_args = json!({"command": "echo bg-done", "background": true}).to_string();
+    let responses = vec![
+        vec![
+            tool_call(&tool_args),
+            sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+            "data: [DONE]\n\n".into(),
+        ],
+        vec![
+            sse(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_list", "type": "function", "function": {"name": "list_background_jobs", "arguments": "{}"}}
+            ]}}]})),
+            sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+            "data: [DONE]\n\n".into(),
+        ],
+        text_response("Background work complete."),
+        // Turn 2 ("List jobs"): tool call, then the final text.
+        vec![
+            sse(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_list2", "type": "function", "function": {"name": "list_background_jobs", "arguments": "{}"}}
+            ]}}]})),
+            sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+            "data: [DONE]\n\n".into(),
+        ],
+        text_response("Listed."),
+    ];
+    let server = MockServer::start(responses).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = make_session_with(
+        &workspace,
+        &store,
+        "s-bgjobs",
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx)),
+        None,
+        false,
+    );
+    session
+        .start_turn("Run background echo".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    // Background start must not be an error, and a job completed event must wake.
+    let start_result = events.iter().find_map(|event| match event {
+        EventMessage::ToolResult { invocation, result, .. } if invocation.name == "run_shell" => {
+            Some(result.content.clone())
+        }
+        _ => None,
+    });
+    let start = start_result.expect("run_shell tool result");
+    assert!(!start.contains("Tool error"), "background start failed: {start}");
+    assert!(start.contains("task_id:"));
+    assert!(start.contains("[seatbelt: off]"));
+    let wake = events
+        .iter()
+        .find(|event| matches!(event, EventMessage::BackgroundJobCompleted { status, .. } if status == "completed"))
+        .expect("background.job.completed wake event");
+    let task_id = match wake {
+        EventMessage::BackgroundJobCompleted { task_id, .. } => task_id.clone(),
+        _ => unreachable!(),
+    };
+    assert!(!task_id.is_empty());
+    // jobs.list via IPC shows the completed job.
+    let jobs = session.list_jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["status"], "completed");
+    assert!(jobs[0]["output"].as_str().unwrap().contains("bg-done"));
+    // Second turn: list_background_jobs tool surfaces the finished job to the model.
+    session
+        .start_turn("List jobs".into(), None, None, None)
+        .unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    let list_result = events.iter().find_map(|event| match event {
+        EventMessage::ToolResult { invocation, result, .. } if invocation.name == "list_background_jobs" => {
+            Some(result.content.clone())
+        }
+        _ => None,
+    });
+    let list = list_result.expect("list_background_jobs tool result");
+    assert!(list.contains("completed"), "job list: {list}");
+    server.stop();
+}

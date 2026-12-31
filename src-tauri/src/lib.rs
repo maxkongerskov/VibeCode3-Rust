@@ -48,7 +48,7 @@ async fn vibe_invoke(
         "engine:start" => Ok(engine::engine_start(state, &app, &args).await),
         "engine:set-key" => Ok(engine::engine_set_key(state, &args)),
         "engine:key-kinds" => Ok(engine::engine_key_kinds(state)),
-        "engine:command" => Ok(engine::engine_command(state, &app, &args)),
+        "engine:command" => Ok(engine::engine_command(state, &app, &args).await),
         _ => workspace::handle_workspace(&method, &args, &app, state).await,
     }
 }

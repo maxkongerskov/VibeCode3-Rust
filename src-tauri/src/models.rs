@@ -442,6 +442,23 @@ pub async fn probe_models(
         Err(_) => return failed_probe(base_url, started, "Backend returned invalid JSON for /models"),
     };
     let models = parse_models_payload(&payload);
+    if models.is_empty() {
+        if let Some(kind) = kind {
+            if matches!(kind, BackendKind::Anthropic | BackendKind::Google) {
+                if let Ok(native) = probe_native_models(client, &base_url, kind, api_key).await {
+                    if !native.is_empty() {
+                        return json!({
+                            "ok": true,
+                            "baseURL": base_url,
+                            "models": native,
+                            "latencyMs": started.elapsed().as_millis() as u64,
+                            "probedAt": now_ms()
+                        });
+                    }
+                }
+            }
+        }
+    }
     json!({
         "ok": true,
         "baseURL": base_url,
@@ -449,6 +466,107 @@ pub async fn probe_models(
         "latencyMs": started.elapsed().as_millis() as u64,
         "probedAt": now_ms()
     })
+}
+
+/// Provider-native model listing used when the OpenAI-compatible `/models`
+/// endpoint does not exist (Anthropic, Gemini) or answers a different shape.
+async fn probe_native_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    kind: BackendKind,
+    api_key: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let key = api_key.map(str::trim).filter(|key| !key.is_empty());
+    let (url, headers): (String, Vec<(String, String)>) = match kind {
+        BackendKind::Anthropic => {
+            let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
+            if let Some(key) = key {
+                headers.push(("x-api-key".into(), key.to_string()));
+            }
+            (
+                format!("{}/models?limit=100", base_url.trim_end_matches('/')),
+                headers,
+            )
+        }
+        BackendKind::Google => {
+            let native = base_url.trim_end_matches('/').trim_end_matches("/openai");
+            let mut headers = Vec::new();
+            if let Some(key) = key {
+                headers.push(("x-goog-api-key".into(), key.to_string()));
+            }
+            (format!("{native}/v1beta/models"), headers)
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let mut request = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(12));
+    for (header, value) in headers {
+        request = request.header(header, value);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach the backend: {error}"))?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let clipped: String = body.chars().take(400).collect();
+        return Err(if clipped.trim().is_empty() {
+            format!("Backend answered HTTP {}", status.as_u16())
+        } else {
+            format!("HTTP {}: {}", status.as_u16(), clipped.trim())
+        });
+    }
+    let payload: Value = serde_json::from_str(&body)
+        .map_err(|_| "Backend returned invalid JSON for /models".to_string())?;
+    let models = match kind {
+        BackendKind::Anthropic => payload
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+                        if id.is_empty() {
+                            return None;
+                        }
+                        Some(json!({
+                            "id": id,
+                            "displayName": item.get("display_name").and_then(Value::as_str).unwrap_or(&id),
+                            "supportsTools": true
+                        }))
+                    })
+                    .collect::<Vec<Value>>()
+            })
+            .unwrap_or_default(),
+        BackendKind::Google => payload
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let raw = item.get("name").and_then(Value::as_str)?.trim().to_string();
+                        let id = raw.strip_prefix("models/").unwrap_or(&raw).to_string();
+                        if id.is_empty() {
+                            return None;
+                        }
+                        Some(json!({
+                            "id": id,
+                            "displayName": item.get("displayName").and_then(Value::as_str).unwrap_or(&id),
+                            "supportsTools": true,
+                            "contextLength": item.get("inputTokenLimit").and_then(Value::as_i64)
+                        }))
+                    })
+                    .collect::<Vec<Value>>()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    Ok(models)
 }
 
 #[cfg(test)]

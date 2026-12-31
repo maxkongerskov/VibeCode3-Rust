@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use vibe_harness::backend::{is_cloud_backend_kind, validate_backend_url};
-use vibe_harness::engine::{EngineError, EventSink, HarnessSession, SessionOptions};
+use vibe_harness::engine::{thinking_supported, EngineError, EventSink, HarnessSession, SessionOptions};
 use vibe_protocol::{
     ApprovalDecision, BackendConfig, BackendKind, EngineSettings, EventMessage, ExecutionMode,
     ModelSpec, PatchDecision, PermissionRule, ThinkingEffort,
@@ -229,6 +229,8 @@ pub async fn engine_start(state: &AppState, app: &AppHandle, args: &[Value]) -> 
         Err(error) => return error_result(error.code(), error.message()),
     };
 
+    let resumable_turn_id = session.resumable_turn_id();
+    let thinking_supported = thinking_supported(&input.model);
     let mut pool = match state.pool.lock() {
         Ok(pool) => pool,
         Err(_) => return error_result("internal", "engine pool is unavailable"),
@@ -264,11 +266,15 @@ pub async fn engine_start(state: &AppState, app: &AppHandle, args: &[Value]) -> 
     pool.sessions.insert(chat_key.clone(), session);
     pool.backends.insert(chat_key, input.backend.kind);
     drop(pool);
-    json!({
+    let mut reply = json!({
         "ok": true,
         "sessionId": input.session_id,
-        "thinkingSupported": false
-    })
+        "thinkingSupported": thinking_supported
+    });
+    if let Some(turn_id) = resumable_turn_id {
+        reply["resumableTurnId"] = json!(turn_id);
+    }
+    reply
 }
 
 pub fn engine_set_key(state: &AppState, args: &[Value]) -> Value {
@@ -301,7 +307,7 @@ fn parse_field<T: serde::de::DeserializeOwned>(raw: &Value, key: &str) -> Option
     serde_json::from_value(raw.get(key)?.clone()).ok()
 }
 
-pub fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -> Value {
+pub async fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -> Value {
     let Some(raw) = args.first().cloned() else {
         return error_result("bad_request", "invalid engine command");
     };
@@ -341,6 +347,21 @@ pub fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -> Valu
         pool.touch(&chat_key);
     }
     let settings = state.store.read_settings();
+    if matches!(
+        kind,
+        "user.message" | "user.steer" | "turn.resume" | "context.compact"
+    ) {
+        let active_kind = state
+            .pool
+            .lock()
+            .ok()
+            .and_then(|pool| pool.backends.get(&chat_key).copied());
+        if let Some(active_kind) = active_kind {
+            if cloud_disabled(&settings, active_kind) {
+                return error_result("unsupported_backend", "Cloud providers are disabled in Settings");
+            }
+        }
+    }
 
     match kind {
         "user.message" => {
@@ -470,13 +491,11 @@ pub fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -> Valu
             }
         }
         "context.compact" => {
-            if session.has_active_turn() {
-                return error_result("invalid_state", "Cannot compact while a turn is running.");
+            let focus = object.get("focus").and_then(Value::as_str).map(str::to_string);
+            match session.compact(focus).await {
+                Ok(_) => json!({"ok": true}),
+                Err(error) => error_result(error.code(), error.message()),
             }
-            error_result(
-                "invalid_state",
-                "Manual context compaction is not yet available in the Rust harness port.",
-            )
         }
         "checkpoint.list" => {
             let checkpoints = serde_json::to_value(session.list_checkpoints()).unwrap_or_else(|_| json!([]));
@@ -502,9 +521,27 @@ pub fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -> Valu
                 Err(error) => error_result(error.code(), error.message()),
             }
         }
-        "jobs.list" => json!({"ok": true, "jobs": []}),
-        "jobs.kill" => error_result("invalid_state", "No background jobs are running."),
-        "turn.resume" => error_result("invalid_state", "No resumable safe point for this session."),
+        "jobs.list" => {
+            let jobs: Vec<Value> = session.list_jobs();
+            json!({"ok": true, "jobs": jobs})
+        }
+        "jobs.kill" => {
+            let Some(task_id) = object.get("taskId").and_then(Value::as_str) else {
+                return error_result("bad_request", "jobs.kill needs taskId");
+            };
+            if session.kill_job(task_id) {
+                json!({"ok": true})
+            } else {
+                error_result("invalid_state", "No running background job with that task id.")
+            }
+        }
+        "turn.resume" => {
+            let turn_id = object.get("turnId").and_then(Value::as_str).map(str::to_string);
+            match session.resume_turn(turn_id) {
+                Ok(turn_id) => json!({"ok": true, "turnId": turn_id}),
+                Err(error) => error_result(error.code(), error.message()),
+            }
+        }
         "cancel" => {
             let _ = session.cancel();
             json!({"ok": true})

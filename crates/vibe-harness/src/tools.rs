@@ -27,6 +27,7 @@ use crate::interaction::{unified_diff_preview, InteractionDesk};
 use crate::permissions::{
     canonical_for_confinement, lexical_normalize, path_confined, resolve_path,
 };
+use crate::jobs::BackgroundJobs;
 use crate::skills::{self, DiscoveredSkill};
 
 #[derive(Debug, Clone)]
@@ -146,6 +147,7 @@ impl Plan {
 }
 
 pub struct ToolRuntime {
+    pub jobs: Arc<BackgroundJobs>,
     pub workspace: PathBuf,
     pub project_root: PathBuf,
     pub main_checkout: Option<PathBuf>,
@@ -186,6 +188,10 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
         ("create_directory", "Create a directory, including missing parents. No-op if it already exists.", P::Mutates),
         ("load_skill", "Load a reusable skill (SKILL.md) by name into this turn. Use when a listed skill matches the task.", P::ReadOnly),
         ("ask_user", "Pause and ask the user a clarifying question before proceeding. Use only when genuinely blocked.", P::ReadOnly),
+        ("get_task_output", "Snapshot status and output for a background shell or subagent task_id.", P::ReadOnly),
+        ("wait_tasks", "Wait for one or more background tasks. mode=wait_all (default) or wait_any.", P::ReadOnly),
+        ("kill_task", "Terminate a background shell or subagent task.", P::Executes),
+        ("list_background_jobs", "List this conversation's background shell/subagent jobs with live status.", P::ReadOnly),
         ("create_plan", "Lay out a short plan for multi-step work: a one-line goal and ordered steps.", P::ReadOnly),
         ("update_todo", "Update one plan step's status as you work.", P::ReadOnly),
         ("revise_plan", "Amend the current plan without resetting finished steps.", P::ReadOnly),
@@ -335,6 +341,34 @@ pub fn tool_schemas() -> Vec<ToolSchema> {
                 "question": string_prop("The question to show the user. Be specific and concise."),
                 "options": array_prop("Optional 2–4 pre-set answer chips.", "string")
             }), &["question"]),
+        },
+        ToolSchema {
+            name: "get_task_output".into(),
+            description: "Snapshot status and output for a background shell or subagent task_id.".into(),
+            parameters: object(json!({
+                "task_id": string_prop("UUID returned by run_shell(background:true).")
+            }), &["task_id"]),
+        },
+        ToolSchema {
+            name: "wait_tasks".into(),
+            description: "Wait for one or more background tasks. mode=wait_all (default) or wait_any.".into(),
+            parameters: object(json!({
+                "task_ids": {"type": "array", "description": "Task UUIDs.", "items": {"type": "string"}},
+                "mode": {"type": "string", "description": "wait_all or wait_any.", "enum": ["wait_all", "wait_any"]},
+                "timeout_ms": int_prop("Max wait milliseconds. Default 30000.")
+            }), &["task_ids"]),
+        },
+        ToolSchema {
+            name: "kill_task".into(),
+            description: "Terminate a background shell or subagent task.".into(),
+            parameters: object(json!({
+                "task_id": string_prop("Task UUID.")
+            }), &["task_id"]),
+        },
+        ToolSchema {
+            name: "list_background_jobs".into(),
+            description: "List this conversation's background shell/subagent jobs with live status.".into(),
+            parameters: object(json!({}), &[]),
         },
         ToolSchema {
             name: "create_plan".into(),
@@ -1434,12 +1468,12 @@ async fn tool_run_shell(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
         Ok(value) => value,
         Err(error) => return ToolOutcome::error(format!("run_shell: {error}")),
     };
-    if arg_bool(args, "background", false) {
-        return ToolOutcome::error(
-            "run_shell: background jobs are not yet available in the Rust harness port. Run the command in the foreground with a timeout.",
-        );
-    }
-    let timeout = arg_i64(args, "timeoutSeconds").unwrap_or(60).clamp(1, 3600) as u64;
+    let background = arg_bool(args, "background", false);
+    let timeout = if background {
+        arg_i64(args, "timeoutSeconds").unwrap_or(3600).clamp(1, 3600) as u64
+    } else {
+        arg_i64(args, "timeoutSeconds").unwrap_or(60).clamp(1, 3600) as u64
+    };
     let max_bytes = arg_i64(args, "maxBytes").unwrap_or(65_536).clamp(256, 200_000) as usize;
     let use_seatbelt = runtime.sandbox_on && !runtime.full_access();
     let mut profile_path: Option<PathBuf> = None;
@@ -1488,6 +1522,16 @@ async fn tool_run_shell(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
             return ToolOutcome::error(format!("run_shell: could not start command: {error}"));
         }
     };
+    if background {
+        // Hand the spawned, sandboxed child to the shared job manager: output is
+        // captured live and the wake event fires when the job settles.
+        let id = Uuid::new_v4().to_string();
+        runtime.jobs.adopt_shell(id.clone(), command_text.to_string(), child, timeout);
+        return ToolOutcome::ok(format!(
+            "Background job started.\ntask_id: {id}\ncommand: {command_text}\nUse get_task_output / wait_tasks / kill_task.\n[seatbelt: {}]",
+            if use_seatbelt && cfg!(target_os = "macos") { "session" } else { "off" }
+        ));
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let read_stdout = async {
@@ -1909,6 +1953,114 @@ fn tool_revise_plan(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
     ToolOutcome::ok(plan.render())
 }
 
+
+// ─────────────────────────────── background jobs ─────────────────────────
+
+fn format_job_snapshot(snapshot: &Value) -> String {
+    let output = snapshot["output"].as_str().unwrap_or("");
+    let clipped: String = output.chars().take(32_000).collect();
+    format!(
+        "task_id: {}\nkind: {}\nstatus: {}\ncommand: {}\nexit_code: {}\noutput:\n{}",
+        snapshot["id"].as_str().unwrap_or(""),
+        snapshot["kind"].as_str().unwrap_or(""),
+        snapshot["status"].as_str().unwrap_or(""),
+        snapshot["command"].as_str().unwrap_or(""),
+        snapshot["exitCode"].as_i64().map(|code| code.to_string()).unwrap_or_else(|| "nil".into()),
+        clipped
+    )
+}
+
+async fn tool_get_task_output(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let Ok(raw) = arg_str(args, "task_id") else {
+        return ToolOutcome::error("get_task_output: task_id is required.");
+    };
+    let id = raw.trim();
+    if id.is_empty() {
+        return ToolOutcome::error("Invalid task_id");
+    }
+    match runtime.jobs.snapshot(id) {
+        Some(snapshot) => ToolOutcome::ok(format_job_snapshot(&snapshot)),
+        None => ToolOutcome::error(format!("Unknown task_id {raw}")),
+    }
+}
+
+async fn tool_wait_tasks(runtime: &ToolRuntime, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+    let ids = arg_string_array(args, "task_ids");
+    if ids.is_empty() {
+        return ToolOutcome::error("task_ids required");
+    }
+    let mode = arg_opt_str(args, "mode").unwrap_or("wait_all");
+    let wait_any = mode == "wait_any";
+    let timeout_ms = arg_i64(args, "timeout_ms").unwrap_or(30_000).clamp(0, 600_000) as u64;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut snapshots: Vec<Value>;
+    loop {
+        snapshots = ids.iter().filter_map(|id| runtime.jobs.snapshot(id)).collect::<Vec<Value>>();
+        let settled = if wait_any {
+            snapshots
+                .iter()
+                .any(|snapshot| snapshot["status"].as_str() != Some("running"))
+        } else {
+            snapshots.len() == ids.len()
+                && snapshots
+                    .iter()
+                    .all(|snapshot| snapshot["status"].as_str() != Some("running"))
+        };
+        if settled || std::time::Instant::now() >= deadline || cancel.is_cancelled() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    if snapshots.is_empty() {
+        return ToolOutcome::error("No matching tasks");
+    }
+    ToolOutcome::ok(
+        snapshots
+            .iter()
+            .map(format_job_snapshot)
+            .collect::<Vec<_>>()
+            .join("\n---\n"),
+    )
+}
+
+fn tool_kill_task(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
+    let Ok(raw) = arg_str(args, "task_id") else {
+        return ToolOutcome::error("kill_task: task_id is required.");
+    };
+    let id = raw.trim();
+    if runtime.jobs.kill(id) {
+        return ToolOutcome::ok(format!("Killed task {raw}"));
+    }
+    match runtime.jobs.snapshot(id) {
+        Some(snapshot) => ToolOutcome::ok(format!(
+            "Task not running (status={})\n{}",
+            snapshot["status"].as_str().unwrap_or("unknown"),
+            format_job_snapshot(&snapshot)
+        )),
+        None => ToolOutcome::error(format!("Unknown task_id {raw}")),
+    }
+}
+
+fn tool_list_background_jobs(runtime: &ToolRuntime) -> ToolOutcome {
+    let jobs = runtime.jobs.list();
+    if jobs.is_empty() {
+        return ToolOutcome::ok("No background jobs.");
+    }
+    ToolOutcome::ok(
+        jobs.iter()
+            .map(|job| {
+                format!(
+                    "{} {} — {}",
+                    job["id"].as_str().unwrap_or(""),
+                    job["kind"].as_str().unwrap_or(""),
+                    job["status"].as_str().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 // ─────────────────────────────── dispatcher ──────────────────────────────
 
 pub async fn execute_tool(
@@ -1950,6 +2102,10 @@ pub async fn execute_tool(
         "create_directory" => tool_create_directory(runtime, &args, cancel).await,
         "load_skill" => tool_load_skill(runtime, &args),
         "ask_user" => tool_ask_user(runtime, &args, cancel).await,
+        "get_task_output" => tool_get_task_output(runtime, &args).await,
+        "wait_tasks" => tool_wait_tasks(runtime, &args, cancel).await,
+        "kill_task" => tool_kill_task(runtime, &args),
+        "list_background_jobs" => tool_list_background_jobs(runtime),
         "create_plan" => tool_create_plan(runtime, &args),
         "update_todo" => tool_update_todo(runtime, &args),
         "revise_plan" => tool_revise_plan(runtime, &args),

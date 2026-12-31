@@ -13,7 +13,10 @@ use std::process::Command;
 use serde::Serialize;
 use uuid::Uuid;
 
-const BRANCH_PREFIX: &str = "vibecode2/";
+const BRANCH_PREFIX: &str = "vibecode3/";
+/// Worktrees created by VibeCode2 keep this branch prefix; they remain valid
+/// review/merge/discard targets until they are settled.
+const LEGACY_BRANCH_PREFIX: &str = "vibecode2/";
 const SIDECAR_STATE_PATHSPEC: &str = ":(exclude,top).vibecoder";
 const SIDECAR_STATE_DIR: &str = ".vibecoder";
 const MAX_DIFF_CHARS: usize = 300_000;
@@ -270,8 +273,8 @@ pub fn create_worktree(
     if !is_inside(worktrees_root, dir) {
         return Err("Worktree path is outside the store.".into());
     }
-    if !branch.starts_with(BRANCH_PREFIX) {
-        return Err("Worktree branch must start with vibecode2/.".into());
+    if !branch.starts_with(BRANCH_PREFIX) && !branch.starts_with(LEGACY_BRANCH_PREFIX) {
+        return Err("Worktree branch must start with vibecode3/.".into());
     }
     let valid = run_git(git_root, &["check-ref-format", "--branch", branch], &[]);
     if !valid.ok {
@@ -338,8 +341,8 @@ fn validate_handle(handle: &WorktreeHandle) -> Option<String> {
     if !is_inside(&handle.worktrees_root, &handle.dir) {
         return Some("Worktree path is outside the store.".into());
     }
-    if !handle.branch.starts_with(BRANCH_PREFIX) {
-        return Some("Worktree branch must start with vibecode2/.".into());
+    if !handle.branch.starts_with(BRANCH_PREFIX) && !handle.branch.starts_with(LEGACY_BRANCH_PREFIX) {
+        return Some("Worktree branch must start with vibecode3/.".into());
     }
     if !handle.dir.exists() {
         return Some("The worktree folder is missing.".into());

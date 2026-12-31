@@ -6,12 +6,16 @@
 
 pub mod backend;
 pub mod checkpoints;
+pub mod compaction;
 pub mod conversation;
 pub mod engine;
 pub mod interaction;
+pub mod jobs;
+pub mod journal;
 pub mod permissions;
 pub mod prompt;
 pub mod skills;
+pub mod thinking;
 pub mod tools;
 
 pub use engine::{
