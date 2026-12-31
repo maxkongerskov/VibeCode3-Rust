@@ -153,6 +153,26 @@ fn make_session(
     sink: Arc<dyn EventSink>,
     main_checkout: Option<PathBuf>,
 ) -> Arc<HarnessSession> {
+    make_session_with_engine(
+        workspace,
+        store,
+        base_url,
+        permission,
+        sink,
+        main_checkout,
+        None,
+    )
+}
+
+fn make_session_with_engine(
+    workspace: &std::path::Path,
+    store: &std::path::Path,
+    base_url: &str,
+    permission: ExecutionMode,
+    sink: Arc<dyn EventSink>,
+    main_checkout: Option<PathBuf>,
+    browser: Option<vibe_protocol::BrowserSettings>,
+) -> Arc<HarnessSession> {
     HarnessSession::new(SessionOptions {
         session_id: "s-test".into(),
         project_root: workspace.to_path_buf(),
@@ -168,7 +188,7 @@ fn make_session(
             skills: None,
             mcp: None,
             memory: None,
-            browser: None,
+            browser,
             computer_use: None,
         },
         history: None,
@@ -272,8 +292,107 @@ async fn streams_text_and_executes_tools_with_checkpoint_and_history() {
     server.stop();
 }
 
-fn approval_sse() -> Vec<String> {
+fn browser_navigate_sse() -> Vec<String> {
     vec![
+        sse(json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_nav", "type": "function", "function": {"name": "browser_navigate", "arguments": "{\"url\":\"https://example.com/docs\"}"}}
+        ]}}]})),
+        sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})),
+        "data: [DONE]\n\n".into(),
+    ]
+}
+
+fn plain_stop_sse() -> Vec<String> {
+    vec![
+        sse(json!({"choices": [{"delta": {"content": "No browser."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 2}})),
+        "data: [DONE]\n\n".into(),
+    ]
+}
+
+#[tokio::test]
+async fn browser_verbs_offered_when_enabled_fail_closed_without_a_host_driver() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let server = MockServer::start(vec![
+        browser_navigate_sse(),
+        plain_stop_sse(),
+        plain_stop_sse(),
+    ])
+    .await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = make_session_with_engine(
+        &workspace,
+        &store,
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx)),
+        None,
+        Some(vibe_protocol::BrowserSettings {
+            enabled: true,
+            allowed_hosts: vec!["example.com".to_string()],
+        }),
+    );
+
+    // Turn 1: browsing is on, so the model is offered browser_navigate…
+    session.start_turn("Open the docs".into(), None, None, None).unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    let offered = |request: &Value| {
+        request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "browser_navigate")
+            })
+            .unwrap_or(false)
+    };
+    let requests = server.requests();
+    assert!(
+        offered(&requests[0]),
+        "browser_navigate must be offered while browsing is on"
+    );
+
+    // …the model calls it, and the tool fails closed with the explicit
+    // no-driver error: no host webview is connected in the harness, so
+    // nothing loads and nothing is faked.
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EventMessage::ToolResult { result, .. }
+            if result.is_error
+                && result
+                    .content
+                    .contains("no this-Mac browser host is installed")
+    )));
+
+    // Turn 2 after disabling browsing through the settings patch: the
+    // verbs vanish from the model's offer.
+    session
+        .update_settings(&vibe_protocol::EngineSettings {
+            tools: None,
+            hooks: None,
+            skills: None,
+            mcp: None,
+            memory: None,
+            browser: Some(vibe_protocol::BrowserSettings {
+                enabled: false,
+                allowed_hosts: Vec::new(),
+            }),
+            computer_use: None,
+        })
+        .unwrap();
+    session.start_turn("Try the browser again".into(), None, None, None).unwrap();
+    let _ = collect_until_finished(&mut rx).await;
+    let requests = server.requests();
+    assert!(
+        !offered(&requests[2]),
+        "browser verbs must vanish from the offer once browsing is off"
+    );
+    server.stop();
+}
+
+fn approval_sse() -> Vec<String> {    vec![
         sse(json!({"choices": [{"delta": {"tool_calls": [
             {"index": 0, "id": "call_shell", "type": "function", "function": {"name": "run_shell", "arguments": "{\"command\":\"echo hi\"}"}}
         ]}}]})),

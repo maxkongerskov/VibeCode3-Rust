@@ -172,6 +172,13 @@ pub struct ToolRuntime {
     /// Nesting depth (Swift `ToolContext.subagentDepth`). 0 = parent loop;
     /// children run at 1 and can never spawn further subagents.
     pub subagent_depth: usize,
+    /// Browser tooling for this turn (Swift `BrowserUseRuntime.driver()` +
+    /// the sidecar's live `BrowserPolicy`): the policy is the project's
+    /// browsing switch and host allow-list; the driver is the injected
+    /// host webview driver — `None` until the Tauri shell provides one,
+    /// so the four `browser_*` tools fail closed with an explicit error
+    /// (see the `browser` module docs).
+    pub browser: crate::browser::BrowserContext,
 }
 
 impl ToolRuntime {
@@ -216,6 +223,13 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
         // Not readOnly: general-purpose children can write/shell (Swift
         // TaskTool.permission = .executes).
         ("task", "Launch a subagent (explore, plan, or general-purpose) to handle a focused task autonomously. Foreground by default; run_in_background returns a task_id immediately.", P::Executes),
+        // AgentCore BrowserUseTools: `.network` permission, "web" category.
+        // Offered only in a project whose browsing switch is on (the
+        // engine gates the schema offer; the tools enforce the policy).
+        ("browser_navigate", "Open a URL in VibeCode's isolated this-Mac browser (WKWebView, not your desktop Chrome/Safari, not cloud, not phone/LAN remote). Requires the Browser use opt-in. Fails closed on local/private URLs.", P::Network),
+        ("browser_snapshot", "Read the isolated this-Mac browser: title, URL, visible text, and a short list of clickable elements (CSS selectors). Not a desktop screenshot. Not cloud. Use after browser_navigate.", P::Network),
+        ("browser_click", "Click a CSS selector in the isolated this-Mac browser. Not desktop click. Not cloud. Requires Browser use opt-in and a prior browser_navigate.", P::Network),
+        ("browser_type", "Type into a CSS selector in the isolated this-Mac browser. Not desktop type. Not cloud. Requires Browser use opt-in and a prior browser_navigate.", P::Network),
     ]
 }
 
@@ -518,6 +532,36 @@ pub fn tool_schemas() -> Vec<ToolSchema> {
                 "run_in_background": bool_prop("If true, return task_id immediately and run the subagent in the background. Use get_task_output / wait_tasks / kill_task. Alias: background."),
                 "background": bool_prop("Alias for run_in_background.")
             }), &["prompt", "description", "subagent_type"]),
+        },
+        // AgentCore BrowserUseTools schemas, verbatim. Offered only while
+        // the project's browsing switch is on (engine filters the offer;
+        // the tools fail closed without a host driver anyway).
+        ToolSchema {
+            name: "browser_navigate".into(),
+            description: "Open a URL in VibeCode's isolated this-Mac browser (WKWebView, not your desktop Chrome/Safari, not cloud, not phone/LAN remote). Requires the Browser use opt-in. Fails closed on local/private URLs.".into(),
+            parameters: object(json!({
+                "url": string_prop("Absolute http:// or https:// URL.")
+            }), &["url"]),
+        },
+        ToolSchema {
+            name: "browser_snapshot".into(),
+            description: "Read the isolated this-Mac browser: title, URL, visible text, and a short list of clickable elements (CSS selectors). Not a desktop screenshot. Not cloud. Use after browser_navigate.".into(),
+            parameters: object(json!({}), &[]),
+        },
+        ToolSchema {
+            name: "browser_click".into(),
+            description: "Click a CSS selector in the isolated this-Mac browser. Not desktop click. Not cloud. Requires Browser use opt-in and a prior browser_navigate.".into(),
+            parameters: object(json!({
+                "selector": string_prop("CSS selector of the element to click.")
+            }), &["selector"]),
+        },
+        ToolSchema {
+            name: "browser_type".into(),
+            description: "Type into a CSS selector in the isolated this-Mac browser. Not desktop type. Not cloud. Requires Browser use opt-in and a prior browser_navigate.".into(),
+            parameters: object(json!({
+                "selector": string_prop("CSS selector of the input/textarea."),
+                "text": string_prop("Characters to type into the element.")
+            }), &["selector", "text"]),
         },
     ]
 }
@@ -2286,6 +2330,13 @@ pub async fn execute_tool(
         // future chain (execute_tool → task → child loop → execute_tool)
         // stays provably Send.
         "task" => crate::subagents::dispatch_task(runtime, &args, cancel).await,
+        // Browser verbs (AgentCore BrowserUseTools): policy-gated reads and
+        // page mutations through the injected host driver — fail closed
+        // with an explicit error when no driver is connected.
+        "browser_navigate" => crate::browser::tool_browser_navigate(runtime, &args).await,
+        "browser_snapshot" => crate::browser::tool_browser_snapshot(runtime, &args).await,
+        "browser_click" => crate::browser::tool_browser_click(runtime, &args).await,
+        "browser_type" => crate::browser::tool_browser_type(runtime, &args).await,
         // Namespaced MCP tools (`server__tool`) route through the pool
         // before the unknown-tool fallback (Swift `AgentLoop.dispatchOne`
         // checks `isMCPToolName` before the registry).
@@ -2361,6 +2412,7 @@ pub(crate) mod test_support {
             plan: Arc::new(Mutex::new(None)),
             subagent: crate::subagents::SubagentInputs::default(),
             subagent_depth: 0,
+            browser: crate::browser::BrowserContext::default(),
         };
         HarnessEnv {
             _store: store,
@@ -2518,6 +2570,7 @@ mod tests {
             plan: Arc::new(Mutex::new(None)),
             subagent: crate::subagents::SubagentInputs::default(),
             subagent_depth: 0,
+            browser: crate::browser::BrowserContext::default(),
         };
         let cancel = CancellationToken::new();
 

@@ -5,6 +5,7 @@
 //! skills and protocol/v0 events without spawning a sidecar process.
 
 pub mod backend;
+pub mod browser;
 pub mod checkpoints;
 pub mod compaction;
 pub mod compatibility;
