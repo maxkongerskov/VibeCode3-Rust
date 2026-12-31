@@ -195,10 +195,17 @@ default-deny policy as VibeCode2:
   while inert. Browser and computer-use settings are the real, enforced exceptions:
   browser is validated and stored like the Swift sidecar (host allow-list, max 60,
   normalized), with the four `browser_*` tools catalogued and offered only while the
-  project's browsing switch is on — but no host webview driver exists in the harness, so
-  until the Tauri shell injects one every call fails closed with the explicit no-driver
-  error. Nothing fakes a navigation, snapshot or mutation result. `computerUse` is
-  accepted and enforced (see below).
+  project's browsing switch is on. The harness itself still ships no webview host — the
+  `BrowserDriver` seam fails every call closed with the explicit no-driver error until one
+  is injected — and the Tauri shell now injects one: `src-tauri/src/browser.rs`'s
+  `WryBrowserDriver`, the wry/WKWebView port of the sidecar's `SessionBrowserDriver` +
+  `WebBox` (hidden per-chat `WebviewWindow`, the Swift's exact snapshot/click/type JS, the
+  navigation allow-list gate on every wry navigation, per-mutation approval rows through
+  the session's interaction desk with `permissionRequestAlreadyEvaluated`, and the
+  generation/element-signature TOCTOU revalidation). Subresource fencing (WebKit content
+  rule lists) and navigation-failure events have no wry API and are documented as
+  unported in the module docs. Nothing fakes a navigation, snapshot or mutation result.
+  `computerUse` is accepted and enforced (see below).
 - **Computer use (cua_driver MCP server)**: the Swift sidecar wrapped the `cua_driver` stdio
   server in a re-exec'd policy proxy (`CuaProxy --cua-proxy`); the harness runs the same
   interception in-process on the pool's `tools/call` path (`cua.rs` + `mcp.rs`). Every
@@ -283,8 +290,10 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
    ~~edit cascade~~ done; ~~execute_code/project_diagnostics/git tools~~ done;
    ~~memory backend + memory/memory_search/memory_get tools + extractive dream~~ done
    (LLM consolidator remains).
-4. ~~Browser tools + browsing policy~~ done (the WKWebView host driver is the Tauri
-   shell's to inject; without it every browser call fails closed honestly);
+4. ~~Browser tools + browsing policy~~ done; ~~the WKWebView host driver~~ done — the
+   Tauri shell's `WryBrowserDriver` (`src-tauri/src/browser.rs`) is injected through the
+   `BrowserDriver` seam while the project's browsing switch is on (harness-side calls
+   still fail closed when no host is installed);
    ~~Computer-use policy (cua_driver MCP gate: per-app allow/deny, audit, packed skill,
    prompt flag)~~ done; subagents/task;
    ~~tool allowlist gating after `load_skill`~~ done.

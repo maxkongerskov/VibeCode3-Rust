@@ -4,6 +4,7 @@
 //! (`vibe-protocol`, `vibe-harness`, `vibe-workspace`, this app crate). No
 //! Electron main, no Swift sidecar, no NDJSON pipe.
 
+pub mod browser;
 pub mod engine;
 pub mod models;
 pub mod remote;
@@ -199,6 +200,7 @@ pub fn run() {
                 pool: Arc::new(Mutex::new(EnginePool::new(6))),
                 http,
                 remote,
+                browser_drivers: browser::DriverRegistry::default(),
             });
             // Scheduler shares the same managed state; it ticks until the app exits.
             {
@@ -213,6 +215,15 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
+                // Hidden browser-driver windows are destroyed by their own
+                // shutdown path — they must not be mistaken for the user
+                // closing the app's main window.
+                if window
+                    .label()
+                    .starts_with(browser::WINDOW_LABEL_PREFIX)
+                {
+                    return;
+                }
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     engine::close_all(&state);
                 }

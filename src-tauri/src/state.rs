@@ -5,6 +5,7 @@ use vibe_harness::HarnessSession;
 use vibe_protocol::BackendKind;
 use vibe_workspace::WorkspaceStore;
 
+use crate::browser::DriverRegistry;
 use crate::remote::RemoteHub;
 
 pub struct EnginePool {
@@ -37,4 +38,8 @@ pub struct AppState {
     pub pool: Arc<Mutex<EnginePool>>,
     pub http: reqwest::Client,
     pub remote: Arc<RemoteHub>,
+    /// The installed host browser drivers, one hidden webview window per
+    /// chat (Swift sidecar `syncBrowserDriver`). Owns the window
+    /// cleanup when browsing goes off or a session closes.
+    pub browser_drivers: DriverRegistry,
 }
