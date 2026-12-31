@@ -2275,6 +2275,7 @@ pub(crate) mod test_support {
         let runtime = ToolRuntime {
             jobs: Arc::new(BackgroundJobs::new()),
             hooks: Arc::new(crate::hooks::HookDispatcher::empty()),
+            mcp: None,
             workspace: workspace.to_path_buf(),
             project_root: workspace.to_path_buf(),
             main_checkout: None,
@@ -2429,6 +2430,7 @@ mod tests {
         let runtime = ToolRuntime {
             jobs: Arc::new(BackgroundJobs::new()),
             hooks: Arc::new(crate::hooks::HookDispatcher::empty()),
+            mcp: None,
             workspace: dir.path().to_path_buf(),
             project_root: dir.path().to_path_buf(),
             main_checkout: None,
