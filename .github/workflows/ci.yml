@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-gate:
+    name: Rust gate (macos-14)
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Scoped to this job only, not shared with other jobs.
+          shared-key: rust-gate
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Protocol drift check
+        run: npm run protocol:check
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # RUST_TEST_THREADS=2: known flaky tests under parallel load
+      # (mcp_tasks stdio tests, acp_bridge auth poll) pass in isolation,
+      # so limit test parallelism to reduce load-related flakes.
+      - name: Cargo test (workspace)
+        env:
+          RUST_TEST_THREADS: 2
+        run: cargo test --workspace
+
+      # Real-window smoke: opens a real WKWebView/Wry window, so it is
+      # experimental on CI runners — non-blocking until proven reliable.
+      - name: Smoke test — browser_webview (experimental)
+        continue-on-error: true
+        run: cargo test -p vibecode3 --test browser_webview
+
+      # Real-window smoke: drives a real AppHandle<Wry>, so it is
+      # experimental on CI runners — non-blocking until proven reliable.
+      - name: Smoke test — engine_shell (experimental)
+        continue-on-error: true
+        run: cargo test -p vibecode3 --test engine_shell
+
+  js-gate:
+    name: JS gate (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: JS tests (vitest)
+        run: npm run test:js
+
+      - name: Web build
+        run: npm run web:build
