@@ -17,6 +17,7 @@ use tauri_plugin_dialog::DialogExt;
 use vibe_harness::mcp_oauth::{
     McpOAuthConfig, McpOAuthCoordinator, McpAuthorizationStart, OAUTH_CALLBACK_TIMEOUT_SECS,
 };
+use vibe_harness::mcp_tasks::McpTaskRunner;
 use vibe_harness::permissions::lexical_normalize;
 use vibe_protocol::PermissionRule;
 use vibe_workspace::project::{
@@ -1531,20 +1532,26 @@ pub async fn handle_workspace(
                 Err(error) => Ok(json!({"ok": false, "error": error.to_string()})),
             }
         }
-        // mcp:task:start/cancel/list/clear stay stubs on purpose. The TS
-        // feature is real (src/main/mcp-tasks.ts: a task-capable MCP tool
-        // runner — stdio JSON-RPC child processes or streamable-HTTP
-        // servers, `tools/call` with `task: {ttl}`, `tasks/get` /
-        // `tasks/result` / `tasks/cancel` polling, MAX_TASKS=30 and
-        // `mcp:task:update` events). The Rust harness has no counterpart:
-        // vibe-harness's MCP support is a per-session client pool used
-        // inside turns, with no task registry, no long-running task
-        // polling and no task events. Porting it means building that
-        // runner as a new subsystem, not wiring an existing hook.
-        "mcp:task:start" => Ok(json!({"ok": false, "error": "MCP tasks are not yet available in the Rust harness port."})),
-        "mcp:task:cancel" => Ok(json!(false)),
-        "mcp:task:list" => Ok(json!([])),
-        "mcp:task:clear" => Ok(json!(true)),
+        // mcp:task:* — the TS src/main/mcp-tasks.ts surface, now real:
+        // a task-capable MCP tool runner (stdio JSON-RPC children and
+        // streamable-HTTP servers) with `tools/call` task:{ttl},
+        // `tasks/get`/`tasks/result`/`tasks/cancel` polling, the
+        // MAX_TASKS=30 registry and `mcp:task:update` events emitted
+        // by the runner's sink (wired in lib.rs to the renderer).
+        "mcp:task:start" => {
+            // TS: (server, tool, args) — validation and error wording
+            // live in the runner (parse_start_request), so the raw
+            // invoke args pass straight through.
+            let result =
+                McpTaskRunner::start(&state.mcp_tasks, arg(args, 0), arg(args, 1), arg(args, 2))
+                    .await;
+            Ok(serde_json::to_value(result).unwrap_or(Value::Null))
+        }
+        "mcp:task:cancel" => Ok(json!(state.mcp_tasks.cancel(arg_str(args, 0)))),
+        "mcp:task:list" => {
+            Ok(serde_json::to_value(state.mcp_tasks.list()).unwrap_or(Value::Null))
+        }
+        "mcp:task:clear" => Ok(json!(state.mcp_tasks.clear())),
         "remote:status" => Ok(remote::ipc_status(&state.remote)),
         "remote:configure" => Ok(remote::ipc_configure(&state.remote, args)),
         "remote:reply" => Ok(remote::ipc_reply(&state.remote, args).await),

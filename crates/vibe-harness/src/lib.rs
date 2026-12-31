@@ -27,6 +27,7 @@ pub mod journal;
 pub mod mailbox;
 pub mod mcp;
 pub mod mcp_oauth;
+pub mod mcp_tasks;
 pub mod memory;
 pub mod output_budget;
 pub mod permissions;
