@@ -31,6 +31,7 @@ use crate::compaction::{active_messages, compact_history, estimate_tokens, trigg
 use crate::conversation::{iso8601_from_reference, ChatImagePayload, ChatMessage, PortableHistory, Role};
 use crate::journal::{self, TurnJournal};
 use crate::interaction::{ApprovalPrompt, InteractionDesk};
+use crate::memory::{engine_memory_root, MemoryBackend};
 use crate::permissions::{authorize, PolicyDecision, PolicyInput, ToolPermissionKind};
 use crate::prompt::{assemble_system_prompt, PromptInput};
 use crate::skills::{self, DiscoveredSkill};
@@ -198,6 +199,8 @@ struct TurnSnapshot {
     rules: Vec<PermissionRule>,
     disabled_tools: HashSet<String>,
     memory_inject: bool,
+    memory_enabled: bool,
+    dream_enabled: bool,
     sandbox_on: bool,
     skills: Vec<DiscoveredSkill>,
     effort: Option<vibe_protocol::ThinkingEffort>,
@@ -912,6 +915,8 @@ impl HarnessSession {
             rules: state.rules.clone(),
             disabled_tools,
             memory_inject: state.prefs.memory.inject_project_memory,
+            memory_enabled: state.prefs.memory.enabled,
+            dream_enabled: state.prefs.memory.consolidate,
             sandbox_on,
             skills,
             effort: state.effort,
@@ -1160,16 +1165,38 @@ impl HarnessSession {
             mcp: mcp_pool,
         };
 
+        // Swift AgentLoop: the loop owns a MemoryBackend when memoryEnabled,
+        // rooted at convo.projectRoot (so worktrees of one project share an
+        // AppSupport identity), under the engine's memory home.
+        let memory_backend = if snapshot.memory_enabled {
+            Some(MemoryBackend::new(
+                &self.project_root,
+                Some(engine_memory_root(&self.store_dir)),
+            ))
+        } else {
+            None
+        };
+
         let result = self
             .run_loop(
                 &turn_id,
                 &cancel,
                 &snapshot,
                 &runtime,
+                memory_backend.as_ref(),
                 &mut messages,
                 journal.as_deref(),
             )
             .await;
+
+        // PC3: end-of-turn memory capture on every terminal path, best
+        // effort — a failure must never abort the turn (Swift
+        // `captureEndOfTurnMemory` only logs a warning). Dream is gated by
+        // the `consolidate` setting (extractive-only; the LLM consolidator
+        // is not ported).
+        if let Some(backend) = memory_backend.as_ref() {
+            let _ = backend.end_turn_capture(&self.id, &messages, snapshot.dream_enabled);
+        }
 
         // Clear active-turn state before any terminal event so a quick next
         // user.message can never race turn_active.
@@ -1262,10 +1289,23 @@ impl HarnessSession {
         cancel: &CancellationToken,
         snapshot: &TurnSnapshot,
         runtime: &ToolRuntime,
+        memory_backend: Option<&MemoryBackend>,
         messages: &mut Vec<ChatMessage>,
         journal: Option<&TurnJournal>,
     ) -> Result<TurnEnd, EngineError> {
         let model = model_descriptor(&snapshot.model);
+        // Swift AgentLoop: cachedMemory = recallBlock(lastUserQuery) plus
+        // the project memory file tail. The recall block exists only when
+        // memory is enabled; the file tail is the memory_inject block below.
+        let memory_recall = memory_backend.and_then(|backend| {
+            let query = messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::User)
+                .map(|message| message.content.clone())
+                .unwrap_or_default();
+            backend.recall_block(&query)
+        });
         let system_prompt = assemble_system_prompt(&PromptInput {
             workspace: &self.workspace,
             project_root: &self.project_root,
@@ -1278,6 +1318,7 @@ impl HarnessSession {
             host_prompt: None,
             profile: None,
             memory_inject: snapshot.memory_inject,
+            memory_recall: memory_recall.as_deref(),
         });
         let all_schemas = tool_schemas();
         let schemas: Vec<_> = if snapshot.model.supports_tools == Some(false) {
@@ -1858,12 +1899,13 @@ fn apply_settings_patch(
         prefs.mcp = servers.clone();
     }
     if let Some(memory) = patch.memory.as_ref() {
-        if memory.enabled || memory.consolidate {
-            return Err(
-                "Memory indexing and consolidation are not yet available in the Rust harness port."
-                    .into(),
-            );
-        }
+        // Ported memory backend (AgentCore MemoryBackend + memory tools):
+        // `enabled` turns on hybrid recall injection and end-of-turn
+        // session-log capture; `injectProjectMemory` keeps controlling the
+        // project MEMORY.md prompt block; `consolidate` maps to Swift's
+        // `dreamEnabled` and runs the extractive dream only — the LLM
+        // consolidator (`dreamLLMEnabled` / `MemoryConsolidating`) is not
+        // ported.
         prefs.memory = memory.clone();
     }
     if let Some(browser) = patch.browser.as_ref() {
@@ -1968,6 +2010,35 @@ mod tests {
             .unwrap();
         apply_settings_patch(&mut prefs, &clear, Path::new("/tmp"), Path::new("/tmp")).unwrap();
         assert!(prefs.mcp.is_empty());
+    }
+
+    #[test]
+    fn settings_patch_accepts_memory_and_preserves_disabled_default() {
+        // VibeCode2 desk parity: memory stays off until the user asks
+        // (EnginePreferences defaults), and injectProjectMemory stays on.
+        let defaults = EnginePrefs::defaults();
+        assert!(!defaults.memory.enabled);
+        assert!(defaults.memory.inject_project_memory);
+        assert!(!defaults.memory.consolidate);
+
+        // The patch path that used to reject memory.enabled now stores it.
+        let patch: EngineSettings = serde_json::from_value(serde_json::json!({
+            "memory": {"enabled": true, "injectProjectMemory": false, "consolidate": true}
+        }))
+        .unwrap();
+        let mut prefs = EnginePrefs::defaults();
+        apply_settings_patch(&mut prefs, &patch, Path::new("/tmp"), Path::new("/tmp")).unwrap();
+        assert!(prefs.memory.enabled);
+        assert!(!prefs.memory.inject_project_memory);
+        assert!(prefs.memory.consolidate);
+
+        // Turning it back off is equally accepted.
+        let off: EngineSettings = serde_json::from_value(serde_json::json!({
+            "memory": {"enabled": false, "injectProjectMemory": true, "consolidate": false}
+        }))
+        .unwrap();
+        apply_settings_patch(&mut prefs, &off, Path::new("/tmp"), Path::new("/tmp")).unwrap();
+        assert!(!prefs.memory.enabled);
     }
 
     #[test]

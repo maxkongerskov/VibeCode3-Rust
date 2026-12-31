@@ -238,6 +238,11 @@ pub fn assemble_system_prompt(input: &PromptInput<'_>) -> String {
     if let Some(index) = skills::index_block(input.skills, input.model.context_length.map(|n| n <= 16_384).unwrap_or(false)) {
         blocks.push(index);
     }
+    // Hybrid recall block first, then the project memory files — Swift's
+    // AgentLoop cachedMemory order (recallBlock, then file inject).
+    if let Some(recall) = input.memory_recall.filter(|text| !text.trim().is_empty()) {
+        blocks.push(recall.to_string());
+    }
     if input.memory_inject {
         if let Some(memory) = project_memory(input.project_root) {
             blocks.push(memory);
@@ -291,6 +296,9 @@ pub struct PromptInput<'a> {
     pub host_prompt: Option<&'a str>,
     pub profile: Option<ModelProfile>,
     pub memory_inject: bool,
+    /// Hybrid-recall block from the memory backend (AgentLoop
+    /// `recallBlock(query:)`), injected when memory is enabled.
+    pub memory_recall: Option<&'a str>,
 }
 
 #[cfg(test)]
