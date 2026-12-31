@@ -1922,6 +1922,18 @@ fn canonical_loose(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
 }
 
+/// Seatbelt executable path. Defaults to `/usr/bin/sandbox-exec`; the
+/// `VIBECODE_SANDBOX_EXEC` override mirrors VibeCode2's sandbox runtime
+/// option (`SandboxRuntimeOptions.executable` — "optional override for
+/// tests") so the fail-closed branch can be integration-tested without
+/// removing the real binary. A missing path still fails closed: the
+/// override only relocates the lookup, it can never disable the fence.
+fn sandbox_exec_path() -> PathBuf {
+    std::env::var_os("VIBECODE_SANDBOX_EXEC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/sandbox-exec"))
+}
+
 fn seatbelt_profile(runtime: &ToolRuntime) -> String {
     let workspace = canonical_loose(&runtime.workspace);
     let store_dir = canonical_loose(&runtime.store_dir);
@@ -1985,10 +1997,12 @@ async fn tool_run_shell(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
     let mut profile_path: Option<PathBuf> = None;
     let mut command = if use_seatbelt {
         if cfg!(target_os = "macos") {
-            if !Path::new("/usr/bin/sandbox-exec").exists() {
-                return ToolOutcome::error(
-                    "run_shell: VibeCode3 requires /usr/bin/sandbox-exec to sandbox commands; refusing to run unsandboxed.",
-                );
+            let sandbox_exec = sandbox_exec_path();
+            if !sandbox_exec.exists() {
+                return ToolOutcome::error(format!(
+                    "run_shell: VibeCode3 requires {} to sandbox commands; refusing to run unsandboxed.",
+                    sandbox_exec.display()
+                ));
             }
             let dir = runtime.store_dir.join("engine").join("sandbox");
             if let Err(error) = fs::create_dir_all(&dir) {
@@ -1998,7 +2012,7 @@ async fn tool_run_shell(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
             if let Err(error) = fs::write(&path, seatbelt_profile(runtime)) {
                 return ToolOutcome::error(format!("run_shell: could not write sandbox profile: {error}"));
             }
-            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            let mut cmd = Command::new(&sandbox_exec);
             cmd.arg("-f").arg(&path).arg("/bin/zsh").arg("-c").arg(command_text);
             profile_path = Some(path);
             cmd
