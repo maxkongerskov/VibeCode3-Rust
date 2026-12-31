@@ -43,6 +43,7 @@ pub mod thinking;
 pub mod tools;
 pub mod webfetch;
 pub mod websearch;
+pub mod xcode;
 
 pub use engine::{
     EngineError, EngineExitInfo, EventSink, HarnessSession, NoopEventSink, SessionOptions

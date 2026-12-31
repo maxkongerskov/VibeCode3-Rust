@@ -223,6 +223,11 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
         ("delete_file", "Delete a file or directory. Directory deletion is recursive.", P::Mutates),
         ("move_file", "Move or rename a file or directory. Creates parent directories; refuses to overwrite unless overwrite=true.", P::Mutates),
         ("create_directory", "Create a directory, including missing parents. No-op if it already exists.", P::Mutates),
+        // AgentCore XcodeBuildTool / XcodeProjectEditorTool (Swift
+        // permissions .executes / .mutates; offered like VibeCode2 does
+        // with the Xcode MCP bridge off). macOS-only — see xcode.rs.
+        ("xcode_build", "Run Xcode build/test commands and return summarised output. Actions:\n  • build         — `xcodebuild build` with auto-located workspace/project.\n  • test          — `xcodebuild test` with optional -only-testing filter.\n  • clean         — `xcodebuild clean`.\n  • list_schemes  — `xcodebuild -list -json`.\n  • get_log       — raw output of the most recent build/test.\n  • swift_check   — `xcrun swiftc -typecheck` against a single .swift file.", P::Executes),
+        ("xcode_project_editor", "Edit an Xcode project (`.xcodeproj/project.pbxproj`). Actions:\n  • add_file        — register an existing file with the project so `xcodebuild` compiles it. Auto-locates the .xcodeproj, generates UUIDs, inserts PBXFileReference + PBXBuildFile + a PBXGroup child entry, and appends to the first PBXSourcesBuildPhase when the file is compilable.\n  • find_xcodeproj  — locate the .xcodeproj under the given path (or the project root). Read-only.", P::Mutates),
         ("load_skill", "Load a reusable skill (SKILL.md) by name into this turn. Use when a listed skill matches the task.", P::ReadOnly),
         ("ask_user", "Pause and ask the user a clarifying question before proceeding. Use only when genuinely blocked.", P::ReadOnly),
         ("memory", "Persist project memory across sessions: log_decision (DECISIONS.md), write_handoff (SESSION_HANDOFF.md), read, and remember (workspace memory index).", P::Mutates),
@@ -343,6 +348,10 @@ pub fn tool_category(name: &str) -> &'static str {
         "run_shell" | "execute_code" => "shell",
         "git_status" | "git_diff" | "git_commit" | "create_pull_request" => "git",
         "project_diagnostics" => "debug",
+        // AgentCore ToolCategory: XcodeBuildTool `.build`,
+        // XcodeProjectEditorTool `.filesystem`.
+        "xcode_build" => "build",
+        "xcode_project_editor" => "filesystem",
         "browser_navigate" | "browser_snapshot" | "browser_click" | "browser_type" => "web",
         "memory" | "memory_search" | "memory_get" => "memory",
         "create_plan" | "update_todo" | "revise_plan" => "planning",
@@ -515,6 +524,41 @@ pub fn all_registered_schemas() -> Vec<ToolSchema> {
             parameters: object(json!({
                 "path": string_prop("Path to create.")
             }), &["path"]),
+        },
+        // AgentCore XcodeBuildTool schema, verbatim (Swift marks it .core;
+        // VibeCode2 offers it whenever the Xcode MCP bridge is off).
+        ToolSchema {
+            name: "xcode_build".into(),
+            description: "Run Xcode build/test commands and return summarised output. Actions:\n  • build         — `xcodebuild build` with auto-located workspace/project.\n  • test          — `xcodebuild test` with optional -only-testing filter.\n  • clean         — `xcodebuild clean`.\n  • list_schemes  — `xcodebuild -list -json`.\n  • get_log       — raw output of the most recent build/test.\n  • swift_check   — `xcrun swiftc -typecheck` against a single .swift file.".into(),
+            parameters: object(json!({
+                "action": {
+                    "type": "string",
+                    "description": "One of: build, test, clean, list_schemes, get_log, swift_check.",
+                    "enum": ["build", "test", "clean", "list_schemes", "get_log", "swift_check"]
+                },
+                "scheme": string_prop("build/test/clean: xcodebuild -scheme value."),
+                "configuration": string_prop("build: -configuration value (Debug/Release)."),
+                "filter": string_prop("test: -only-testing filter, e.g. TargetTests/MyTests/testFoo."),
+                "project_path": string_prop("Directory containing the .xcodeproj or .xcworkspace. Default project root."),
+                "file": string_prop("swift_check: path to the .swift file to typecheck."),
+                "tail_lines": int_prop("get_log: return only the last N lines.")
+            }), &["action"]),
+        },
+        // AgentCore XcodeProjectEditorTool schema, verbatim (Swift line
+        // continuations unescaped).
+        ToolSchema {
+            name: "xcode_project_editor".into(),
+            description: "Edit an Xcode project (`.xcodeproj/project.pbxproj`). Actions:\n  • add_file        — register an existing file with the project so `xcodebuild` compiles it. Auto-locates the .xcodeproj, generates UUIDs, inserts PBXFileReference + PBXBuildFile + a PBXGroup child entry, and appends to the first PBXSourcesBuildPhase when the file is compilable.\n  • find_xcodeproj  — locate the .xcodeproj under the given path (or the project root). Read-only.".into(),
+            parameters: object(json!({
+                "action": {
+                    "type": "string",
+                    "description": "One of: add_file, find_xcodeproj.",
+                    "enum": ["add_file", "find_xcodeproj"]
+                },
+                "file_path": string_prop("add_file: path to the file to add. Must already exist."),
+                "project_path": string_prop("Directory containing the .xcodeproj. Default project root."),
+                "target_name": string_prop("add_file: target hint surfaced in the result. Not enforced — we add to the first Sources build phase.")
+            }), &["action"]),
         },
         ToolSchema {
             name: "load_skill".into(),
@@ -894,7 +938,7 @@ fn read_allowed(runtime: &ToolRuntime, canonical: &Path) -> bool {
     canonical.starts_with(&workspace) || canonical.starts_with(&project)
 }
 
-fn confined_write(runtime: &ToolRuntime, raw: &str, resolved: &Path) -> Result<(), String> {
+pub(crate) fn confined_write(runtime: &ToolRuntime, raw: &str, resolved: &Path) -> Result<(), String> {
     if path_confined(&runtime.workspace, raw, runtime.full_access()) {
         return Ok(());
     }
@@ -2824,6 +2868,12 @@ pub async fn execute_tool(
         "delete_file" => tool_delete_file(runtime, &args, cancel).await,
         "move_file" => tool_move_file(runtime, &args, cancel).await,
         "create_directory" => tool_create_directory(runtime, &args, cancel).await,
+        // AgentCore Xcode tools (XcodeBuildTool / XcodeProjectEditorTool):
+        // macOS-only; explicit errors off-Mac and without a toolkit.
+        "xcode_build" => crate::xcode::tool_xcode_build(runtime, &args, cancel).await,
+        "xcode_project_editor" => {
+            crate::xcode::tool_xcode_project_editor(runtime, &args, cancel).await
+        }
         "load_skill" => tool_load_skill(runtime, &args),
         "ask_user" => tool_ask_user(runtime, &args, cancel).await,
         "memory" => crate::memory::tool_memory(runtime, &args),
