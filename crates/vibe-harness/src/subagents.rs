@@ -655,54 +655,79 @@ async fn dispatch_child_tool(
         serde_json::json!({})
     };
     let inputs = &runtime.subagent;
-    let policy = authorize(&PolicyInput {
-        tool: &invocation.name,
-        permission,
-        args: &args,
-        mode: runtime.permission,
-        sandbox_on: runtime.sandbox_on,
-        workspace: &runtime.workspace,
-        rules: &inputs.rules,
-        disabled_tools: &inputs.disabled_tools,
-    });
-    match policy {
-        PolicyDecision::Allow => {}
-        PolicyDecision::Deny(reason) => {
-            return ToolOutcome::error(format!("Permission denied: {reason}"));
-        }
-        PolicyDecision::Ask { reason, command } => {
-            let decision = runtime
-                .interaction
-                .wait_approval(
-                    runtime.sink.as_ref(),
-                    cancel,
-                    ApprovalPrompt {
-                        tool_name: &invocation.name,
-                        reason: &reason,
-                        command,
-                        detail: &format!("VibeCode3 — confirm {}", invocation.name),
-                        project_root: &runtime.project_root,
-                        worktree_root: if runtime.workspace != runtime.project_root {
-                            Some(runtime.workspace.as_path())
-                        } else {
-                            None
+    let authorize_child = |args: &serde_json::Value| {
+        authorize(&PolicyInput {
+            tool: &invocation.name,
+            permission,
+            args,
+            mode: runtime.permission,
+            sandbox_on: runtime.sandbox_on,
+            workspace: &runtime.workspace,
+            rules: &inputs.rules,
+            disabled_tools: &inputs.disabled_tools,
+        })
+    };
+    // Authorization pass 1 — the model's original input (Swift
+    // `ToolRegistry.authorizedInput` runs `checkPermission` before hooks).
+    // `Some(reason)` = the call must not run.
+    let settle_ask = |policy: PolicyDecision| async move {
+        match policy {
+            PolicyDecision::Allow => None,
+            PolicyDecision::Deny(reason) => {
+                Some(format!("Permission denied: {reason}"))
+            }
+            PolicyDecision::Ask { reason, command } => {
+                let decision = runtime
+                    .interaction
+                    .wait_approval(
+                        runtime.sink.as_ref(),
+                        cancel,
+                        ApprovalPrompt {
+                            tool_name: &invocation.name,
+                            reason: &reason,
+                            command,
+                            detail: &format!("VibeCode3 — confirm {}", invocation.name),
+                            project_root: &runtime.project_root,
+                            worktree_root: if runtime.workspace != runtime.project_root {
+                                Some(runtime.workspace.as_path())
+                            } else {
+                                None
+                            },
+                            permission_request_already_evaluated: false,
                         },
-                        permission_request_already_evaluated: false,
-                    },
-                )
-                .await;
-            match decision {
-                ApprovalDecision::Once | ApprovalDecision::Always => {}
-                ApprovalDecision::Never | ApprovalDecision::Deny => {
-                    return ToolOutcome::error(format!(
+                    )
+                    .await;
+                match decision {
+                    ApprovalDecision::Once | ApprovalDecision::Always => None,
+                    ApprovalDecision::Never | ApprovalDecision::Deny => Some(format!(
                         "Permission denied: User denied '{}': {reason}",
                         invocation.name
-                    ));
+                    )),
                 }
             }
         }
+    };
+    if let Some(denied) = settle_ask(authorize_child(&args)).await {
+        return ToolOutcome::error(denied);
     }
-    execute_tool(&invocation.name, &invocation.arguments, runtime, cancel).await
+    // PreToolUse hook gate + re-authorization on the rewritten input —
+    // same contract as the parent engine seam (T3): a changed input re-runs
+    // the permission check so a hook rewrite can never ride the original
+    // call's authorization, and the effective arguments are what execute.
+    let rewritten = match crate::tools::pre_tool_use_gate(runtime, &invocation.name, &args).await {
+        Err(reason) => return ToolOutcome::error(reason),
+        Ok(rewritten) => rewritten,
+    };
+    let effective_arguments = match rewritten {
+        Some(value) if value != args => {
+            if let Some(denied) = settle_ask(authorize_child(&value)).await {
+                return ToolOutcome::error(denied);
+            }
+            value.to_string()
+        }
+        _ => invocation.arguments.clone(),
+    };
+    execute_tool(&invocation.name, &effective_arguments, runtime, cancel).await
 }
 
 /// Run the bounded child agent loop (Swift `SubAgentRunner.run` core):

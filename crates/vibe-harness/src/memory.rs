@@ -1445,7 +1445,7 @@ pub fn tool_memory(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
     match action.as_str() {
         "log_decision" => memory_log_decision(runtime, args, &base),
         "write_handoff" => memory_write_handoff(runtime, args, &base),
-        "read" => memory_read(args, &base),
+        "read" => memory_read(runtime, args, &base),
         "remember" => memory_remember(runtime, args, &base),
         other => ToolOutcome::error(format!(
             "Unknown action '{other}'. Use log_decision, write_handoff, read, or remember."
@@ -1554,9 +1554,22 @@ fn memory_write_handoff(runtime: &ToolRuntime, args: &Value, base: &Path) -> Too
     }
 }
 
-fn memory_read(args: &Value, base: &Path) -> ToolOutcome {
+fn memory_read(runtime: &ToolRuntime, args: &Value, base: &Path) -> ToolOutcome {
     let url = match arg_opt_str(args, "path").filter(|p| !p.is_empty()) {
-        Some(path) => resolve_path(path, base),
+        Some(path) => {
+            let resolved = resolve_path(path, base);
+            // T8: explicit paths get the same read confinement as
+            // `read_file` — without this, `memory action=read
+            // path=~/.ssh/id_ed25519` read any file on disk while the
+            // write actions were already confined.
+            let canonical = crate::tools::canonical_for_read(&resolved);
+            if !crate::tools::read_allowed(runtime, &canonical) {
+                return ToolOutcome::error(format!(
+                    "Error reading {path}: path is outside the workspace."
+                ));
+            }
+            resolved
+        }
         None => {
             let which = arg_opt_str(args, "file")
                 .unwrap_or("decisions")
@@ -1662,6 +1675,7 @@ mod tests {
     use crate::conversation::{ChatMessage, Role};
     use crate::tools::test_support::harness;
     use serde_json::json;
+    use vibe_protocol::ExecutionMode;
 
     /// Mirrors Swift's test fixture: explicit storage dirs, ephemeral=false.
     fn make_backend(_label: &str) -> (MemoryBackend, tempfile::TempDir) {
@@ -2479,6 +2493,64 @@ mod tests {
         assert!(outcome.is_error);
         assert_eq!(outcome.content, "Error: `text` is required for remember.");
         assert!(outcome.extras.is_empty());
+    }
+
+    // ── T8: `memory action=read` confines explicit paths like `read_file` ──
+
+    #[test]
+    fn memory_read_confines_explicit_paths_outside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("DECISIONS.md"), "inside\n").unwrap();
+        // A secret outside the workspace (and outside the project root):
+        // `~/.ssh`-style targets must not be readable through the memory tool.
+        let secret_root = tempfile::tempdir().unwrap();
+        let secret = secret_root.path().join("id_ed25519");
+        std::fs::write(&secret, "PRIVATE KEY MATERIAL\n").unwrap();
+
+        let mut env = harness(workspace.path());
+        env.runtime.permission = ExecutionMode::Approve;
+
+        // Inside the workspace: explicit reads still work.
+        let inside = tool_memory(
+            &env.runtime,
+            &json!({"action": "read", "path": "DECISIONS.md"}),
+        );
+        assert!(!inside.is_error, "{}", inside.content);
+        assert!(inside.content.contains("inside"));
+
+        // Outside the workspace: absolute path, traversal payload, and
+        // the `~` expansion are all refused — same contract as `read_file`.
+        for path in [
+            secret.to_string_lossy().to_string(),
+            format!("{}/../pwned", workspace.path().display()),
+            "~/".to_string() + ".ssh/id_ed25519",
+        ] {
+            let denied = tool_memory(&env.runtime, &json!({"action": "read", "path": path}));
+            assert!(denied.is_error, "read of {path} must be confined");
+            assert!(
+                denied.content.contains("path is outside the workspace"),
+                "unexpected denial copy for {path}: {}",
+                denied.content
+            );
+            assert!(
+                !denied.content.contains("PRIVATE KEY MATERIAL"),
+                "the secret must never appear in the result"
+            );
+        }
+
+        // The default branch (`file=` names) is unaffected in non-full mode.
+        let decisions = tool_memory(&env.runtime, &json!({"action": "read"}));
+        assert!(!decisions.is_error, "{}", decisions.content);
+        assert!(decisions.content.contains("inside"));
+
+        // Full access keeps the read_file contract: reads are unconfined.
+        env.runtime.permission = ExecutionMode::Full;
+        let allowed = tool_memory(
+            &env.runtime,
+            &json!({"action": "read", "path": secret.to_string_lossy().to_string()}),
+        );
+        assert!(!allowed.is_error, "{}", allowed.content);
+        assert!(allowed.content.contains("PRIVATE KEY MATERIAL"));
     }
 
     #[test]

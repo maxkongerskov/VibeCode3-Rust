@@ -77,7 +77,15 @@
 //!     image/script/fetch another host) has no wry API. wry's
 //!     `on_navigation` still decides every *navigation* (main frame and
 //!     iframes), so documents stay on the allow-list, but subresource
-//!     loads are not fenced.
+//!     loads are not fenced: a loaded page's own `fetch`/XHR/WebSocket
+//!     can reach any host — including local/private addresses that the
+//!     navigation gate would refuse — with no visit row. Known gap
+//!     tracked as audit T5; the harness-side `browser.rs` module doc and
+//!     the `browser_navigate` tool schema state it so neither the user
+//!     nor the model is misled about what the allow-list confines. The
+//!     eventual fix is `WebviewWindow::with_webview` at creation to
+//!     compile and install the same content-rule JSON via
+//!     `WKContentRuleListStore` (macOS).
 //!   • **No navigation-failure events.** wry does not surface
 //!     `didFail`/`didFailProvisionalNavigation`, so a load that errors
 //!     (DNS, TLS) surfaces as `BrowserError::Timeout` after 20 seconds

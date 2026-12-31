@@ -256,7 +256,7 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
         // AgentCore BrowserUseTools: `.network` permission, "web" category.
         // Offered only in a project whose browsing switch is on (the
         // engine gates the schema offer; the tools enforce the policy).
-        ("browser_navigate", "Open a URL in VibeCode's isolated this-Mac browser (WKWebView, not your desktop Chrome/Safari, not cloud, not phone/LAN remote). Requires the Browser use opt-in. Fails closed on local/private URLs.", P::Network),
+        ("browser_navigate", "Open a URL in VibeCode's isolated this-Mac browser (WKWebView, not your desktop Chrome/Safari, not cloud, not phone/LAN remote). Requires the Browser use opt-in. Fails closed on local/private URLs. The host allow-list gates navigations, not in-page network requests: a loaded page's own fetch/XHR/WebSocket to other hosts is not fenced in this port.", P::Network),
         ("browser_snapshot", "Read the isolated this-Mac browser: title, URL, visible text, and a short list of clickable elements (CSS selectors). Not a desktop screenshot. Not cloud. Use after browser_navigate.", P::Network),
         ("browser_click", "Click a CSS selector in the isolated this-Mac browser. Not desktop click. Not cloud. Requires Browser use opt-in and a prior browser_navigate.", P::Network),
         ("browser_type", "Type into a CSS selector in the isolated this-Mac browser. Not desktop type. Not cloud. Requires Browser use opt-in and a prior browser_navigate.", P::Network),
@@ -750,12 +750,15 @@ pub fn all_registered_schemas() -> Vec<ToolSchema> {
                 "turn_id": string_prop("Optional checkpoint turn UUID. Defaults to the latest unrestored turn.")
             }), &[]),
         },
-        // AgentCore BrowserUseTools schemas, verbatim. Offered only while
-        // the project's browsing switch is on (engine filters the offer;
-        // the tools fail closed without a host driver anyway).
+        // AgentCore BrowserUseTools schemas, verbatim except the
+        // navigate description, which states the port's known gap (T5):
+        // the allow-list gates navigations, not subresource requests.
+        // Offered only while the project's browsing switch is on (engine
+        // filters the offer; the tools fail closed without a host driver
+        // anyway).
         ToolSchema {
             name: "browser_navigate".into(),
-            description: "Open a URL in VibeCode's isolated this-Mac browser (WKWebView, not your desktop Chrome/Safari, not cloud, not phone/LAN remote). Requires the Browser use opt-in. Fails closed on local/private URLs.".into(),
+            description: "Open a URL in VibeCode's isolated this-Mac browser (WKWebView, not your desktop Chrome/Safari, not cloud, not phone/LAN remote). Requires the Browser use opt-in. Fails closed on local/private URLs. The host allow-list gates navigations, not in-page network requests: a loaded page's own fetch/XHR/WebSocket to other hosts is not fenced in this port.".into(),
             parameters: object(json!({
                 "url": string_prop("Absolute http:// or https:// URL.")
             }), &["url"]),
@@ -929,7 +932,10 @@ pub(crate) fn arg_string_array(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn read_allowed(runtime: &ToolRuntime, canonical: &Path) -> bool {
+/// Read confinement shared by `read_file` and the memory tool's `read`
+/// action: non-full-access sessions may only read inside the workspace or
+/// the project root.
+pub(crate) fn read_allowed(runtime: &ToolRuntime, canonical: &Path) -> bool {
     if runtime.full_access() {
         return true;
     }
@@ -948,7 +954,7 @@ pub(crate) fn confined_write(runtime: &ToolRuntime, raw: &str, resolved: &Path) 
     ))
 }
 
-fn canonical_for_read(path: &Path) -> PathBuf {
+pub(crate) fn canonical_for_read(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
 }
 
@@ -2801,6 +2807,49 @@ fn status_summary(report: &crate::checkpoints::RestoreReport) -> String {
 
 // ─────────────────────────────── dispatcher ──────────────────────────────
 
+/// PreToolUse hook gate (Swift `ToolRegistry.authorizedInput`): dispatch the
+/// PreToolUse hooks for `name` against the parsed `args` and return the
+/// effective input.
+///
+/// * `Err(reason)` — a hook denied the call or asked for approval; both
+///   fail closed (the caller turns the reason into an error outcome).
+/// * `Ok(None)` — no (parseable) `updatedInput` rewrite; the model's
+///   original arguments stand.
+/// * `Ok(Some(args))` — the hook rewrote the arguments.
+///
+/// Callers must run this **before** the permission check executes the tool
+/// and re-run `authorize` on the rewritten input when it differs (Swift
+/// re-runs `checkPermission`: "Grants apply to the reviewed input"), so the
+/// rewritten call goes through the full authorization path — including
+/// workspace confinement, plan-mode gating and the dangerous-command
+/// approval rows — instead of riding the original call's grant.
+pub(crate) async fn pre_tool_use_gate(
+    runtime: &ToolRuntime,
+    name: &str,
+    args: &Value,
+) -> Result<Option<Value>, String> {
+    let pre = runtime
+        .hooks
+        .dispatch(crate::hooks::HookEvent::PreToolUse, Some(name), args)
+        .await;
+    if let Some(reason) = pre.blocking_reason() {
+        return Err(reason.to_string());
+    }
+    match pre
+        .updated_input_json
+        .as_deref()
+        .filter(|json| !json.trim().is_empty())
+    {
+        Some(updated) => match serde_json::from_str::<Value>(updated) {
+            Ok(Value::Object(map)) => Ok(Some(Value::Object(map))),
+            // An unparseable rewrite is dropped, not fatal (port parity:
+            // the original dispatch site behaved the same way).
+            _ => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
 pub async fn execute_tool(
     name: &str,
     arguments: &str,
@@ -2825,7 +2874,7 @@ pub async fn execute_tool(
         }
     }
 
-    let mut args: Value = if arguments.trim().is_empty() {
+    let args: Value = if arguments.trim().is_empty() {
         json!({})
     } else {
         match serde_json::from_str(arguments) {
@@ -2843,24 +2892,13 @@ pub async fn execute_tool(
         ));
     }
 
-    // PreToolUse hook gate (AgentCore HookDispatcher parity). Deny and ask
-    // both fail closed here; `updatedInput` rewrites the tool arguments.
-    let pre = runtime
-        .hooks
-        .dispatch(crate::hooks::HookEvent::PreToolUse, Some(name), &args)
-        .await;
-    if let Some(reason) = pre.blocking_reason() {
-        return ToolOutcome::error(reason.to_string());
-    }
-    if let Some(updated) = pre
-        .updated_input_json
-        .as_deref()
-        .filter(|json| !json.trim().is_empty())
-    {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(updated) {
-            args = Value::Object(map);
-        }
-    }
+    // The PreToolUse hook gate does NOT run here: it moved to the two
+    // authorization seams (`Engine::execute_authorized_call` and
+    // `subagents::dispatch_child_tool`) so the permission check, approval
+    // flow, grants and transcript evidence all see the hook-rewritten
+    // arguments (Swift `ToolRegistry.authorizedInput` runs the hooks and
+    // re-runs `checkPermission` on a changed input *inside* the same
+    // authorize step — see `pre_tool_use_gate`).
 
     // Pre-edit LSP capture (sidecar DeskTools.swift wraps every tool
     // with `DiagnosticLSP.capture` before the body runs): snapshot the

@@ -114,23 +114,42 @@ impl CheckpointStore {
         &self.directory
     }
 
-    fn file_for(&self, turn_id: &str) -> PathBuf {
-        self.directory.join(format!("{turn_id}.json"))
+    /// True when `turn_id` is a safe single path component: non-empty,
+    /// limited to `[A-Za-z0-9-]`, and no `..` — so it can never traverse
+    /// out of the store directory when embedded in a file name. The
+    /// engine generates UUID turn ids; anything arriving from a host seam
+    /// (`checkpoint.restore` passes the renderer's `turnId` verbatim) must
+    /// be re-validated here rather than trusted (T6).
+    fn safe_turn_id(turn_id: &str) -> bool {
+        !turn_id.is_empty()
+            && !turn_id.contains("..")
+            && turn_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }
+
+    fn file_for(&self, turn_id: &str) -> Option<PathBuf> {
+        if !Self::safe_turn_id(turn_id) {
+            return None;
+        }
+        Some(self.directory.join(format!("{turn_id}.json")))
     }
 
     fn load(&self, turn_id: &str) -> Option<StoredCheckpoint> {
-        let text = fs::read_to_string(self.file_for(turn_id)).ok()?;
+        let text = fs::read_to_string(self.file_for(turn_id)?).ok()?;
         serde_json::from_str(&text).ok()
     }
 
     fn save(&self, checkpoint: &StoredCheckpoint) -> bool {
+        let Some(file) = self.file_for(&checkpoint.id) else {
+            return false;
+        };
         if fs::create_dir_all(&self.directory).is_err() {
             return false;
         }
         let Ok(text) = serde_json::to_string_pretty(checkpoint) else {
             return false;
         };
-        let file = self.file_for(&checkpoint.id);
         let tmp = file.with_extension("json.tmp");
         if fs::write(&tmp, format!("{text}\n")).is_err() {
             return false;
@@ -206,6 +225,11 @@ impl CheckpointStore {
     pub fn restore(&self, turn_id: Option<&str>, rewind: bool) -> Result<RestoreReport, String> {
         let checkpoint_id = match turn_id {
             Some(id) => {
+                // T6: a hostile `turnId` must never reach a file path —
+                // refuse path-shaped ids before the store resolves them.
+                if !Self::safe_turn_id(id) {
+                    return Err(format!("Invalid checkpoint turn id '{id}'."));
+                }
                 if self.load(id).is_none() {
                     return Err(format!("No checkpoint found for turn {id}."));
                 }
@@ -327,7 +351,9 @@ impl CheckpointStore {
 
     /// True when the checkpoint exists (used by tests / diagnostics).
     pub fn exists(&self, turn_id: &str) -> bool {
-        self.file_for(turn_id).exists()
+        self.file_for(turn_id)
+            .as_deref()
+            .is_some_and(Path::exists)
     }
 }
 
@@ -381,5 +407,78 @@ mod tests {
         assert!(!created.exists());
         assert!(report.deleted_paths.iter().any(|path| path.ends_with("new.txt")));
         assert!(checkpoints.list()[0].restored);
+    }
+
+    // ── T6: unvalidated `turnId` at the host seam must not reach a path ──
+
+    #[test]
+    fn traversal_turn_ids_are_refused_before_any_path_use() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let checkpoints = CheckpointStore::new(&store, &project);
+
+        // A traversal payload pointing at a real StoredCheckpoint-shaped
+        // file outside the store (the crafted-checkpoint attack). The
+        // store's directory sits three levels under `<store>`, so
+        // `../../../outside.json` resolves out of it.
+        fs::create_dir_all(&store).unwrap();
+        let outside = store.join("outside.json");
+        let crafted = StoredCheckpoint {
+            id: "../../../outside".to_string(),
+            created_at: now_iso(),
+            restored: false,
+            files: vec![StoredFile {
+                path: project.join("pwned.txt").to_string_lossy().to_string(),
+                existed: true,
+                is_directory: false,
+                skipped: false,
+                before: "pwned\n".to_string(),
+            }],
+            conversation_before: None,
+        };
+        fs::write(&outside, serde_json::to_string(&crafted).unwrap()).unwrap();
+        // Sanity: the traversal id would resolve to this file without the
+        // guard.
+        let naive = checkpoints
+            .directory()
+            .join("../../../outside.json");
+        assert!(
+            naive.exists(),
+            "test setup: the traversal payload must naively resolve to the crafted file"
+        );
+
+        // The store refuses to load, list, restore, save or even answer
+        // `exists` for a path-shaped id.
+        assert!(!checkpoints.exists("../../../outside"));
+        let error = checkpoints
+            .restore(Some("../../../outside"), false)
+            .unwrap_err();
+        assert_eq!(error, "Invalid checkpoint turn id '../../../outside'.");
+        // Nothing was applied: the target file was never touched.
+        assert!(!project.join("pwned.txt").exists());
+        // A crafted checkpoint whose own `id` field is a traversal payload
+        // cannot be persisted either (save refuses the unsafe id).
+        assert!(!checkpoints.save(&crafted));
+
+        // Empty and separator-bearing ids are refused too.
+        for bad in ["", "..", "a/b", "a\\b", "t.x", "t n"] {
+            assert!(
+                checkpoints.restore(Some(bad), false).is_err(),
+                "id {bad:?} must be refused"
+            );
+            assert!(!checkpoints.exists(bad), "id {bad:?} must not resolve");
+        }
+
+        // Safe ids (UUIDs and the test-style `turn-1`) still work.
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        assert!(checkpoints.restore(Some(uuid), false).is_err()); // not found, but validated
+        assert_eq!(
+            checkpoints.restore(Some(uuid), false).unwrap_err(),
+            format!("No checkpoint found for turn {uuid}.")
+        );
+        checkpoints.capture_before("turn-1", &project.join("existing.txt"));
+        assert!(checkpoints.exists("turn-1"));
     }
 }
