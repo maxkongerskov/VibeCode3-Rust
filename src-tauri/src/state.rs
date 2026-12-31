@@ -5,6 +5,8 @@ use vibe_harness::HarnessSession;
 use vibe_protocol::BackendKind;
 use vibe_workspace::WorkspaceStore;
 
+use crate::remote::RemoteHub;
+
 pub struct EnginePool {
     pub sessions: HashMap<String, Arc<HarnessSession>>,
     pub backends: HashMap<String, BackendKind>,
@@ -34,4 +36,5 @@ pub struct AppState {
     pub store: Arc<WorkspaceStore>,
     pub pool: Arc<Mutex<EnginePool>>,
     pub http: reqwest::Client,
+    pub remote: Arc<RemoteHub>,
 }
