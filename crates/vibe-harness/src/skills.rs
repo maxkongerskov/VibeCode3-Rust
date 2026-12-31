@@ -85,6 +85,7 @@ pub fn packed_cua_driver_skill() -> DiscoveredSkill {
         scope: SkillScope::Bundled,
         model_invocable: true,
         managed: false,
+        allowed_tools: Vec::new(),
     }
 }
 
