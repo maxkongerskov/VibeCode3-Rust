@@ -12,6 +12,7 @@ pub mod engine;
 pub mod interaction;
 pub mod jobs;
 pub mod journal;
+pub mod mcp;
 pub mod permissions;
 pub mod prompt;
 pub mod skills;

@@ -161,6 +161,9 @@ pub struct ToolRuntime {
     pub sink: Arc<dyn EventSink>,
     pub turn_id: String,
     pub plan: Arc<Mutex<Option<Plan>>>,
+    /// MCP pool connected at turn start, when user-configured servers
+    /// exist. Namespaced `server__tool` calls route here.
+    pub mcp: Option<Arc<crate::mcp::McpPool>>,
 }
 
 impl ToolRuntime {
@@ -199,10 +202,19 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
 }
 
 pub fn permission_for(name: &str) -> Option<crate::permissions::ToolPermissionKind> {
-    tool_catalog()
+    if let Some((_, _, permission)) = tool_catalog()
         .into_iter()
         .find(|(tool, _, _)| *tool == name)
-        .map(|(_, _, permission)| permission)
+    {
+        return Some(permission);
+    }
+    // Namespaced user-MCP tools default to Executes — conservative, like
+    // shell execution, so Plan mode blocks them and Ask mode requires
+    // approval (Swift `ToolAuthorization.mcpDefaultPermission`).
+    if crate::mcp::is_mcp_tool_name(name) {
+        return Some(crate::permissions::ToolPermissionKind::Executes);
+    }
+    None
 }
 
 pub fn tool_schemas() -> Vec<ToolSchema> {
@@ -2109,6 +2121,24 @@ pub async fn execute_tool(
         "create_plan" => tool_create_plan(runtime, &args),
         "update_todo" => tool_update_todo(runtime, &args),
         "revise_plan" => tool_revise_plan(runtime, &args),
+        // Namespaced MCP tools (`server__tool`) route through the pool
+        // before the unknown-tool fallback (Swift `AgentLoop.dispatchOne`
+        // checks `isMCPToolName` before the registry).
+        other if crate::mcp::is_mcp_tool_name(other) => {
+            let Some(pool) = runtime.mcp.as_ref() else {
+                return ToolOutcome::error(String::from(
+                    "MCP error: no MCP server pool connected for this turn.",
+                ));
+            };
+            match pool.invoke(other, args).await {
+                Ok(result) => ToolOutcome {
+                    content: result.content,
+                    is_error: result.is_error,
+                    ..ToolOutcome::default()
+                },
+                Err(error) => ToolOutcome::error(format!("MCP error: {error}")),
+            }
+        }
         other => ToolOutcome::error(format!("Unknown tool `{other}`.")),
     }
 }
