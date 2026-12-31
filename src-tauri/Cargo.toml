@@ -43,3 +43,9 @@ tauri = { version = "2", features = ["test"] }
 [[test]]
 name = "browser_webview"
 harness = false
+
+# Shell-level engine invariants (pool eviction, session.rewound) over the
+# real Wry AppHandle and Tauri event bus; same custom-main shape as above.
+[[test]]
+name = "engine_shell"
+harness = false
