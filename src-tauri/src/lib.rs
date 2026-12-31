@@ -195,6 +195,18 @@ pub fn run() {
     let window_probe = bench_probe.clone();
     let setup_probe = bench_probe.clone();
     tauri::Builder::default()
+        // Single-instance guard: must be registered first. A second launch
+        // (double-click, `open` of another copy, stale benchmark leftovers)
+        // exits immediately and focuses this window instead. Two app
+        // processes share one store on disk; the in-process mutation lock
+        // cannot serialize across processes, so the app enforces one process.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         // Updater: endpoint + minisign pubkey come from `plugins > updater`
         // in tauri.conf.json (endpoint may be overridden at runtime via
