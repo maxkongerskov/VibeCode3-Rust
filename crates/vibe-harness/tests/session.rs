@@ -1061,5 +1061,4 @@ async fn mcp_pool_is_shared_across_turns_via_session_holder() {
     session.close();
     server.stop();
 }
-}
 
