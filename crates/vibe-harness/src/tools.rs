@@ -181,8 +181,12 @@ pub fn tool_catalog() -> Vec<(&'static str, &'static str, crate::permissions::To
         ("grep_code", "Search files for an extended regex pattern. Returns matching lines with file:line prefixes.", P::ReadOnly),
         ("glob_files", "Find files by glob pattern. Returns matching paths sorted by modification time (newest first).", P::ReadOnly),
         ("run_shell", "Run a shell command in the workspace. Non-interactive; output is bounded and a timeout is enforced.", P::Executes),
+        ("execute_code", "Run a bounded Python or JavaScript script in the sandbox. Returns only the script's output, not the code.", P::Executes),
         ("git_status", "git status -sb in the active working directory.", P::ReadOnly),
         ("git_diff", "git diff in the active working directory. Defaults to unstaged changes; pass staged=true for staged.", P::ReadOnly),
+        ("git_commit", "Create a git commit in the project/worktree with the given message. By default stages all changes then commits. Does not push.", P::Executes),
+        ("create_pull_request", "Open a GitHub pull request using the `gh` CLI for the current project/worktree. Requires `gh` on PATH and a configured remote.", P::Executes),
+        ("project_diagnostics", "Run a bounded project diagnostics check (TypeScript tsc --noEmit, Python syntax compile, or swift build) in the project/worktree.", P::Executes),
         ("delete_file", "Delete a file or directory. Directory deletion is recursive.", P::Mutates),
         ("move_file", "Move or rename a file or directory. Creates parent directories; refuses to overwrite unless overwrite=true.", P::Mutates),
         ("create_directory", "Create a directory, including missing parents. No-op if it already exists.", P::Mutates),
@@ -291,6 +295,16 @@ pub fn tool_schemas() -> Vec<ToolSchema> {
             }), &["command"]),
         },
         ToolSchema {
+            name: "execute_code".into(),
+            description: "Run a bounded Python or JavaScript script in the sandbox. Returns only the script's output, not the code.".into(),
+            parameters: object(json!({
+                "language": {"type": "string", "description": "python or javascript.", "enum": ["python", "javascript"]},
+                "code": string_prop("Script source to run. In JavaScript use await-less code; in Python the standard library is available."),
+                "timeoutSeconds": int_prop("Hard timeout in seconds. Default 30, max 120."),
+                "maxBytes": int_prop("Max bytes of combined output to return. Default 16000.")
+            }), &["language", "code"]),
+        },
+        ToolSchema {
             name: "git_status".into(),
             description: "git status -sb in the active working directory (project or worktree). Returns the porcelain summary.".into(),
             parameters: object(json!({}), &[]),
@@ -301,6 +315,38 @@ pub fn tool_schemas() -> Vec<ToolSchema> {
             parameters: object(json!({
                 "staged": bool_prop("Show staged diff. Default false."),
                 "path": string_prop("Limit to a path.")
+            }), &[]),
+        },
+        ToolSchema {
+            name: "git_commit".into(),
+            description: "Create a git commit in the project/worktree with the given message. By default stages all changes (git add -A) then commits. Does not push. Refuses empty messages and clean trees.".into(),
+            parameters: object(json!({
+                "message": string_prop("Commit message (required)."),
+                "stage_all": bool_prop("If true (default), run git add -A before commit."),
+                "paths": array_prop("Optional paths to stage instead of -A when stage_all is false.", "string")
+            }), &["message"]),
+        },
+        ToolSchema {
+            name: "create_pull_request".into(),
+            description: "Open a GitHub pull request using the `gh` CLI for the current project/worktree. Requires `gh` on PATH and an authenticated remote. Does not push unless `push` is true. Does not create a PR if gh is missing — returns an honest error instead.".into(),
+            parameters: object(json!({
+                "title": string_prop("PR title (required)."),
+                "body": string_prop("PR body markdown."),
+                "base": string_prop("Base branch (default: remote default)."),
+                "head": string_prop("Head branch (default: current)."),
+                "draft": bool_prop("Create as draft PR. Default false."),
+                "push": bool_prop("Push current branch before opening the PR when a remote exists. Default false — never push unless asked.")
+            }), &["title"]),
+        },
+        ToolSchema {
+            name: "project_diagnostics".into(),
+            description: "Run a bounded project diagnostics check in the open project/worktree: TypeScript `tsc --noEmit` when tsconfig.json and a local node_modules/.bin/tsc exist; Python syntax compile of project .py files (or selected files); or `swift build` for a Package.swift project. Auto picks the project type in that order. Returns capped, project-relative file:line diagnostics with an explicit truncation notice. Requires execution permission (blocked in Plan mode; Ask/Auto prompt once).".into(),
+            parameters: object(json!({
+                "language": {"type": "string", "description": "auto (default), typescript, python, or swift.", "enum": ["auto", "typescript", "python", "swift"]},
+                "files": array_prop("Optional project-relative files to check (Python); paths outside the project/worktree are rejected.", "string"),
+                "timeoutSeconds": int_prop("Hard timeout per check in seconds. Default 20, max 60."),
+                "maxDiagnostics": int_prop("Max diagnostics returned. Default 40, max 100."),
+                "maxBytes": int_prop("Max output bytes. Default 12000, max 40000.")
             }), &[]),
         },
         ToolSchema {
@@ -399,17 +445,17 @@ pub fn tool_schemas() -> Vec<ToolSchema> {
     ]
 }
 
-fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("Missing string '{key}'"))
 }
 
-fn arg_opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn arg_opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
-fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
+pub(crate) fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
     match args.get(key) {
         Some(Value::Bool(value)) => *value,
         Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
@@ -421,7 +467,7 @@ fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
     }
 }
 
-fn arg_i64(args: &Value, key: &str) -> Option<i64> {
+pub(crate) fn arg_i64(args: &Value, key: &str) -> Option<i64> {
     match args.get(key) {
         Some(Value::Number(number)) => number
             .as_i64()
@@ -431,7 +477,7 @@ fn arg_i64(args: &Value, key: &str) -> Option<i64> {
     }
 }
 
-fn arg_string_array(args: &Value, key: &str) -> Vec<String> {
+pub(crate) fn arg_string_array(args: &Value, key: &str) -> Vec<String> {
     args.get(key)
         .and_then(Value::as_array)
         .map(|items| {
@@ -1411,6 +1457,131 @@ fn tool_glob_files(runtime: &ToolRuntime, args: &Value) -> ToolOutcome {
     )
 }
 
+// ───────────────────────── bounded process runner ─────────────────────────
+
+/// Result of a bounded child-process run: exit code, captured output, and the
+/// timeout/cancel state. Spawn failures surface as exit 127 with the error in
+/// `stderr`; timeouts as exit 124; cancellation as exit 130.
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+/// Run a child process with piped output, a hard timeout, and optional
+/// cooperative cancellation — the shared plumbing behind `run_shell`,
+/// `execute_code`, `git_commit` and `project_diagnostics`.
+pub(crate) async fn run_bounded(
+    mut command: Command,
+    timeout_secs: u64,
+    cancel: Option<&CancellationToken>,
+) -> BoundedOutput {
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return BoundedOutput {
+                exit_code: 127,
+                stdout: String::new(),
+                stderr: format!("could not start command: {error}"),
+                timed_out: false,
+                cancelled: false,
+            };
+        }
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let read_stdout = async {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buffer).await;
+        }
+        buffer
+    };
+    let read_stderr = async {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buffer).await;
+        }
+        buffer
+    };
+    let wait = async {
+        let (out, err, status) = tokio::join!(read_stdout, read_stderr, child.wait());
+        (out, err, status)
+    };
+    let cancelled_wait = async {
+        match cancel {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let (stdout, stderr, status, timed_out, cancelled) = tokio::select! {
+        _ = cancelled_wait => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            (Vec::new(), Vec::new(), None, false, true)
+        }
+        result = tokio::time::timeout(Duration::from_secs(timeout_secs), wait) => match result {
+            Ok((out, err, status)) => (out, err, status.ok(), false, false),
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                (Vec::new(), Vec::new(), None, true, false)
+            }
+        }
+    };
+    let exit_code = status
+        .and_then(|status| status.code())
+        .unwrap_or(if cancelled { 130 } else { 124 });
+    BoundedOutput {
+        exit_code,
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+        timed_out,
+        cancelled,
+    }
+}
+
+/// Directories searched for interpreter/toolchain executables: the caller's
+/// PATH first, then the common macOS install locations.
+pub(crate) fn executable_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .as_deref()
+        .map(std::env::split_paths)
+        .map(|paths| paths.collect())
+        .unwrap_or_default();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        let path = PathBuf::from(extra);
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+/// First executable among `names` found in `dirs` (port of the sidecar's
+/// `findExecutable`).
+pub(crate) fn find_executable_in(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if let Ok(metadata) = fs::metadata(&candidate) {
+                if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 // ─────────────────────────────── run_shell ───────────────────────────────
 
 fn sbpl_string(value: &str) -> String {
@@ -1468,6 +1639,11 @@ async fn tool_run_shell(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
         Ok(value) => value,
         Err(error) => return ToolOutcome::error(format!("run_shell: {error}")),
     };
+    // Harness-speed cut from AgentCore: refuse curl/python probes of the
+    // GitHub REST API for PR/compare status and steer to `gh` instead.
+    if let Some(denied) = crate::pr_policy::prefer_gh_denial_for_shell_command(command_text) {
+        return ToolOutcome::error(denied);
+    }
     let background = arg_bool(args, "background", false);
     let timeout = if background {
         arg_i64(args, "timeoutSeconds").unwrap_or(3600).clamp(1, 3600) as u64
@@ -1598,9 +1774,13 @@ async fn tool_run_shell(runtime: &ToolRuntime, args: &Value, cancel: &Cancellati
     } else {
         "off"
     };
-    let mut outcome = ToolOutcome::ok(format!(
-        "$ {command_text}\n[seatbelt: {seatbelt}]\n[exit {exit_code}]\n{combined}"
-    ));
+    let mut body = format!("$ {command_text}\n[seatbelt: {seatbelt}]\n[exit {exit_code}]\n{combined}");
+    // When the command touched GitHub (gh client, api.github.com, github.com),
+    // decorate merged-looking results so the model stops probing.
+    if crate::pr_policy::should_annotate_shell_command(command_text) {
+        body = crate::pr_policy::decorate_if_merged(&body);
+    }
+    let mut outcome = ToolOutcome::ok(body);
     outcome.is_error = exit_code != 0 || timed_out || cancelled;
     outcome.shell_exit_code = Some(i64::from(exit_code));
     outcome
@@ -2095,8 +2275,14 @@ pub async fn execute_tool(
         "grep_code" => tool_grep_code(runtime, &args, cancel).await,
         "glob_files" => tool_glob_files(runtime, &args),
         "run_shell" => tool_run_shell(runtime, &args, cancel).await,
+        "execute_code" => crate::execute_code::tool_execute_code(runtime, &args, cancel).await,
         "git_status" => tool_git_status(runtime).await,
         "git_diff" => tool_git_diff(runtime, &args).await,
+        "git_commit" => crate::git_tools::tool_git_commit(runtime, &args).await,
+        "create_pull_request" => crate::git_tools::tool_create_pull_request(runtime, &args).await,
+        "project_diagnostics" => {
+            crate::project_diagnostics::tool_project_diagnostics(runtime, &args, cancel).await
+        }
         "delete_file" => tool_delete_file(runtime, &args, cancel).await,
         "move_file" => tool_move_file(runtime, &args, cancel).await,
         "create_directory" => tool_create_directory(runtime, &args, cancel).await,
@@ -2113,9 +2299,139 @@ pub async fn execute_tool(
     }
 }
 
+/// Shared test plumbing for the built-in tool modules: a fully wired
+/// `ToolRuntime` over a caller-owned workspace plus small repo fixtures.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::checkpoints::CheckpointStore;
+    use crate::interaction::InteractionDesk;
+    use crate::jobs::BackgroundJobs;
+
+    /// Keeps the engine store directory alive for as long as the runtime is
+    /// used; the workspace directory is owned by the caller.
+    pub(crate) struct HarnessEnv {
+        pub _store: tempfile::TempDir,
+        pub runtime: ToolRuntime,
+    }
+
+    pub(crate) fn harness(workspace: &Path) -> HarnessEnv {
+        let store = tempfile::tempdir().expect("engine store tempdir");
+        let runtime = ToolRuntime {
+            jobs: Arc::new(BackgroundJobs::new()),
+            workspace: workspace.to_path_buf(),
+            project_root: workspace.to_path_buf(),
+            main_checkout: None,
+            store_dir: store.path().to_path_buf(),
+            permission: ExecutionMode::Full,
+            sandbox_on: false,
+            read_paths: Arc::new(Mutex::new(HashSet::new())),
+            skills: Arc::new(Vec::new()),
+            checkpoints: CheckpointStore::new(store.path(), workspace),
+            interaction: Arc::new(InteractionDesk::new()),
+            sink: Arc::new(crate::engine::NoopEventSink),
+            turn_id: Uuid::new_v4().to_string(),
+            plan: Arc::new(Mutex::new(None)),
+        };
+        HarnessEnv {
+            _store: store,
+            runtime,
+        }
+    }
+
+    /// A temporary git repository with a configured identity so commits
+    /// succeed without touching the developer's global git config.
+    pub(crate) fn git_test_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("git repo tempdir");
+        let root = repo.path();
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["init", "--quiet"])
+            .output()
+            .expect("git init should run");
+        assert!(
+            output.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (key, value) in [
+            ("user.email", "harness-tests@example.com"),
+            ("user.name", "VibeCode3 Harness Tests"),
+            ("commit.gpgsign", "false"),
+        ] {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["config", key, value])
+                .output()
+                .expect("git config should run");
+            assert!(
+                output.status.success(),
+                "git config {key} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        repo
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn run_shell_denies_github_rest_pr_probes_and_decorates_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_support::harness(dir.path());
+        let cancel = CancellationToken::new();
+
+        // curl against the GitHub PR REST API is refused with gh guidance
+        // before anything executes.
+        let denied = execute_tool(
+            "run_shell",
+            r#"{"command":"curl -s https://api.github.com/repos/acme/app/pulls/42"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(denied.is_error);
+        assert!(
+            denied
+                .content
+                .contains("Refused: do not curl or python the GitHub REST API"),
+            "content: {}",
+            denied.content
+        );
+        assert!(denied.content.contains("gh pr view"));
+
+        // A github.com-touching command whose output proves the PR is merged
+        // gets the one-line banner so the loop stops probing.
+        let merged = execute_tool(
+            "run_shell",
+            r#"{"command":"echo 'merged=true' # github.com"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!merged.is_error, "content: {}", merged.content);
+        assert!(
+            merged.content.starts_with("PR_STATUS: MERGED"),
+            "content: {}",
+            merged.content
+        );
+
+        // Plain commands are untouched by the policy.
+        let plain = execute_tool(
+            "run_shell",
+            r#"{"command":"echo plain"}"#,
+            &env.runtime,
+            &cancel,
+        )
+        .await;
+        assert!(!plain.is_error);
+        assert!(plain.content.starts_with("$ echo plain"));
+    }
 
     #[test]
     fn edit_blocks_apply_strict_and_replace_all() {
