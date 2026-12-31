@@ -193,7 +193,8 @@ renderer's TypeScript protocol module and Rust types cannot drift). `npm run pro
 
 - No claims without receipts: tests use isolated temp stores/worktrees and a real loopback mock
   provider; the bundle verifier asserts absence of sidecar/Swift artifacts and `libswift` linkage.
-- Real packaged artifact evidence: `docs/evidence/tauri-rust-vertical-slice.png` captured from
+- Real packaged artifact evidence: `docs/evidence/tauri-rust-vertical-slice.png` (live tool turn)
+  and `docs/evidence/tauri-rust-restored-chat.png` (relaunch restore) captured from
   `target/release/bundle/macos/VibeCode3.app` (not a fixture route).
 - Keep VibeCode2 and its live store untouched while iterating here; default app store is separate.
 - No arbitrary dollar/iteration/retry caps: turns run until the model stops, the user cancels, or

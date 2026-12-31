@@ -87,8 +87,9 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 - `npm run typecheck`: clean.
 - `npm run verify`: PASS — 3 files in `VibeCode3.app` (native Mach-O binary, `Info.plist`,
   `icon.icns`), **no sidecar/Swift artifacts**, no `libswift` linkage.
-- Real packaged app screenshot + raw mock-provider request summary:
-  `docs/evidence/tauri-rust-vertical-slice.png`,
+- Real packaged app screenshots + raw mock-provider request summary:
+  `docs/evidence/tauri-rust-vertical-slice.png` (live turn),
+  `docs/evidence/tauri-rust-restored-chat.png` (relaunch restore from the Rust store),
   `docs/evidence/vertical-slice-requests.json`.
 
 > Note: the verification screenshot shows the isolated test store; Full Disk Access is not
