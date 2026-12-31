@@ -15,6 +15,7 @@ pub mod execute_code;
 pub mod git_tools;
 pub mod hooks;
 pub mod interaction;
+pub mod jobhistory;
 pub mod jobs;
 pub mod journal;
 pub mod mcp;

@@ -28,7 +28,7 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             JobKind::Shell => "shell",
             JobKind::Subagent => "subagent",
@@ -45,7 +45,7 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             JobStatus::Running => "running",
             JobStatus::Completed => "completed",

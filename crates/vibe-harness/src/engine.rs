@@ -179,6 +179,8 @@ struct SessionState {
 pub struct HarnessSession {
     id: String,
     jobs: Arc<crate::jobs::BackgroundJobs>,
+    /// Terminal background-job rows persisted under the workspace (sidecar JobHistory).
+    job_history: Mutex<Vec<crate::jobhistory::DeskJobRecord>>,
     workspace: PathBuf,
     project_root: PathBuf,
     main_checkout: Option<PathBuf>,
@@ -387,6 +389,16 @@ impl HarnessSession {
         let jobs = Arc::new(crate::jobs::BackgroundJobs::new());
         jobs.set_wake_sink(Arc::clone(&options.sink));
 
+        // Reopen durable job history for this chat; rows left "running" by a
+        // dead process become failed + interrupted (sidecar session.start).
+        let now_iso = iso8601_from_reference(crate::conversation::now_reference_seconds());
+        let loaded_history = crate::jobhistory::load(&workspace, &session_id);
+        let (history, repaired_any) =
+            crate::jobhistory::repair_running(loaded_history, &now_iso);
+        if repaired_any {
+            let _ = crate::jobhistory::save(&history, &workspace, &session_id);
+        }
+
         // MCP OAuth coordinator + cross-turn pool holder. Token store
         // lives under the session store dir (the harness adaptation of
         // Swift's ~/.vibecoder path — see mcp_oauth's module docs).
@@ -400,6 +412,7 @@ impl HarnessSession {
         Ok(Arc::new(Self {
             id: session_id,
             jobs,
+            job_history: Mutex::new(history),
             workspace,
             project_root,
             main_checkout,
@@ -1048,7 +1061,11 @@ impl HarnessSession {
     }
 
     pub fn list_jobs(&self) -> Vec<serde_json::Value> {
-        self.jobs.list()
+        // Live state wins by id; terminal history reopens after a restart.
+        crate::jobhistory::merge_live_with_history(
+            &self.jobs.list(),
+            &self.job_history.lock().map(|guard| guard.clone()).unwrap_or_default(),
+        )
     }
 
     pub fn kill_job(&self, task_id: &str) -> bool {
@@ -1315,6 +1332,22 @@ impl HarnessSession {
             journal.finish(&journal_reason, journal_outcome);
         }
 
+        // Terminal background jobs land in the durable history file
+        // (sidecar recordJobCompletion → persistJobHistory).
+        let completions = self.jobs.take_pending_completions();
+        if !completions.is_empty() {
+            if let Ok(mut guard) = self.job_history.lock() {
+                for completion in completions {
+                    if let Ok(record) =
+                        serde_json::from_value::<crate::jobhistory::DeskJobRecord>(completion)
+                    {
+                        guard.retain(|existing| existing.id != record.id);
+                        guard.push(record);
+                    }
+                }
+                let _ = crate::jobhistory::save(&guard, &self.workspace, &self.id);
+            }
+        }
         if let Some(history) = committed_history {
             self.emit(EventMessage::SessionHistory { messages: history });
         }
