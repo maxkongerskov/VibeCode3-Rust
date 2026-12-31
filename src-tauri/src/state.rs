@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use vibe_harness::mcp_tasks::McpTaskRunner;
 use vibe_harness::HarnessSession;
 use vibe_protocol::BackendKind;
 use vibe_workspace::WorkspaceStore;
@@ -42,4 +43,7 @@ pub struct AppState {
     /// chat (Swift sidecar `syncBrowserDriver`). Owns the window
     /// cleanup when browsing goes off or a session closes.
     pub browser_drivers: DriverRegistry,
+    /// The `mcp:task:*` runner (TS src/main/mcp-tasks.ts): background
+    /// MCP tool tasks with polling, TTL and `mcp:task:update` events.
+    pub mcp_tasks: Arc<McpTaskRunner>,
 }

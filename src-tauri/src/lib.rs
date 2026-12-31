@@ -134,7 +134,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+use vibe_harness::mcp_oauth::McpOAuthCoordinator;
 use vibe_workspace::WorkspaceStore;
 
 use crate::state::{AppState, EnginePool};
@@ -195,12 +196,45 @@ pub fn run() {
                 http.clone(),
                 Arc::new(remote::AppSink { app: app.handle().clone() }),
             );
+            let task_http = http.clone();
             let state = Arc::new(AppState {
                 store,
                 pool: Arc::new(Mutex::new(EnginePool::new(6))),
                 http,
                 remote,
                 browser_drivers: browser::DriverRegistry::default(),
+                mcp_tasks: {
+                    // The TS registerMcpTaskIpc wiring: a window event sink
+                    // for `mcp:task:update` and the mcp-oauth token file as
+                    // the HTTP authorizationHeader source. The same shared
+                    // fetch client the TS used, per-request 300 s cap inside.
+                    let emit_app = app.handle().clone();
+                    let auth_store = store_dir.clone();
+                    vibe_harness::mcp_tasks::McpTaskRunner::new(
+                        task_http,
+                        Arc::new(move |record| {
+                            let _ = emit_app.emit("mcp:task:update", record.clone());
+                        }),
+                        Arc::new(move |server_id, url| {
+                            // TS authorizationHeader: a stored, fresh token
+                            // becomes `Bearer …`. The Swift-format credential
+                            // carries no token endpoint, so a stale token
+                            // cannot refresh here (the same limitation
+                            // mcp:oauth:status documents in workspace.rs).
+                            let coordinator = McpOAuthCoordinator::new(
+                                vibe_harness::mcp_oauth::McpTokenStore::default_path(&auth_store),
+                            );
+                            coordinator
+                                .token_store()
+                                .load(&McpOAuthCoordinator::token_key(
+                                    server_id,
+                                    url.unwrap_or_default(),
+                                ))
+                                .filter(|credential| !credential.is_expired())
+                                .map(|credential| format!("Bearer {}", credential.access_token))
+                        }),
+                    )
+                },
             });
             // Scheduler shares the same managed state; it ticks until the app exits.
             {
@@ -226,6 +260,9 @@ pub fn run() {
                 }
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     engine::close_all(&state);
+                    // The TS registerMcpTaskIpc dispose: cancel every
+                    // running task so stdio children are stopped.
+                    state.mcp_tasks.cancel_all();
                 }
             }
         })
