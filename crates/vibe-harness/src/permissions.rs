@@ -172,6 +172,39 @@ fn matching_rule<'a>(rules: &'a [PermissionRule], kind: RuleKind, tool: &str, ar
         .find(|rule| rule.kind == kind && rule_matches(rule, tool, args))
 }
 
+/// Wrapper commands that must be peeled before checking the real command
+/// (Swift SafeBash.peelWrappers): `env rm -rf src` is `rm -rf src`.
+const WRAPPER_COMMANDS: &[&str] = &["env", "nohup", "nice", "timeout", "xargs", "stdbuf", "watch"];
+
+/// Commands that are always dangerous regardless of arguments (Swift SafeBash
+/// dangerousPrefixes + isDangerousSegment): never read-only, never risk-free.
+const ALWAYS_DANGEROUS: &[&str] = &[
+    "rm", "sudo", "doas", "su", "mkfs", "dd", "shutdown", "reboot", "halt",
+    "kill", "pkill", "killall", "eval", "source", "diskutil", "launchctl",
+    "csrutil", "spctl", "defaults", "chmod", "chown", "chflags",
+];
+
+/// Peel wrapper commands to find the real command (Swift parity).
+fn peel_wrappers<'a>(tokens: &'a [&'a str]) -> &'a [&'a str] {
+    let mut rest = tokens;
+    while let Some(first) = rest.first() {
+        if WRAPPER_COMMANDS.contains(first) {
+            // Skip the wrapper and its flag-like arguments (e.g. `timeout 10`).
+            rest = &rest[1..];
+            while let Some(next) = rest.first() {
+                if next.starts_with('-') || next.chars().all(|c| c.is_ascii_digit()) {
+                    rest = &rest[1..];
+                } else {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
 pub fn is_read_only_command(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -196,13 +229,20 @@ pub fn is_read_only_command(command: &str) -> bool {
     while index < tokens.len() && tokens[index].contains('=') && !tokens[index].starts_with('-') {
         index += 1;
     }
-    let Some(primary) = tokens.get(index).copied() else {
+    // Peel wrapper commands (env/nohup/nice/timeout/xargs) so `env rm -rf x`
+    // is checked as `rm -rf x` (Swift SafeBash.peelWrappers).
+    let peeled: &[&str] = peel_wrappers(&tokens[index..]);
+    let Some(primary) = peeled.first().copied() else {
         return false;
     };
-    let rest = &tokens[index + 1..];
+    // A dangerous primary is never read-only, even under wrappers.
+    if ALWAYS_DANGEROUS.contains(&primary) {
+        return false;
+    }
+    let rest = &peeled[1..];
     match primary {
         "ls" | "cat" | "pwd" | "head" | "tail" | "wc" | "file" | "stat" | "which" | "whoami"
-        | "uname" | "date" | "echo" | "true" | "false" | "printenv" | "env" | "du" | "df" | "tree" => true,
+        | "uname" | "date" | "echo" | "true" | "false" | "printenv" | "du" | "df" | "tree" => true,
         "grep" | "rg" => !rest.iter().any(|token| *token == "--pre" || token.starts_with("--pre=")),
         "find" => !rest
             .iter()
@@ -267,7 +307,9 @@ pub fn is_read_only_command(command: &str) -> bool {
 pub fn is_dangerous_command(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     let compact: Vec<&str> = lower.split_whitespace().collect();
-    let first = compact.first().copied().unwrap_or("");
+    // Peel wrappers so `env rm -rf x` is dangerous (Swift parity).
+    let peeled = peel_wrappers(&compact);
+    let first = peeled.first().copied().unwrap_or("");
     if matches!(
         first,
         "sudo" | "doas" | "su" | "mkfs" | "shutdown" | "reboot" | "halt" | "diskutil"
@@ -351,8 +393,11 @@ pub fn risk_reason(tool: &str, args: &Value) -> Option<String> {
     if tool == "delete_file" {
         return Some("deletes a file or directory".into());
     }
-    if tool.ends_with("__computer") || tool.starts_with("mcp_") {
-        return Some("calls an external tool".into());
+    // Swift parity: ALL MCP tools (any name containing the `__` namespace
+    // separator, or explicitly named cua_driver__*) are external tools and
+    // ask under Approve — not just the ones matching a name-shape guess (T4).
+    if tool.contains("__") || tool.starts_with("mcp_") {
+        return Some("calls an external MCP tool".into());
     }
     None
 }

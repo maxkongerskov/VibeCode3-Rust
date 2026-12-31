@@ -1936,9 +1936,10 @@ fn sandbox_exec_path() -> PathBuf {
 
 fn seatbelt_profile(runtime: &ToolRuntime) -> String {
     let workspace = canonical_loose(&runtime.workspace);
-    let store_dir = canonical_loose(&runtime.store_dir);
-    let engine_home = store_dir.join("engine");
-    let mut roots: Vec<PathBuf> = vec![workspace.clone(), store_dir, engine_home];
+    // Swift parity: the fence NEVER includes the store or engine home —
+    // hooks.json (executed unsandboxed), api-keys.json, OAuth tokens and
+    // the CUA audit log must not be shell-writable (audit T2).
+    let mut roots: Vec<PathBuf> = vec![workspace.clone()];
     for raw in ["/tmp", "/private/tmp", "/private/var/folders", "/var/folders"] {
         let path = canonical_loose(Path::new(raw));
         if !roots.contains(&path) {
@@ -1958,7 +1959,13 @@ fn seatbelt_profile(runtime: &ToolRuntime) -> String {
     let mut lines = vec![
         "(version 1)".to_string(),
         "(allow default)".to_string(),
-        "(deny file-read-data file-read-metadata (regex \".*\\\\.mcp\\\\.json$\") (regex \".*/\\.claude/settings\\\\.json$\") (regex \".*/\\.agentos/permissions\\\\.json$\"))".to_string(),
+        // Project config files (Swift parity) + the store's secrets (audit T2):
+        // hooks.json is executed unsandboxed, api-keys.json and mcp_credentials.json
+        // hold credentials, cua-audit.jsonl is the accountability trail.
+        format!(
+            "(deny file-read-data file-read-metadata (regex \".*\\\\.mcp\\\\.json$\") (regex \".*/\\.claude/settings\\\\.json$\") (regex \".*/\\.agentos/permissions\\\\.json$\") (regex \".*/hooks\\\\.json$\") (regex \".*/api-keys\\\\.json$\") (regex \".*/mcp_credentials\\\\.json$\") (regex \".*/cua-audit\\\\.jsonl$\") (subpath {}))",
+            sbpl_string(&canonical_loose(&runtime.store_dir).to_string_lossy())
+        ),
         "(deny file-write* file-write-create)".to_string(),
         format!(
             "(allow file-write* file-write-create{writable} (literal \"/dev/null\") (literal \"/dev/tty\"))"
