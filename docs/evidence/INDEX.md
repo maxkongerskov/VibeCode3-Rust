@@ -74,7 +74,7 @@ is recorded in the isolated store's `conversations/` and quoted in the v2 receip
 |---|---|
 | LLM memory consolidator (extractive-only) | ACCURATE — `memory.rs` `run_consolidate` documents and enforces the extractive-only path |
 | Custom markdown agents for `task` (fall back to general-purpose) | ACCURATE — `subagents.rs` parse fallback; `.vibecoder/agents/*.md` listed by workspace UI only |
-| XcodeMCPBridge dynamic tools (direct pair ported) | ACCURATE — `tools.rs` availability doc |
+| XcodeMCPBridge dynamic tools (direct pair ported, bridge dropped by decision) | ACCURATE — `tools.rs` availability doc |
 | `hello` wire command dead; protocol dead surface documented | ACCURATE — `protocol.json` notes; dispatcher falls through to unknown-type error |
 | Synchronous `putSessionSync` (async fallback used) | ACCURATE — `tauri-bridge.ts` comment; async `putSession` path |
 | PDF without `pdftotext`; code signing/notarization/updater | ACCURATE — `project.rs` extraction; absent from build config |

@@ -32,8 +32,8 @@
 //! while Xcode MCP tools are live (`ChatLoop.xcodeMCPSupersededBuiltins`).
 //! VibeCode2's sidecar always runs with `xcodeMCPLive: false`, so both are
 //! offered in every agent-mode schema assembly — the Rust harness has no
-//! XcodeMCPBridge (documented in `tools.rs`), so the same always-offered
-//! behavior is the port.
+//! XcodeMCPBridge (dropped by user decision, ARCHITECTURE §12 entry 17), so
+//! the same always-offered behavior is the port.
 //!
 //! **Adaptations**, each falling back to the harness's shared plumbing
 //! rather than re-inventing it:

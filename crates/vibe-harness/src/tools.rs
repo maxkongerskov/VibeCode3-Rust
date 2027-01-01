@@ -308,9 +308,11 @@ pub fn permission_for(name: &str) -> Option<crate::permissions::ToolPermissionKi
 /// `tool_search` so small models aren't drowned in schemas at once, and
 /// join the assembly once the conversation unlocks them.
 ///
-/// Swift's third case, `.platformGated`, has no Rust counterpart yet: the
-/// only users are the XcodeMCPBridge dynamic tools (not ported), and the
-/// browser verbs gate through the project browsing switch instead.
+/// Swift's third case, `.platformGated`, has no Rust counterpart: its only
+/// users were the XcodeMCPBridge dynamic tools, which the user dropped on
+/// 2027-01-02 (ARCHITECTURE §12 entry 17) — the browser verbs gate through
+/// the project browsing switch instead. Reintroduce the tier only if a
+/// dynamic tool source ever lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolAvailability {
     Core,

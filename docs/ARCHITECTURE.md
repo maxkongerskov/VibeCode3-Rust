@@ -401,7 +401,7 @@ that matters (in-process integration over real TCP mocks, or a real-UI smoke).
 | Skills (discovery, gate, toggles) | Shipped, tested | skills + skillgate units |
 | Live-model qualification (real Ollama) | Shipped, receipted | `docs/evidence/qualification/` |
 | Custom markdown agents (`task`) | **Not ported** (falls back to general-purpose) | explicit parse fallback |
-| XcodeMCPBridge dynamic tools | **Not ported** (direct pair is) | tools.rs note |
+| XcodeMCPBridge dynamic tools | **Dropped by decision** (direct pair is) | user decision 2027-01-02; §12 entry 17 |
 | `putSessionSync`, PDF w/o `pdftotext` | **Not ported** | async fallback / textutil |
 | Signing / notarization / updater | Signing + updater scaffolded, tested | `docs/evidence/packaging.md` (Developer ID signing verified; notarization creds + update hosting still external) |
 
@@ -577,6 +577,13 @@ Chronological, one entry per major decision, with the commit that landed it:
     keeping the most recent thinking, and never re-replays reasoning an earlier steer already
     delivered. Swift parity note: VibeCode2's default (`reasoningField: nil`) replayed no
     reasoning at all — this is a deliberate improvement, not a regression.
+17. **XcodeMCPBridge: dropped by user decision** (2027-01-02). The Swift bridge loaded Xcode
+    MCP servers dynamically and superseded the built-in `xcode_build`/`xcode_project_editor`
+    pair when live. The user does not use Xcode MCP servers, so the port keeps the direct pair
+    (always offered, VibeCode2-sidecar parity) and never ports the bridge or the
+    `.platformGated` availability tier it motivated. This is a product decision, not a parity
+    gap — it leaves §11, and `tools.rs`'s note about the missing third availability case
+    documents the seam if it is ever wanted back.
 
 ## 13. Remaining work (was: parity roadmap)
 

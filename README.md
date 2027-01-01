@@ -238,9 +238,10 @@ against the code at HEAD):
 
 - **Engine**: custom markdown agents for the `task` tool
   (`.vibecoder/agents/*.md` are listed by the workspace UI but unknown subagent types fall
-  back to `general-purpose`), the XcodeMCPBridge dynamic tools (the direct `xcode_build`/
-  `xcode_project_editor` pair is ported; the MCP bridge layer is not), and the `hello` wire
+  back to `general-purpose`), and the `hello` wire
   command (dead in an in-process harness; falls through to the explicit unknown-type error).
+  The XcodeMCPBridge dynamic tools were **dropped by decision** (2027-01-02) — the direct
+  `xcode_build`/`xcode_project_editor` pair is ported and always offered.
 - **Workspace/UI**: synchronous `putSessionSync` (async fallback is used), PDF text extraction
   when `pdftotext` is absent (doc/rtf/html via macOS `textutil` works), code signing /
   notarization / update hosting — signing and the updater are now scaffolded (Developer ID
