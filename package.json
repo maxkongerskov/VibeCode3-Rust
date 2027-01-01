@@ -1,7 +1,7 @@
 {
   "name": "vibecode3-rust",
   "productName": "VibeCode3",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "VibeCode3-Rust — Tauri shell over VibeCode2's assistant-first UI and an in-process Rust agent harness",
   "private": true,
   "type": "module",
