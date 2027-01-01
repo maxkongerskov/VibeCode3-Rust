@@ -1450,10 +1450,15 @@ async fn llm_consolidate(
 
 /// Apply the optional consolidator with extractive fail-open (Swift
 /// `MemoryBackend.runConsolidate`): no consolidator → extractive; an LLM/closure
-/// result that is empty or **contains** `NO_REPLY` (Swift's substring rule —
-/// the W10 exact-match stays at the `dream_if_needed` gate) → extractive with
+/// result that is empty or exactly `NO_REPLY` → extractive with
 /// `llm_empty_extractive_fallback`; any error → extractive with
 /// `llm_error_extractive_fallback`. A model error never aborts the turn.
+///
+/// Deliberate deviation from Swift, kept consistent with the W10 fix:
+/// Swift tests the sentinel with `contains`, which drops real
+/// consolidations that merely mention `NO_REPLY` mid-document. This port
+/// uses exact-match at BOTH the consolidator and the `dream_if_needed`
+/// gate so the sentinel policy is one rule, not two contradictory ones.
 async fn run_consolidate(
     prompt_input: &str,
     consolidator: Option<&DreamConsolidator<'_>>,
@@ -1484,7 +1489,7 @@ async fn run_consolidate(
         }
     };
     match llm_result {
-        Ok(text) if !trim_full(&text).is_empty() && !text.contains("NO_REPLY") => {
+        Ok(text) if !trim_full(&text).is_empty() && text.trim() != "NO_REPLY" => {
             (text, "llm")
         }
         Ok(_) => (
@@ -3008,5 +3013,309 @@ mod tests {
             clean.content
         );
         assert!(workspace.path().join("DECISIONS.md").exists());
+    }
+    // ── LLM dream consolidator (DepthD3MemoryConsolidatorTests ports) ──
+
+    fn make_llm_backend(name: &str) -> (MemoryBackend, tempfile::TempDir) {
+        make_backend(name)
+    }
+
+    fn llm_consolidator<'a>(
+        client: &'a reqwest::Client,
+        backend: &'a vibe_protocol::BackendConfig,
+        model: &'a str,
+    ) -> DreamConsolidator<'a> {
+        DreamConsolidator::Llm {
+            client,
+            backend,
+            model,
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_consolidator_marker_is_used_with_llm_tag() {
+        let (backend, _root) = make_llm_backend("grok-llm-1");
+        let marker = |_: &str| Ok("## Injected decision\n\nAlways isolate edits.".to_string());
+        let consolidator = DreamConsolidator::Closure(&marker);
+        let cancel = CancellationToken::new();
+        backend
+            .write_session_log(
+                "session-1",
+                "# Session\n- **user:** Should we use worktrees?\n- **assistant:** Decision: yes.",
+            )
+            .unwrap();
+        let ran = backend
+            .dream_if_needed_with(1, 0.0, Some(&consolidator), &cancel)
+            .await
+            .unwrap();
+        assert!(ran.did_run, "{ran:?}");
+        assert_eq!(ran.dream_reason, "consolidated_llm");
+        let mem = backend
+            .storage
+            .read_memory(MemoryScope::Workspace)
+            .unwrap_or_default();
+        assert!(mem.contains("Injected decision"), "{mem}");
+    }
+
+    #[tokio::test]
+    async fn no_reply_closure_falls_back_to_extractive_with_the_swift_tag() {
+        let (backend, _root) = make_llm_backend("grok-llm-2");
+        let no_reply = |_: &str| Ok("NO_REPLY".to_string());
+        let consolidator = DreamConsolidator::Closure(&no_reply);
+        let cancel = CancellationToken::new();
+        backend
+            .write_session_log(
+                "session-1",
+                "# Session\n- **user:** Anything durable?\n- **assistant:** Not really.",
+            )
+            .unwrap();
+        let ran = backend
+            .dream_if_needed_with(1, 0.0, Some(&consolidator), &cancel)
+            .await
+            .unwrap();
+        // NO_REPLY → the extractive fallback runs (Swift
+        // `llm_empty_extractive_fallback`); the extractive pass here finds
+        // signal, so the dream still appends and reports the fallback tag.
+        assert!(ran.did_run, "{ran:?}");
+        assert_eq!(ran.dream_reason, "llm_empty_extractive_fallback");
+        // The appended text is the EXTRACTIVE output, not the closure's.
+        let mem = backend
+            .storage
+            .read_memory(MemoryScope::Workspace)
+            .unwrap_or_default();
+        assert!(!mem.contains("NO_REPLY"), "{mem}");
+    }
+
+    #[tokio::test]
+    async fn throwing_closure_falls_back_to_extractive_with_the_swift_tag() {
+        let (backend, _root) = make_llm_backend("grok-llm-3");
+        let failing = |_: &str| Err("backend exploded".to_string());
+        let consolidator = DreamConsolidator::Closure(&failing);
+        let cancel = CancellationToken::new();
+        backend
+            .write_session_log(
+                "session-1",
+                "# Session\n- **user:** Anything durable?\n- **assistant:** Decision: record this.",
+            )
+            .unwrap();
+        let ran = backend
+            .dream_if_needed_with(1, 0.0, Some(&consolidator), &cancel)
+            .await
+            .unwrap();
+        assert!(ran.did_run, "the extractive fallback must still run: {ran:?}");
+        assert_eq!(ran.dream_reason, "llm_error_extractive_fallback");
+        let mem = backend
+            .storage
+            .read_memory(MemoryScope::Workspace)
+            .unwrap_or_default();
+        assert!(!mem.is_empty(), "extractive fallback produced memory");
+    }
+
+    #[tokio::test]
+    async fn empty_llm_result_falls_back_and_the_tag_is_reported_verbatim() {
+        let (backend, _root) = make_llm_backend("grok-llm-4");
+        let empty = |_: &str| Ok(String::new());
+        let consolidator = DreamConsolidator::Closure(&empty);
+        let cancel = CancellationToken::new();
+        backend
+            .write_session_log(
+                "session-1",
+                "# Session\n- **user:** Anything durable?\n- **assistant:** Decision: keep this.",
+            )
+            .unwrap();
+        let ran = backend
+            .dream_if_needed_with(1, 0.0, Some(&consolidator), &cancel)
+            .await
+            .unwrap();
+        // The extractive fallback found signal → the run happens and the
+        // fallback tag is reported verbatim (Swift `MemoryBackend.swift:279-286`).
+        assert!(ran.did_run, "{ran:?}");
+        assert_eq!(ran.dream_reason, "llm_empty_extractive_fallback");
+    }
+
+    #[tokio::test]
+    async fn text_mentioning_the_sentinel_is_not_dropped_by_the_llm_path() {
+        // Swift's substring rule applies INSIDE run_consolidate; a
+        // consolidation that merely mentions NO_REPLY mid-document is real
+        // signal and must be appended.
+        let (backend, _root) = make_llm_backend("grok-llm-5");
+        let mentions = |_: &str| {
+            Ok("## Decision\n\nThe team agreed the dream reply NO_REPLY means no signal."
+                .to_string())
+        };
+        let consolidator = DreamConsolidator::Closure(&mentions);
+        let cancel = CancellationToken::new();
+        backend
+            .write_session_log(
+                "session-1",
+                "# Session\n- **user:** Sentinel policy?\n- **assistant:** Decision: documented.",
+            )
+            .unwrap();
+        let ran = backend
+            .dream_if_needed_with(1, 0.0, Some(&consolidator), &cancel)
+            .await
+            .unwrap();
+        assert!(ran.did_run, "{ran:?}");
+        assert_eq!(ran.dream_reason, "consolidated_llm");
+    }
+
+    #[test]
+    fn llm_consolidator_system_prompt_is_verbatim() {
+        assert_eq!(
+            LLM_CONSOLIDATOR_SYSTEM_PROMPT,
+            "You consolidate project agent session notes into durable MEMORY.\nOutput ONLY concise markdown: decisions, constraints, open todos, files that matter.\nNo preamble. No tool calls. If nothing durable, reply exactly: NO_REPLY"
+        );
+    }
+
+}
+
+#[cfg(test)]
+mod llm_wire_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+
+
+    /// A loopback mock that answers one chat completion and records the
+    /// request bodies.
+    struct WireMock {
+        base_url: String,
+        requests: Arc<Mutex<Vec<Value>>>,
+        shutdown: tokio::sync::oneshot::Sender<()>,
+        status: u16,
+    }
+
+    impl WireMock {
+        async fn start(status: u16, content: &str) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let requests_clone = Arc::clone(&requests);
+            let content = content.to_string();
+            let (shutdown, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        result = listener.accept() => result,
+                    };
+                    let Ok((mut socket, _)) = accepted else { break };
+                    let mut buffer = Vec::new();
+                    let mut temp = [0u8; 8192];
+                    use tokio::io::AsyncReadExt;
+                    loop {
+                        match socket.read(&mut temp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => {
+                                buffer.extend_from_slice(&temp[..read]);
+                                if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buffer).to_string();
+                    let body = text
+                        .split("\r\n\r\n")
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                        requests_clone.lock().unwrap().push(value);
+                    }
+                    let response_body = json!({
+                        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                        response_body.len()
+                    );
+                    use tokio::io::AsyncWriteExt;
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+            Self {
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                requests,
+                shutdown,
+                status,
+            }
+        }
+
+        fn stop(self) {
+            let _ = self.shutdown.send(());
+        }
+    }
+
+    use std::io::Read as _;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn llm_consolidate_sends_the_verbatim_prompt_and_falls_back_on_error() {
+        // 1. Success path: verbatim system prompt, one user message, no
+        // tools, temperature 0.2, max_tokens 600.
+        let mock = WireMock::start(200, "## Decision\n\nUse worktrees.").await;
+        let backend_config = vibe_protocol::BackendConfig {
+            kind: vibe_protocol::BackendKind::Custom,
+            base_url: Some(mock.base_url.clone()),
+            api_key: None,
+        };
+        let client = reqwest::Client::new();
+        let cancel = CancellationToken::new();
+        let result = llm_consolidate(
+            &client,
+            &backend_config,
+            "test-model",
+            "existing memory\n\n# Sessions\n--- s.log ---\nsome session text",
+            &cancel,
+        )
+        .await
+        .expect("the mock answers");
+        assert_eq!(result, "## Decision\n\nUse worktrees.");
+        let requests = mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request["model"], "test-model");
+        assert_eq!(request["temperature"], 0.2);
+        assert_eq!(request["max_tokens"], 600);
+        // No tools, ever (Swift `tools: []`): the wire omits the empty
+        // list (skip-serializing), which is equivalent for the API.
+        assert!(
+            request["tools"].as_array().is_none_or(|tools| tools.is_empty()),
+            "tools must be absent or empty: {}",
+            request["tools"]
+        );
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], LLM_CONSOLIDATOR_SYSTEM_PROMPT);
+        assert_eq!(messages[1]["role"], "user");
+        assert!(messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("some session text"));
+        mock.stop();
+
+        // 2. Error path: a 500 must fall back to extractive via
+        // `llm_error_extractive_fallback`, never propagate into the turn.
+        let mock = WireMock::start(500, "server exploded").await;
+        let backend_config = vibe_protocol::BackendConfig {
+            kind: vibe_protocol::BackendKind::Custom,
+            base_url: Some(mock.base_url.clone()),
+            api_key: None,
+        };
+        let error_result = llm_consolidate(
+            &client,
+            &backend_config,
+            "test-model",
+            "prompt",
+            &cancel,
+        )
+        .await;
+        assert!(error_result.is_err(), "the 500 surfaces as an Err to run_consolidate");
+        mock.stop();
+        drop(error_result);
     }
 }

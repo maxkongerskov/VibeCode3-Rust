@@ -384,7 +384,7 @@ that matters (in-process integration over real TCP mocks, or a real-UI smoke).
 | MCP tasks (`mcp:task:*`) + health probe | Shipped, tested | src-tauri units (runner, probe) |
 | 52-tool catalog (incl. xcode pair) | Shipped, tested | catalog units; xcode units; wire receipts |
 | Subagents (`task`) | Shipped, tested | `subagents.rs` 5 integration + units (custom markdown agents not ported) |
-| Memory trio (recall, extractive dream) | Shipped, tested | `memory.rs` units (LLM consolidator not ported) |
+| Memory trio (recall, dream, opt-in LLM consolidator) | Shipped, tested | `memory.rs` units incl. the LLM path (`llm_wire_tests`) |
 | Prepare-ahead background compaction | Shipped, tested | `compaction.rs` 4 integration + units |
 | ACP conversation fork | Shipped, tested | remote.rs units (fork-at-boundary test) |
 | Checkpoints + rewind | Shipped, tested | units + safety/integration; honesty gaps T13/T14 open |
@@ -400,7 +400,6 @@ that matters (in-process integration over real TCP mocks, or a real-UI smoke).
 | Automation scheduler | Shipped, tested | automations units; scheduler spawned at startup |
 | Skills (discovery, gate, toggles) | Shipped, tested | skills + skillgate units |
 | Live-model qualification (real Ollama) | Shipped, receipted | `docs/evidence/qualification/` |
-| LLM memory consolidator | **Not ported** (extractive-only) | explicit fallback path |
 | Custom markdown agents (`task`) | **Not ported** (falls back to general-purpose) | explicit parse fallback |
 | XcodeMCPBridge dynamic tools | **Not ported** (direct pair is) | tools.rs note |
 | `putSessionSync`, PDF w/o `pdftotext` | **Not ported** | async fallback / textutil |

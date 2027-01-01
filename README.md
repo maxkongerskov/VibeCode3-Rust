@@ -71,6 +71,8 @@ renderer snapshots.
   (`mcp:task:start/cancel/list/clear` IPC with polling/TTL/progress events, `707e960`).
 - **52 built-in tools** (full AgentCore catalog at this revision): core file/shell/git tools,
   the edit cascade, `task` (subagents with explore/plan/general-purpose toolsets), the memory trio
+  (recall, extractive dream, and the opt-in LLM consolidator — `dreamLlm` in Settings, verbatim
+  Swift prompt, extractive fail-open on any model error),
   (hybrid recall with Swift's exact scoring, extractive dream consolidation), the xcode pair
   (`xcode_build` six sub-actions, `xcode_project_editor` — macOS platform-gated, `a10e008`),
   network fetchers (`web_search` with DDG fallback, `fetch_url`, `apple_docs`, `fetch_rss`),
@@ -232,8 +234,7 @@ exist); their JS twins that remained in `src/modules` are documented as referenc
 These return explicit errors/defaults in this build — they never pretend to work (each verified
 against the code at HEAD):
 
-- **Engine**: the LLM memory consolidator (dream runs extractive-only; `consolidate: true`
-  maps to the extractive path, `memory.rs`), custom markdown agents for the `task` tool
+- **Engine**: custom markdown agents for the `task` tool
   (`.vibecoder/agents/*.md` are listed by the workspace UI but unknown subagent types fall
   back to `general-purpose`), the XcodeMCPBridge dynamic tools (the direct `xcode_build`/
   `xcode_project_editor` pair is ported; the MCP bridge layer is not), and the `hello` wire
