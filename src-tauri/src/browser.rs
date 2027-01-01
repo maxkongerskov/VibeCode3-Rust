@@ -164,6 +164,11 @@ struct WebBoxState {
     /// Last known committed URL / title (the Swift's `pageState()`).
     current_url: String,
     current_title: String,
+    /// W8: per-session visit journal for page-initiated refusals — the
+    /// driver records them durably even though it is not the tool layer
+    /// that owns `record_visit`. `None` in tests and when no journal path
+    /// was supplied.
+    visit_journal: Option<PathBuf>,
 }
 
 /* ─────────────────────────────── the driver ───────────────────────────── */
@@ -199,6 +204,7 @@ impl WryBrowserDriver {
         sink: Arc<dyn EventSink>,
         project_root: PathBuf,
         policy: BrowserPolicy,
+        visit_journal: Option<PathBuf>,
     ) -> Self {
         Self {
             app,
@@ -207,7 +213,10 @@ impl WryBrowserDriver {
             sink,
             project_root,
             policy: Mutex::new(policy),
-            box_state: Arc::new(Mutex::new(WebBoxState::default())),
+            box_state: Arc::new(Mutex::new(WebBoxState {
+                visit_journal,
+                ..WebBoxState::default()
+            })),
         }
     }
 
@@ -735,21 +744,65 @@ fn decide_navigation(
         let _ = waiter.send(Err(BrowserError::HostNotAllowed(host)));
         return false;
     }
+    let visit_journal = state.visit_journal.clone();
     drop(state);
     // Page-initiated navigation (no load in flight): report it as a
     // refused visit line. Skip the empty page (Swift `refuse`:
     // about:blank is not reported).
     if url.as_str() != "about:blank" {
+        let detail = format!(
+            "blocked by this project's browsing allow-list — {} is not on the list",
+            if host.is_empty() { "no host" } else { &host }
+        );
+        // W8: the visit row is durable evidence — the driver journals
+        // page-initiated refusals too (it is not the tool layer that owns
+        // `record_visit`, so it carries its own journal path).
+        if let Some(path) = visit_journal.as_deref() {
+            let event = EventMessage::BrowserVisit {
+                id: Uuid::new_v4().to_string(),
+                url: url.to_string(),
+                host: host.clone(),
+                title: page_title.clone(),
+                ok: false,
+                detail: Some(detail.clone()),
+            };
+            match serde_json::to_string(&event) {
+                Ok(line) => {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    match std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        Ok(mut file) => {
+                            use std::io::Write;
+                            if let Err(error) = writeln!(file, "{line}") {
+                                eprintln!(
+                                    "browser visit journal append failed for {}: {error}",
+                                    path.display()
+                                );
+                            }
+                        }
+                        Err(error) => eprintln!(
+                            "browser visit journal open failed for {}: {error}",
+                            path.display()
+                        ),
+                    }
+                }
+                Err(error) => {
+                    eprintln!("browser visit serialization failed: {error}");
+                }
+            }
+        }
         sink.emit(EventMessage::BrowserVisit {
             id: Uuid::new_v4().to_string(),
             url: url.to_string(),
             host: host.clone(),
             title: page_title,
             ok: false,
-            detail: Some(format!(
-                "blocked by this project's browsing allow-list — {} is not on the list",
-                if host.is_empty() { "no host" } else { &host }
-            )),
+            detail: Some(detail),
         });
     }
     false
@@ -1027,6 +1080,7 @@ pub fn sync_session_driver(
     session: &HarnessSession,
     chat_key: &str,
     settings: Option<&BrowserSettings>,
+    visit_journal: Option<PathBuf>,
 ) {
     let Some(settings) = settings.filter(|settings| settings.enabled) else {
         registry.remove(chat_key);
@@ -1042,6 +1096,7 @@ pub fn sync_session_driver(
                 Arc::clone(session.sink()),
                 session.project_root_path().to_path_buf(),
                 BrowserPolicy::from_settings(settings),
+                visit_journal,
             ));
             registry.put(chat_key, driver);
         }
@@ -1085,6 +1140,7 @@ mod tests {
             allowed_hosts,
             current_url: String::new(),
             current_title: String::new(),
+            visit_journal: None,
         }))
     }
 
@@ -1137,6 +1193,35 @@ mod tests {
             &events[0],
             EventMessage::BrowserVisit { ok: false, host, .. } if host == "evil.example"
         ));
+    }
+
+    #[test]
+    fn denied_page_navigation_is_journaled_when_a_journal_path_is_set() {
+        // W8 (partial close): page-initiated refusals were broadcast-only —
+        // an emit failure lost them. With a journal path the driver
+        // records them durably too.
+        let temp = tempfile::tempdir().unwrap();
+        let journal = temp.path().join("engine/browser-visits-chat.jsonl");
+        let state = test_state(vec!["example.com".to_string()]);
+        state.lock().unwrap().visit_journal = Some(journal.clone());
+        let sink = Arc::new(CollectingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let sink: Arc<dyn EventSink> = sink.clone();
+        let allowed = decide_navigation(
+            &state,
+            &sink,
+            &Url::parse("https://evil.example/").unwrap(),
+        );
+        assert!(!allowed);
+        let rows: Vec<Value> = std::fs::read_to_string(&journal)
+            .expect("the driver must journal the page-initiated refusal")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("journal row is JSON"))
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["host"], "evil.example");
+        assert_eq!(rows[0]["ok"], false);
     }
 
     /* ── the Swift's JS, replicated exactly ───────────────────────── */

@@ -444,36 +444,57 @@ open with line-cited chains and fix lists in the audit docs.
   through a dependency symlink into the main checkout — nested gitignored dependency dirs are
   linked (bounded scan) and revert refuses paths under the linked names.
 
-**Open (ranked by the audits; details in the audit docs):**
+**Fixed in the Wave 12 close-out (2027-01-01, verified by
+`docs/evidence/wave12-verification.md`: 28 closed / 2 partial-at-verification, both partials
+since closed):**
 
-- T3: PreToolUse `updatedInput` is applied after authorization; grants/approvals/transcript can
-  describe a command that never ran (Swift re-authorizes the rewritten input).
-- T5: browser subresource fence not ported (WKWebView) — in-page network requests from an
-  allow-listed page are unfenced.
-- T6: host-seam `checkpoint.restore` takes an unvalidated `turnId` (path traversal to arbitrary
-  file write/delete); checkpoint store has no session scoping.
-- T7: CUA bundle-id rules silently unenforced (name-variant matching only).
-- T8: `memory action=read` bypasses the read confinement `read_file` enforces.
-- T9/W1: journal appends fire-and-forget (a lost row re-arms a stale safe point); the Swift
-  evidence layer (content digests, pid-liveness, effects-match) is not ported.
-- T10/T11: hook output ≥64 KiB converts deny→allow; unported-matcher skips write to a channel
-  nobody reads.
-- T12: cancelling settles an in-flight `ask_user` fail-open ("proceed with best judgment").
-- T13/T14: checkpoint capture failures ignored at call sites (Swift refuses the mutation); no
-  content hashes/fsync/locking on the checkpoint store.
-- T15/T16: SKILL.md toggle writes non-atomic; `end_turn_capture` failures discarded silently.
-- W2–W11 (would-mislead): rewind reports success without conversation restore when the snapshot
-  is missing; subagent "Always" grants dropped; MCP line reads unbounded before the budget;
-  lock-poison paths fabricate defaults; no `wait_approval` timeout; denied redirects surface as
-  "navigation timed out" after 20 s; `browser.visit` rows fire-and-forget; no-cua `acquire` arms
-  default-allow; memory/skills/checkpoint silent-degradation edges; compaction micro-edges.
-- Shell audit F6 sessions/projects granularity: session/project records still drop malformed
-  entries silently (per-record granularity is reasonable but mute).
-- Shell audit F9–F11, F13, F14, F16: gateway cursors memory-only (duplicate dispatch after
-  restart); loopback server slowloris; phantom automation runs; eviction ignores running jobs
-  and stale resolves answer `ok:true`; browser subresource fence / iframe-paint caveats still not
-  carried into §5's browser claims (F14); `run_git` has no timeout. F12's doc-drift rows (P2
-  "not yet ported" list, `types.ts:51` branch prefix) remain to be swept.
+- T10/T11/T12 (hooks, `b84b68d`): hook capture drains past the 64 KiB cap and records overflow
+  distinctly; CC `Tool(pattern)` matchers are parsed and evaluated (`HookMatcherRule` port with
+  alias/pattern/segment semantics) instead of silently skipped; non-fatal hook dispatch errors
+  and load notes surface as Info events / result notes; cancel settles an in-flight question
+  deterministically as "cancelled before the user answered" (biased select + drop-the-sender),
+  never "user dismissed — proceed with best judgment".
+- T13/T14/W2 (checkpoints, `8b1cc9b`): a failed checkpoint capture refuses the mutation at every
+  call site; the store has per-file sha256 integrity, fsync, and in-process + cross-process
+  locks; rewind without a conversation snapshot fails whole before any file is touched.
+- T15/T16/W10 (memory/skills, `f372c17`): SKILL.md toggles are atomic with a cross-process lock;
+  end-turn capture failures emit a visible Info event; corrupt memory index, persist failures,
+  unreadable SKILL.md, truncation and toggle-of-unknown-skill all fail loud. The verifier's W10
+  residual (symlink restore) is closed on top: symlinks are captured as links (target content
+  captured separately) and recreated as links on restore (`43a57d6` + follow-up).
+- F3/F5/F6/F7/F8/F15 (store, `b4bf4b2`): session move/delete never orphan worktrees; export
+  paths are confined; corrupt/unreadable settings are preserved with an explicit error;
+  api-keys.json is 0600 from birth with checked chmod; fork reads under the mutation lock;
+  dependency symlinks are fenced and nested deps are linked.
+- T7/W4/W7/W8/W9/F14 (browser/CUA/MCP, `47bbe8c`): CUA rules match bundle ids (XML Info.plist
+  read + installed-app index, binary plists fall back to names); MCP transport reads are
+  process-capped (1 MiB lines, 8 MiB bodies) ahead of the prompt budget; a denied redirect fails
+  the pending load fast with HostNotAllowed instead of a fake 20 s timeout; tool-driven visit
+  rows are journaled per-session AND page-initiated refusals are journaled by the driver
+  (verifier's W8 residual closed); CUA audit drops are counted and surfaced with a recovery
+  marker row; policy-timing caveat carried into the top-level docs.
+- F9/F10/F11/F13/F16 (remote, `82b0832`): loopback reads/writes are deadline-bounded and the
+  token compare is constant-time; gateway cursors persist (atomic 0600); automations record a
+  run only after successful delivery and roll back on failure, and `session/new` waits 8 s
+  instead of answering the alias at 350 ms; eviction honors running jobs and pending rows, and
+  stale resolves return explicit errors; `run_git` has a 30 s timeout and `identity_args` checks
+  `user.name` and `user.email` independently.
+- Pre-v0.1.0 fixes for the record: T1/T2/T4 (`09bd30c`), T3/T6/T8/T9 (`9441e32`),
+  F1/F2/F4 (`50f5c36`).
+
+**Genuinely open (with reasons):**
+
+- T5: the browser subresource fence is upstream-blocked — wry exposes no WebKit content-rule
+  API. Documented in the module, the tool schema, §5 and the README; revisit when wry grows the
+  API or via a local proxy design.
+- W1: the Swift journal's evidence layer (content digests, pid-liveness, effects-match,
+  input-digest) is not ported — scheduled as a Wave 13 feature port.
+- F6 residual (accepted): session/project records still drop malformed entries silently;
+  per-record granularity was judged reasonable, the mute part stands.
+- F11 residual (accepted): the scheduler loop is process-bound with no explicit shutdown flag
+  (the phantom-run fix did not need one).
+- W9 residual (accepted): the no-cua `McpSessionHolder::acquire` guard is documentation-only;
+  production always passes a policy, drops are counted, and the wrapper is marked test-only.
 - JS suite: 98/396 tests (24.7%) exercise Node-only twin modules the shipped webview never
   loads; 4 tested-validator policies contradict the shipped Rust validator (key stripping vs
   refusal, `turn.resume` grammar, empty answers, input caps); 6 test-file headers cite

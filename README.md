@@ -260,13 +260,13 @@ against the code at HEAD):
   `vibe-bench` ([docs/benchmarks/performance.md](./docs/benchmarks/performance.md)); the
   Seatbelt fence integration path is driven by sandboxed tests in
   `crates/vibe-harness/tests/safety.rs`.
-- **Open audit findings**: the harness audit's remaining items — T7, T10–T16, W1–W11 —
-  and the shell audit's F3, F5–F11, F13–F16 are open with line-cited chains and fix lists
-  in `docs/evidence/audit-harness.md` and `docs/evidence/audit-shell.md`.
-  Fixed at HEAD: T1 (SafeBash wrapper peeling), T2 (seatbelt store lockdown), T3 (hook
-  `updatedInput` re-authorization), T4 (MCP risk scope), T5 (documented + test-pinned),
-  T6 (turnId path validation), T8 (memory read confinement), T9 (journal poisoning),
-  F1 (worktree branch prefix), F2 (ACP journal atomic writes), F4 (store mutation lock).
+- **Open audit findings**: the audits' 30 open items from 2026-12-31 are closed and
+  independently verified (`docs/evidence/wave12-verification.md`: 28 closed on first pass, the
+  2 partials — W8's driver-journaled refusals and W10's symlink restore — closed on top). The
+  only genuinely open items are T5 (browser subresource fence — upstream-blocked, documented),
+  W1 (the Swift journal's evidence layer — scheduled for the feature wave), and three accepted
+  residuals (F6 per-record granularity, F11's process-bound scheduler, W9's doc-only no-cua
+  guard) — all line-cited in `docs/ARCHITECTURE.md` §11.
 
 See [docs/evidence/INDEX.md](./docs/evidence/INDEX.md) for the claim-to-evidence map, and
 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for boundaries, invariants, capability status,

@@ -35,6 +35,15 @@ struct StoredFile {
     /// snapshot back over a user file.
     #[serde(default)]
     before_sha256: String,
+    /// The path was a symbolic link at capture time (W10): restore
+    /// recreates the link instead of writing content through it, so a
+    /// symlink replaced by a regular file between capture and restore is
+    /// restored as a link, not left as a stray file.
+    #[serde(default)]
+    was_symlink: bool,
+    /// The link's target when `was_symlink` (W10).
+    #[serde(default)]
+    symlink_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -158,6 +167,35 @@ pub fn sha256_hex(text: &str) -> String {
     hasher.update(text.as_bytes());
     hex::encode(hasher.finalize())
 }
+
+/// Recreate a captured symbolic link (W10): whatever now sits at `path`
+/// (a replaced regular file, a different link) is removed first, then the
+/// recorded target is linked again.
+#[cfg(unix)]
+fn restore_symlink(path: &Path, target: Option<&str>) -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let Some(target) = target else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the snapshot does not record the link target",
+        ));
+    };
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::remove_file(path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    symlink(target, path)
+}
+
+#[cfg(not(unix))]
+fn restore_symlink(path: &Path, _target: Option<&str>) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlink restore is not supported on this platform",
+    ))
+}
+
 
 impl CheckpointStore {
     pub fn new(store_dir: &Path, project_root: &Path) -> Self {
@@ -288,9 +326,42 @@ impl CheckpointStore {
     /// return must refuse the mutation at the call site (T13, Swift parity:
     /// "Checkpoint persistence failed before mutation … No changes were made.").
     pub fn capture_before(&self, turn_id: &str, path: &Path) -> bool {
+        self.capture_before_inner(turn_id, path, 0)
+    }
+
+    fn capture_before_inner(&self, turn_id: &str, path: &Path, depth: usize) -> bool {
+        const MAX_SYMLINK_DEPTH: usize = 3;
+        if depth > MAX_SYMLINK_DEPTH {
+            return false;
+        }
         let abs = absolute_lexical(path);
+        let is_symlink_path = fs::symlink_metadata(&abs)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        // W10: a symbolic link's TARGET content is part of the pre-state —
+        // what the user sees through the link. Capture it first (deduped by
+        // its own path) so restore can put the target back, then record the
+        // link identity itself under the link's lexical path.
+        if is_symlink_path {
+            if let Ok(target) = fs::read_link(&abs) {
+                let target_abs = if target.is_absolute() {
+                    target
+                } else {
+                    abs.parent()
+                        .map(|parent| parent.join(&target))
+                        .unwrap_or(target)
+                };
+                if !self.capture_before_inner(turn_id, &target_abs, depth + 1) {
+                    return false;
+                }
+            }
+        }
         let canonical = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-        let path_key = canonical.to_string_lossy().to_string();
+        let path_key = if is_symlink_path {
+            abs.to_string_lossy().to_string()
+        } else {
+            canonical.to_string_lossy().to_string()
+        };
         // T14: hold the store locks across the whole load→mutate→save cycle
         // so two captures against the same turn (parent and subagent
         // threads share the store clone and turn id) cannot interleave and
@@ -299,23 +370,38 @@ impl CheckpointStore {
             return false;
         };
         let mut checkpoint = self.load_or_create(turn_id);
-        if checkpoint
-            .files
-            .iter()
-            .any(|file| absolute_lexical(Path::new(&file.path)) == canonical)
-        {
+        // W10: dedupe is scoped by entry kind — a symlink capture dedupes
+        // on its lexical path, a regular-file capture on the canonical
+        // target path. A shared check would let the target entry satisfy
+        // the link capture (or vice versa) and silently drop one of them.
+        let already_captured = checkpoint.files.iter().any(|file| {
+            if is_symlink_path {
+                file.was_symlink && absolute_lexical(Path::new(&file.path)) == abs
+            } else {
+                !file.was_symlink && absolute_lexical(Path::new(&file.path)) == canonical
+            }
+        });
+        if already_captured {
             return true;
         }
 
         let metadata = fs::symlink_metadata(&abs).ok();
         let exists = metadata.is_some();
         let is_directory = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        // W10: a symbolic link is snapshotted as a link — its own path is
+        // the identity that matters, and restore recreates the link
+        // instead of writing content through it (which would leave a
+        // replaced symlink's regular file in place while the report
+        // claimed the canonical path was restored).
+        let is_symlink = metadata.as_ref().is_some_and(|m| m.file_type().is_symlink());
         let mut skipped = false;
         let mut skip_reason = None;
         let mut before = String::new();
         if is_directory {
             skipped = true;
             skip_reason = Some("directory".to_string());
+        } else if is_symlink {
+            // No content read: the link target is the whole pre-state.
         } else if exists {
             match metadata.as_ref().map(|m| m.len()).unwrap_or(0) {
                 size if size > MAX_SNAPSHOT_BYTES => {
@@ -337,6 +423,13 @@ impl CheckpointStore {
                 },
             }
         }
+        let symlink_target = if is_symlink {
+            fs::read_link(&abs)
+                .ok()
+                .map(|target| target.to_string_lossy().to_string())
+        } else {
+            None
+        };
         checkpoint.files.push(StoredFile {
             path: path_key,
             existed: exists,
@@ -345,6 +438,8 @@ impl CheckpointStore {
             skip_reason,
             before: before.clone(),
             before_sha256: sha256_hex(&before),
+            was_symlink: is_symlink,
+            symlink_target,
         });
         self.save(&checkpoint)
     }
@@ -451,6 +546,19 @@ impl CheckpointStore {
                         report.failed.push((file.path.clone(), error.to_string()));
                         continue;
                     }
+                }
+                // W10: a symlinked path is restored as a link (its own
+                // pre-state), never by writing content through it — that
+                // would leave a replaced symlink's regular file in place
+                // while the report claimed the link was restored.
+                if file.was_symlink {
+                    match restore_symlink(&path, file.symlink_target.as_deref()) {
+                        Ok(_) => report.restored_paths.push(file.path.clone()),
+                        Err(error) => {
+                            report.failed.push((file.path.clone(), error.to_string()))
+                        }
+                    }
+                    continue;
                 }
                 match fs::write(&path, &file.before) {
                     Ok(_) => report.restored_paths.push(file.path.clone()),
@@ -649,6 +757,8 @@ mod tests {
                 existed: true,
                 is_directory: false,
                 skipped: false,
+                was_symlink: false,
+                symlink_target: None,
                 skip_reason: None,
                 before: "pwned\n".to_string(),
                 before_sha256: sha256_hex("pwned\n"),
@@ -800,6 +910,63 @@ mod tests {
         assert!(report.failed.is_empty(), "{}", report.message());
         assert_eq!(fs::read_to_string(&a).unwrap(), "a-before\n");
         assert!(checkpoints.list()[0].restored);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_recreates_a_replaced_symlink_as_a_link() {
+        // W10: a symlink captured before a turn must come back as a link.
+        // Pre-fix the snapshot stored the target's content under the
+        // target's canonical path, so a symlink replaced by a regular
+        // file between capture and restore stayed a regular file while
+        // the report claimed the (canonical) path was restored.
+        let temp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(&temp.path().join("store"), temp.path());
+        let target = temp.path().join("target.txt");
+        fs::write(&target, "real content").unwrap();
+        let link = temp.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(store.capture_before("t-sym", &link));
+
+        // Replace the link with a regular file.
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "replaced regular").unwrap();
+
+        let report = store.restore(Some("t-sym"), false).unwrap();
+        assert!(
+            report.restored_paths.iter().any(|p| p.ends_with("link.txt")),
+            "{}",
+            report.message()
+        );
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_symlink(), "the link must be restored as a link");
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "real content");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_recreates_an_unchanged_symlink_as_a_link() {
+        // Even when the symlink survived the turn intact, restore must
+        // recreate the link (removing and relinking), never write the
+        // target's content through the link path.
+        let temp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(&temp.path().join("store"), temp.path());
+        let target = temp.path().join("target.txt");
+        fs::write(&target, "before").unwrap();
+        let link = temp.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(store.capture_before("t-sym", &link));
+        // The turn edits the TARGET through the link.
+        fs::write(&target, "after").unwrap();
+
+        let report = store.restore(Some("t-sym"), false).unwrap();
+        assert!(report.restored_paths.iter().any(|p| p.ends_with("link.txt")));
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "before");
     }
 
     #[test]

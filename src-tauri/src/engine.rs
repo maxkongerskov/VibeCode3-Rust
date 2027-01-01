@@ -286,12 +286,20 @@ pub async fn engine_start(state: &AppState, app: &AppHandle, args: &[Value]) -> 
     // is on (Swift `syncBrowserDriver` on session start): the harness
     // fails every browser tool closed until this is injected.
     let engine_settings = settings_or_default(input.engine.clone());
+    let visit_journal = Some(
+        state
+            .store
+            .store_path()
+            .join("engine")
+            .join(format!("browser-visits-{}.jsonl", session_for_driver.id())),
+    );
     crate::browser::sync_session_driver(
         app,
         &state.browser_drivers,
         &session_for_driver,
         &chat_key,
         engine_settings.browser.as_ref(),
+        visit_journal,
     );
     let mut reply = json!({
         "ok": true,
@@ -530,12 +538,20 @@ pub async fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -
                     // re-install/refresh when browsing stays on, shut the
                     // webview down when it went off (the harness clears its
                     // own driver slot inside `update_settings`).
+                    let visit_journal = Some(
+                        state
+                            .store
+                            .store_path()
+                            .join("engine")
+                            .join(format!("browser-visits-{}.jsonl", session.id())),
+                    );
                     crate::browser::sync_session_driver(
                         app,
                         &state.browser_drivers,
                         &session,
                         &chat_key,
                         Some(&report.browser),
+                        visit_journal,
                     );
                     json!({"ok": true, "report": serde_json::to_value(report).unwrap_or(Value::Null)})
                 }
