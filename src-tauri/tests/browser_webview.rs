@@ -265,6 +265,7 @@ mod smoke {
             sink.clone(),
             std::path::PathBuf::from("/tmp/vibecode3-browser-smoke"),
             policy,
+            None,
         );
 
         /* 1 — the fail-closed gates, before any window exists. */
