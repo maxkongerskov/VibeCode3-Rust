@@ -2851,15 +2851,25 @@ fn status_summary(report: &crate::checkpoints::RestoreReport) -> String {
 
 // ─────────────────────────────── dispatcher ──────────────────────────────
 
+pub(crate) struct PreToolGateOutcome {
+    /// The effective input after any hook rewrite (`None` = original stands).
+    pub rewritten: Option<Value>,
+    /// Non-fatal hook diagnostics — dispatch `errors` and `unported` the
+    /// caller previously dropped on the floor (T11). Callers surface each
+    /// as an Info event (engine) or a result note (subagents) so a deny
+    /// hook behind an unported matcher is never a silent no-op.
+    pub notes: Vec<String>,
+}
+
 /// PreToolUse hook gate (Swift `ToolRegistry.authorizedInput`): dispatch the
 /// PreToolUse hooks for `name` against the parsed `args` and return the
 /// effective input.
 ///
 /// * `Err(reason)` — a hook denied the call or asked for approval; both
 ///   fail closed (the caller turns the reason into an error outcome).
-/// * `Ok(None)` — no (parseable) `updatedInput` rewrite; the model's
-///   original arguments stand.
-/// * `Ok(Some(args))` — the hook rewrote the arguments.
+/// * `Ok(gate)` — `gate.rewritten` is `None` when there is no (parseable)
+///   `updatedInput` rewrite, `Some(args)` when the hook rewrote the
+///   arguments; `gate.notes` carries any non-fatal hook diagnostics.
 ///
 /// Callers must run this **before** the permission check executes the tool
 /// and re-run `authorize` on the rewritten input when it differs (Swift
@@ -2871,7 +2881,7 @@ pub(crate) async fn pre_tool_use_gate(
     runtime: &ToolRuntime,
     name: &str,
     args: &Value,
-) -> Result<Option<Value>, String> {
+) -> Result<PreToolGateOutcome, String> {
     let pre = runtime
         .hooks
         .dispatch(crate::hooks::HookEvent::PreToolUse, Some(name), args)
@@ -2879,19 +2889,22 @@ pub(crate) async fn pre_tool_use_gate(
     if let Some(reason) = pre.blocking_reason() {
         return Err(reason.to_string());
     }
-    match pre
+    let mut notes = pre.errors.clone();
+    notes.extend(pre.unported.iter().cloned());
+    let rewritten = match pre
         .updated_input_json
         .as_deref()
         .filter(|json| !json.trim().is_empty())
     {
         Some(updated) => match serde_json::from_str::<Value>(updated) {
-            Ok(Value::Object(map)) => Ok(Some(Value::Object(map))),
+            Ok(Value::Object(map)) => Some(Value::Object(map)),
             // An unparseable rewrite is dropped, not fatal (port parity:
             // the original dispatch site behaved the same way).
-            _ => Ok(None),
+            _ => None,
         },
-        None => Ok(None),
-    }
+        None => None,
+    };
+    Ok(PreToolGateOutcome { rewritten, notes })
 }
 
 pub async fn execute_tool(

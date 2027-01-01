@@ -579,14 +579,7 @@ impl HookDispatcher {
         let mut saw_ask = false;
 
         for group in self.groups_for(HookEvent::PreToolUse) {
-            match matcher_matches(group.matcher.as_deref(), tool) {
-                MatcherOutcome::RuleSyntax => {
-                    outcome.unported.push(format!(
-                        "matcher rule-syntax not ported (AgentCore Safety/HookMatcher + PermissionRuleMatch): '{}' group skipped",
-                        group.matcher.as_deref().unwrap_or_default()
-                    ));
-                    continue;
-                }
+            match matcher_matches(group.matcher.as_deref(), tool, payload_str) {
                 MatcherOutcome::NoMatch => continue,
                 MatcherOutcome::Match => {}
             }
@@ -716,14 +709,7 @@ impl HookDispatcher {
         let mut lines = vec![header];
 
         for group in self.groups_for(event) {
-            match matcher_matches(group.matcher.as_deref(), subject) {
-                MatcherOutcome::RuleSyntax => {
-                    outcome.unported.push(format!(
-                        "matcher rule-syntax not ported (AgentCore Safety/HookMatcher + PermissionRuleMatch): '{}' group skipped",
-                        group.matcher.as_deref().unwrap_or_default()
-                    ));
-                    continue;
-                }
+            match matcher_matches(group.matcher.as_deref(), subject, payload_str) {
                 MatcherOutcome::NoMatch => continue,
                 MatcherOutcome::Match => {}
             }
@@ -775,14 +761,7 @@ impl HookDispatcher {
         };
 
         for group in self.groups_for(HookEvent::Stop) {
-            match matcher_matches(group.matcher.as_deref(), payload_str) {
-                MatcherOutcome::RuleSyntax => {
-                    outcome.unported.push(format!(
-                        "matcher rule-syntax not ported (AgentCore Safety/HookMatcher + PermissionRuleMatch): '{}' group skipped",
-                        group.matcher.as_deref().unwrap_or_default()
-                    ));
-                    continue;
-                }
+            match matcher_matches(group.matcher.as_deref(), payload_str, payload_str) {
                 MatcherOutcome::NoMatch => continue,
                 MatcherOutcome::Match => {}
             }
@@ -1182,10 +1161,6 @@ fn parse_deny_tools(text: &str) -> Vec<String> {
 enum MatcherOutcome {
     Match,
     NoMatch,
-    /// CC `Tool(pattern)` rule syntax — routed in AgentCore to
-    /// Safety/HookMatcher.swift, not ported; the group is skipped with an
-    /// explicit reason.
-    RuleSyntax,
 }
 
 /// AgentCore `HookMatcherRule.isRuleSyntax`: balanced parentheses.
@@ -1215,9 +1190,319 @@ fn is_rule_syntax(matcher: Option<&str>) -> bool {
 /// AgentCore `matcherMatches`: empty/`*`/absent → all; `a|b`/`a,b` exact
 /// list; safe single token → exact; else unanchored regex with exact-string
 /// fallback when the regex does not compile.
-fn matcher_matches(matcher: Option<&str>, tool_name: &str) -> MatcherOutcome {
+/// One parsed `Tool(pattern)` matcher rule (AgentCore
+/// `HookMatcherRule`): an optional tool name plus an optional pattern
+/// matched against the payload subject.
+#[derive(Debug, Clone, PartialEq)]
+struct HookMatcherRule {
+    tool_name: Option<String>,
+    pattern: Option<String>,
+}
+
+impl HookMatcherRule {
+    /// Parse a whole matcher string into rules (Swift `HookMatcherRule.parse`):
+    /// split on top-level `|`/`,` separators (parentheses protected), each
+    /// part parsed as `Name(pattern)` or a bare token.
+    fn parse(matcher: Option<&str>) -> Vec<HookMatcherRule> {
+        let Some(raw) = matcher.map(str::trim).filter(|raw| !raw.is_empty() && *raw != "*") else {
+            return vec![HookMatcherRule {
+                tool_name: None,
+                pattern: None,
+            }];
+        };
+        let parts = split_top_level(raw);
+        if parts.is_empty() {
+            return vec![HookMatcherRule {
+                tool_name: None,
+                pattern: None,
+            }];
+        }
+        parts.into_iter().map(|part| parse_rule_part(&part)).collect::<Vec<_>>()
+    }
+
+    /// Does this rule match the fired tool and (when a pattern is present)
+    /// the payload? Fail-closed: a rule WITH a pattern never matches when
+    /// payload is nil; a rule naming a tool never matches when the event has
+    /// no tool subject.
+    fn matches(&self, invoked_tool: Option<&str>, payload: Option<&str>) -> bool {
+        if let Some(tool_name) = &self.tool_name {
+            let Some(invoked) = invoked_tool else {
+                return false;
+            };
+            if !tool_names_match(tool_name, invoked) {
+                return false;
+            }
+        }
+        if let Some(pattern) = &self.pattern {
+            let Some(payload) = payload else {
+                return false;
+            };
+            return command_matches(
+                &Self::command_subject(payload),
+                pattern,
+            );
+        }
+        true
+    }
+
+    /// Evaluate a whole matcher string: any parsed rule matching → true.
+    fn matches_str(matcher: Option<&str>, tool_name: Option<&str>, payload: Option<&str>) -> bool {
+        Self::parse(matcher)
+            .iter()
+            .any(|rule| rule.matches(tool_name, payload))
+    }
+
+    /// Pattern-match subject extraction: tool-input JSON exposes `command`
+    /// (shell tools) or `file_path`/`path` (file tools); anything else
+    /// matches against the raw payload text.
+    fn command_subject(payload: &str) -> String {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(payload) {
+            for key in ["command", "file_path", "path"] {
+                if let Some(text) = map.get(key).and_then(Value::as_str) {
+                    return text.to_string();
+                }
+            }
+        }
+        payload.to_string()
+    }
+}
+
+fn split_top_level(raw: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut depth: i32 = 0;
+    for ch in raw.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                current.push(ch);
+            }
+            '|' | ',' if depth == 0 => {
+                parts.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    parts.push(current.trim().to_string());
+    parts.into_iter().filter(|part| !part.is_empty()).collect()
+}
+
+fn parse_rule_part(part: &str) -> HookMatcherRule {
+    let Some(open) = part.find('(') else {
+        return HookMatcherRule {
+            tool_name: Some(part.trim().to_string()),
+            pattern: None,
+        };
+    };
+    let name = part[..open].trim().to_string();
+    let mut inner = &part[open + 1..];
+    if inner.ends_with(')') {
+        inner = &inner[..inner.len() - 1];
+    }
+    let pattern = inner.trim();
+    HookMatcherRule {
+        tool_name: if name.is_empty() { None } else { Some(name) },
+        pattern: if pattern.is_empty() {
+            None
+        } else {
+            Some(pattern.to_string())
+        },
+    }
+}
+
+/// `PermissionRuleMatch.toolNamesMatch`: exact, alias group, or the
+/// Claude-tool-name mapping (case-insensitive, `Name(...)` stripped).
+fn tool_names_match(rule_tool: &str, invoked: &str) -> bool {
+    if rule_tool == invoked {
+        return true;
+    }
+    const ALIASES: &[(&str, &[&str])] = &[
+        ("run_shell", &["run_shell", "run_shell_command", "Bash", "bash"]),
+        (
+            "run_shell_command",
+            &["run_shell", "run_shell_command", "Bash", "bash"],
+        ),
+        ("Bash", &["run_shell", "run_shell_command", "Bash", "bash"]),
+        ("bash", &["run_shell", "run_shell_command", "Bash", "bash"]),
+        ("fetch_url", &["fetch_url", "WebFetch", "webfetch"]),
+        ("WebFetch", &["fetch_url", "WebFetch", "webfetch"]),
+        ("web_search", &["web_search", "WebSearch", "websearch"]),
+        ("WebSearch", &["web_search", "WebSearch", "websearch"]),
+    ];
+    if let Some((_, group)) = ALIASES.iter().find(|(name, _)| *name == rule_tool) {
+        if group.contains(&invoked) {
+            return true;
+        }
+    }
+    map_claude_tool_name(rule_tool).is_some_and(|mapped| mapped == invoked)
+}
+
+/// `PermissionRuleMatch.mapClaudeToolName`: the Claude tool-name table
+/// (case-insensitive, `Name(...)` stripped); underscore names pass through.
+fn map_claude_tool_name(raw: &str) -> Option<String> {
+    let name = raw.split('(').next().unwrap_or(raw);
+    match name.to_ascii_lowercase().as_str() {
+        "read" | "readfile" => Some("read_file".to_string()),
+        "write" | "writefile" => Some("write_file".to_string()),
+        "edit" | "editfile" | "multiedit" => Some("edit_file".to_string()),
+        "bash" | "shell" => Some("run_shell".to_string()),
+        "grep" => Some("grep_code".to_string()),
+        "glob" => Some("glob_files".to_string()),
+        "ls" | "list" => Some("list_directory".to_string()),
+        "webfetch" | "fetch" => Some("fetch_url".to_string()),
+        "websearch" => Some("web_search".to_string()),
+        "task" | "agent" => Some("task".to_string()),
+        _ if name.contains('_') || name.contains("__") => Some(name.to_string()),
+        _ => None,
+    }
+}
+
+/// `PermissionRuleMatch.commandMatches`: prefix/`:*` rules and `*` wildcard
+/// rules, evaluated against the full command and each shell segment.
+fn command_matches(command: &str, rule_content: &str) -> bool {
+    let content = rule_content.trim();
+    if content.is_empty() {
+        return true;
+    }
+    let subjects = command_subjects(command);
+    if content.ends_with(":*") || !content.contains('*') {
+        let prefix = strip_prefix_marker(content);
+        return subjects.iter().any(|subject| command_has_prefix(subject, &prefix));
+    }
+    subjects.iter().any(|subject| wildcard_matches(content, subject))
+}
+
+fn command_has_prefix(command: &str, prefix: &str) -> bool {
+    let subject = command.trim();
+    subject == prefix || subject.starts_with(&format!("{prefix} ")) || subject.starts_with(&format!("{prefix}\t"))
+}
+
+fn strip_prefix_marker(raw: &str) -> String {
+    let t = raw.trim();
+    if t.ends_with(":*") {
+        t[..t.len() - 2].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn wildcard_matches(pattern: &str, subject: &str) -> bool {
+    // Split on '*', escape each literal part, join with '.*', anchor both
+    // ends (Swift `wildcardMatches` via NSRegularExpression).
+    let mut regex = String::from("^");
+    for (i, part) in pattern.split('*').enumerate() {
+        if i > 0 {
+            regex.push_str(".*");
+        }
+        regex.push_str(&regex::escape(part));
+    }
+    regex.push('$');
+    regex::Regex::new(&regex).is_ok_and(|re| re.is_match(subject))
+}
+
+/// The full command plus each shell segment as a candidate subject
+/// (Swift `commandSubjects` over `SafeBash.segments`).
+fn command_subjects(command: &str) -> Vec<String> {
+    let trimmed = command.trim().to_string();
+    let mut subjects = vec![trimmed];
+    for segment in shell_segments(command) {
+        let t = segment.trim().to_string();
+        if !t.is_empty() && !subjects.contains(&t) {
+            subjects.push(t);
+        }
+    }
+    subjects
+}
+
+/// `SafeBash.segments`: split on `&&`, `||`, `;`, `|`, and newlines outside
+/// quotes; backslash escapes preserved inside quotes.
+fn shell_segments(command: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escape {
+            current.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            current.push(ch);
+            escape = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            current.push(ch);
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == '&' && chars.peek() == Some(&'&') {
+                chars.next();
+                let t = current.trim().to_string();
+                if !t.is_empty() {
+                    parts.push(t);
+                }
+                current.clear();
+                continue;
+            }
+            if ch == '|' && chars.peek() == Some(&'|') {
+                chars.next();
+                let t = current.trim().to_string();
+                if !t.is_empty() {
+                    parts.push(t);
+                }
+                current.clear();
+                continue;
+            }
+            if matches!(ch, ';' | '|' | '\n') {
+                let t = current.trim().to_string();
+                if !t.is_empty() {
+                    parts.push(t);
+                }
+                current.clear();
+                continue;
+            }
+        }
+        current.push(ch);
+    }
+    let t = current.trim().to_string();
+    if !t.is_empty() {
+        parts.push(t);
+    }
+    if parts.is_empty() {
+        vec![command.trim().to_string()]
+    } else {
+        parts
+    }
+}
+
+fn matcher_matches(matcher: Option<&str>, tool_name: &str, payload: &str) -> MatcherOutcome {
     if is_rule_syntax(matcher) {
-        return MatcherOutcome::RuleSyntax;
+        // CC `Tool(pattern)` rule syntax (AgentCore `HookMatcherRule`):
+        // evaluate the parsed rules against the tool and payload instead
+        // of skipping the group — a deny hook behind a rule matcher must
+        // still run (T11).
+        return if HookMatcherRule::matches_str(matcher, Some(tool_name), Some(payload)) {
+            MatcherOutcome::Match
+        } else {
+            MatcherOutcome::NoMatch
+        };
     }
     let Some(raw) = matcher.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return MatcherOutcome::Match;
@@ -2002,61 +2287,155 @@ mod tests {
 
     #[test]
     fn matcher_semantics_match_swift() {
-        use MatcherOutcome::{Match, NoMatch, RuleSyntax};
+        use MatcherOutcome::{Match, NoMatch};
         // Empty / absent / "*" match everything.
-        assert!(matches!(matcher_matches(None, "run_shell"), Match));
-        assert!(matches!(matcher_matches(Some(""), "run_shell"), Match));
-        assert!(matches!(matcher_matches(Some("   "), "run_shell"), Match));
-        assert!(matches!(matcher_matches(Some("*"), "anything"), Match));
-        // Exact tool-name match.
+        assert!(matches!(matcher_matches(None, "run_shell", "{}"), Match));
+        assert!(matches!(matcher_matches(Some(""), "run_shell", "{}"), Match));
         assert!(matches!(
-            matcher_matches(Some("run_shell"), "run_shell"),
+            matcher_matches(Some("   "), "run_shell", "{}"),
             Match
         ));
         assert!(matches!(
-            matcher_matches(Some("run_shell"), "read_file"),
+            matcher_matches(Some("*"), "anything", "{}"),
+            Match
+        ));
+        // Exact tool-name match.
+        assert!(matches!(
+            matcher_matches(Some("run_shell"), "run_shell", "{}"),
+            Match
+        ));
+        assert!(matches!(
+            matcher_matches(Some("run_shell"), "read_file", "{}"),
             NoMatch
         ));
         // `a|b` and `a,b` exact alternatives.
         assert!(matches!(
-            matcher_matches(Some("run_shell|edit_file"), "edit_file"),
+            matcher_matches(Some("run_shell|edit_file"), "edit_file", "{}"),
             Match
         ));
         assert!(matches!(
-            matcher_matches(Some("run_shell, edit_file"), "run_shell"),
+            matcher_matches(Some("run_shell, edit_file"), "run_shell", "{}"),
             Match
         ));
         assert!(matches!(
-            matcher_matches(Some("run_shell|edit_file"), "grep_code"),
+            matcher_matches(Some("run_shell|edit_file"), "grep_code", "{}"),
             NoMatch
         ));
         // Unanchored regex otherwise.
         assert!(matches!(
-            matcher_matches(Some("run_.*"), "run_shell"),
+            matcher_matches(Some("run_.*"), "run_shell", "{}"),
             Match
         ));
-        assert!(matches!(matcher_matches(Some("^run$"), "run"), Match));
         assert!(matches!(
-            matcher_matches(Some("^run$"), "run_shell"),
+            matcher_matches(Some("^run$"), "run", "{}"),
+            Match
+        ));
+        assert!(matches!(
+            matcher_matches(Some("^run$"), "run_shell", "{}"),
             NoMatch
         ));
         // Invalid regex falls back to exact comparison.
-        assert!(matches!(matcher_matches(Some("([invalid"), "x"), NoMatch));
         assert!(matches!(
-            matcher_matches(Some("run_shell("), "run_shell("),
+            matcher_matches(Some("([invalid"), "x", "{}"),
+            NoMatch
+        ));
+        assert!(matches!(
+            matcher_matches(Some("run_shell("), "run_shell(", "{}"),
             Match
         ));
-        // Balanced-paren rule syntax is detected and routed as unported.
+    }
+
+    #[test]
+    fn hook_matcher_rules_evaluate_tool_and_pattern() {
+        use MatcherOutcome::{Match, NoMatch};
+        // CC `Tool(pattern)` rules (AgentCore `HookMatcherRule`, T11): the
+        // alias `Bash` names `run_shell`, and the pattern filters on the
+        // payload's `command` subject.
         assert!(matches!(
-            matcher_matches(Some("Bash(git *)"), "run_shell"),
-            RuleSyntax
+            matcher_matches(
+                Some("Bash(git *)"),
+                "run_shell",
+                r#"{"command": "git status"}"#
+            ),
+            Match
         ));
         assert!(matches!(
-            matcher_matches(Some("Write(save *)"), "write_file"),
-            RuleSyntax
+            matcher_matches(
+                Some("Bash(git *)"),
+                "run_shell",
+                r#"{"command": "npm install"}"#
+            ),
+            NoMatch
         ));
-        // Unbalanced parens are not rule syntax (AgentCore `isRuleSyntax`).
-        assert!(!matches!(matcher_matches(Some("a)b("), "a"), RuleSyntax));
+        // `: *` prefix marker: `git` matches `git` and `git …` but not
+        // `gitx`.
+        assert!(matches!(
+            matcher_matches(
+                Some("Bash(git:*)"),
+                "run_shell",
+                r#"{"command": "git log --oneline"}"#
+            ),
+            Match
+        ));
+        assert!(matches!(
+            matcher_matches(
+                Some("Bash(git:*)"),
+                "run_shell",
+                r#"{"command": "gitx"}"#
+            ),
+            NoMatch
+        ));
+        // Segment splitting: the rule matches any shell segment.
+        assert!(matches!(
+            matcher_matches(
+                Some("Bash(git *)"),
+                "run_shell",
+                r#"{"command": "npm install && git status"}"#
+            ),
+            Match
+        ));
+        // File tools match on `file_path`; `Edit` maps to `edit_file`.
+        assert!(matches!(
+            matcher_matches(
+                Some("Edit(**/*.rs)"),
+                "edit_file",
+                r#"{"file_path": "src/lib.rs"}"#
+            ),
+            Match
+        ));
+        assert!(matches!(
+            matcher_matches(
+                Some("Edit(**/*.rs)"),
+                "edit_file",
+                r#"{"file_path": "src/lib.ts"}"#
+            ),
+            NoMatch
+        ));
+        // Fail-closed: a rule with a pattern never matches with no payload.
+        assert!(matches!(
+            matcher_matches(Some("Bash(git *)"), "run_shell", "{}"),
+            NoMatch
+        ));
+        // Top-level split: `Bash(git *)|Read` matches either rule.
+        assert!(matches!(
+            matcher_matches(
+                Some("Bash(git *)|Read"),
+                "read_file",
+                r#"{"file_path": "x"}"#
+            ),
+            Match
+        ));
+        // A rule naming a tool that does not exist never matches (Swift
+        // fail-closed): `run_(shell|cmd)` parses as tool `run_`, not a
+        // regex — the group still runs, it just never fires.
+        assert!(matches!(
+            matcher_matches(
+                Some("run_(shell|cmd)"),
+                "run_shell",
+                r#"{"command": "shell"}"#
+            ),
+            NoMatch
+        ));
     }
 
     #[tokio::test]
@@ -2555,16 +2934,30 @@ mod tests {
     // ── unported behavior is explicit ──
 
     #[tokio::test]
-    async fn rule_syntax_matcher_group_is_skipped_with_reason() {
-        let dispatcher = HookDispatcher::from_value(pre_hook("echo never", Some("Bash(git *)")));
-        let outcome = dispatcher
-            .dispatch(HookEvent::PreToolUse, Some("run_shell"), &json!({}))
+    async fn rule_matcher_evaluates_tool_and_pattern() {
+        // T11: `Bash(git *)` is a rule, not a skip — the hook runs when
+        // the payload command matches and stays quiet otherwise.
+        let dispatcher = HookDispatcher::from_value(pre_hook("echo git-hit", Some("Bash(git *)")));
+        let matched = dispatcher
+            .dispatch(
+                HookEvent::PreToolUse,
+                Some("run_shell"),
+                &json!({"command": "git status"}),
+            )
             .await;
-        assert!(!outcome.ran_any());
-        assert_eq!(outcome.decision, Some(HookDecision::Allow));
-        assert_eq!(outcome.unported.len(), 1);
-        assert!(outcome.unported[0].contains("Bash(git *)"));
-        assert!(outcome.unported[0].contains("rule-syntax not ported"));
+        assert_eq!(matched.runs.len(), 1);
+        assert_eq!(matched.runs[0].stdout.trim(), "git-hit");
+        assert!(matched.unported.is_empty());
+
+        let missed = dispatcher
+            .dispatch(
+                HookEvent::PreToolUse,
+                Some("run_shell"),
+                &json!({"command": "npm install"}),
+            )
+            .await;
+        assert!(!missed.ran_any());
+        assert!(missed.unported.is_empty());
     }
 
     // ── wire names ──

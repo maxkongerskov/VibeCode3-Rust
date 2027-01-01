@@ -485,7 +485,26 @@ impl HarnessSession {
         // SKILL.md, corrupt memory index) has no event stream to ride —
         // surface it through the report and drain it.
         session.report_skill_discovery_skips();
+        // T11: hook config load notes (unparsable groups, missing scripts)
+        // are surfaced at session start instead of being dead letters.
+        session.report_hook_load_notes();
         Ok(session)
+    }
+
+    /// T11: hook-config load notes are emitted on the session sink and
+    /// buffered for `inspect_capabilities` to append to its report — a
+    /// broken hook configuration must be discoverable, never silent.
+    fn report_hook_load_notes(&self) {
+        for note in self.hooks.load_notes() {
+            self.emit(EventMessage::Info {
+                message: format!("hook config: {note}"),
+            });
+            let mut buffer = self
+                .diagnostics
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            buffer.push(format!("hook config: {note}"));
+        }
     }
 
     /// W10: discovery skips from session construction and settings reads
@@ -2475,12 +2494,21 @@ impl HarnessSession {
         // PreToolUse hook gate: deny/ask fail closed; `updatedInput`
         // rewrites the arguments before execution (the gate moved here from
         // `execute_tool` so the rewrite is visible to authorization).
-        let rewritten = match crate::tools::pre_tool_use_gate(runtime, name, &args).await {
+        let gate = match crate::tools::pre_tool_use_gate(runtime, name, &args).await {
             Err(reason) => {
                 return (ToolOutcome::error(reason), arguments.to_string());
             }
-            Ok(rewritten) => rewritten,
+            Ok(gate) => gate,
         };
+        // T11: non-fatal hook diagnostics (errors, unported matchers) are
+        // surfaced as Info events — a deny hook behind an unported matcher
+        // must never be a silent no-op.
+        for note in &gate.notes {
+            self.emit(EventMessage::Info {
+                message: format!("hook note: {note}"),
+            });
+        }
+        let rewritten = gate.rewritten;
         // Authorization pass 2 — a changed input re-runs the permission
         // check on the rewritten arguments, with the grant key derived
         // from the *effective* call (Swift: "Grants apply to the reviewed

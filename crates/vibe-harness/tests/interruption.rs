@@ -1012,10 +1012,10 @@ async fn cancel_mid_question_settles_fail_closed_and_uncommits() {
     assert!(session.cancel());
     let events = collect_until_finished(&mut rx).await;
 
-    // Fail-closed either way the race lands: the desk's cancel_all answers
-    // the question with an empty string (the model is told the user
-    // dismissed it), or the cancel token beats the answer and the tool
-    // reports it was cancelled. Both mean: no answer is ever invented.
+    // T12: cancel settles the question deterministically as "cancelled
+    // before the user answered" — the previous empty-string settle ("User
+    // dismissed … Proceed with best judgment") was a fail-open race that
+    // blamed the user and let the turn continue.
     let tool_result = events
         .iter()
         .find_map(|event| match event {
@@ -1025,15 +1025,10 @@ async fn cancel_mid_question_settles_fail_closed_and_uncommits() {
             _ => None,
         })
         .expect("ask_user tool result");
-    if tool_result.is_error {
-        assert!(tool_result
-            .content
-            .contains("ask_user: cancelled before the user answered."));
-    } else {
-        assert!(tool_result
-            .content
-            .contains("User dismissed the question without answering."));
-    }
+    assert!(tool_result.is_error);
+    assert!(tool_result
+        .content
+        .contains("ask_user: cancelled before the user answered."));
     assert!(matches!(
         finished(&events),
         EventMessage::TurnFinished { reason, outcome: Some(TurnOutcome::Cancelled) }
