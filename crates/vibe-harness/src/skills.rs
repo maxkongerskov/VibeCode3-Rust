@@ -103,7 +103,14 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-fn scan_root(dir: &Path, scope: SkillScope, managed_root: Option<&Path>, out: &mut Vec<DiscoveredSkill>, seen: &mut HashSet<String>) {
+fn scan_root(
+    dir: &Path,
+    scope: SkillScope,
+    managed_root: Option<&Path>,
+    out: &mut Vec<DiscoveredSkill>,
+    seen: &mut HashSet<String>,
+    skips: &mut Vec<String>,
+) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -112,7 +119,26 @@ fn scan_root(dir: &Path, scope: SkillScope, managed_root: Option<&Path>, out: &m
     dirs.sort();
     for skill_dir in dirs {
         let candidate = skill_dir.join("SKILL.md");
-        let Ok(text) = fs::read_to_string(&candidate) else { continue };
+        // W10: a SKILL.md that exists but cannot be read (permissions,
+        // invalid UTF-8) used to vanish from discovery with no trace — the
+        // skill silently disappeared from every report. A directory with
+        // no SKILL.md at all is not a skill and stays unreported.
+        let text = match fs::read_to_string(&candidate) {
+            Ok(text) => text,
+            Err(error) => {
+                if candidate.exists() {
+                    let name = skill_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    skips.push(format!(
+                        "skill '{name}' at {} could not be read and was skipped from discovery: {error}",
+                        candidate.display()
+                    ));
+                }
+                continue;
+            }
+        };
         let parsed = parse_skill_md(&text, &skill_dir);
         let key = parsed.name.to_lowercase();
         if key.is_empty() || !seen.insert(key) {
@@ -353,19 +379,42 @@ pub fn discover_with_cua(
     worktree_root: Option<&Path>,
     include_cua: bool,
 ) -> Vec<DiscoveredSkill> {
+    let (skills, skips) = discover_in(project_root, worktree_root, home_dir(), include_cua);
+    // W10: an unreadable SKILL.md still cannot be offered, but the skip is
+    // never silent — outside a session the trace goes to stderr (the
+    // harness log); the engine's session entry point reports the same
+    // skips on the session sink and in the capabilities report.
+    for message in &skips {
+        eprintln!("vibe-harness: {message}");
+    }
+    skills
+}
+
+/// [`discover_in`] over the real home directory, returning the skip
+/// reasons alongside the skills — the engine's session entry points use
+/// this to surface unreadable SKILL.md files (W10) on their own sink and
+/// report instead of relying on stderr.
+pub fn discover_in_public(
+    project_root: &Path,
+    worktree_root: Option<&Path>,
+    include_cua: bool,
+) -> (Vec<DiscoveredSkill>, Vec<String>) {
     discover_in(project_root, worktree_root, home_dir(), include_cua)
 }
 
 /// Test seam for [`discover_with_cua`]: the home roots come from the
-/// caller, so precedence tests never touch the real `$HOME`.
+/// caller, so precedence tests never touch the real `$HOME`. Also returns
+/// the human-readable skip reasons for skills that exist but could not be
+/// read (W10 — unreadable SKILL.md must leave a trace).
 fn discover_in(
     project_root: &Path,
     worktree_root: Option<&Path>,
     home: Option<PathBuf>,
     include_cua: bool,
-) -> Vec<DiscoveredSkill> {
+) -> (Vec<DiscoveredSkill>, Vec<String>) {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut skips = Vec::new();
 
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(worktree) = worktree_root {
@@ -382,7 +431,14 @@ fn discover_in(
             for segment in *segments {
                 dir.push(segment);
             }
-            scan_root(&dir, SkillScope::Project, Some(root), &mut out, &mut seen);
+            scan_root(
+                &dir,
+                SkillScope::Project,
+                Some(root),
+                &mut out,
+                &mut seen,
+                &mut skips,
+            );
         }
     }
 
@@ -399,12 +455,19 @@ fn discover_in(
             for segment in *segments {
                 dir.push(segment);
             }
-            scan_root(&dir, SkillScope::User, None, &mut out, &mut seen);
+            scan_root(
+                &dir,
+                SkillScope::User,
+                None,
+                &mut out,
+                &mut seen,
+                &mut skips,
+            );
         }
     }
 
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    out
+    (out, skips)
 }
 
 pub fn find<'a>(skills: &'a [DiscoveredSkill], name: &str) -> Option<&'a DiscoveredSkill> {
@@ -418,6 +481,7 @@ pub fn find<'a>(skills: &'a [DiscoveredSkill], name: &str) -> Option<&'a Discove
 /// Format the model-facing skill index. Small-context models get names only,
 /// exactly like the sidecar's compact mode.
 pub fn index_block(skills: &[DiscoveredSkill], compact: bool) -> Option<String> {
+    let invocable_total = skills.iter().filter(|skill| skill.model_invocable).count();
     let invocable: Vec<&DiscoveredSkill> = skills
         .iter()
         .filter(|skill| skill.model_invocable)
@@ -439,7 +503,7 @@ pub fn index_block(skills: &[DiscoveredSkill], compact: bool) -> Option<String> 
             String::new(),
         ]
     };
-    for skill in invocable {
+    for skill in &invocable {
         if compact {
             lines.push(format!("- `{}`", skill.name));
         } else {
@@ -457,6 +521,18 @@ pub fn index_block(skills: &[DiscoveredSkill], compact: bool) -> Option<String> 
                 lines.push(format!("- `{}`: {}", skill.name, clipped));
             }
         }
+    }
+    // W10: the index told the model "Do not invent names that are not
+    // listed" while silently truncating at 40 entries — the omitted skills
+    // stay loadable by guessed name. State the truncation honestly instead.
+    if invocable_total > invocable.len() {
+        lines.push(String::new());
+        lines.push(format!(
+            "({} of {} invocable skills listed; {} more omitted — call `load_skill` with an exact name even if it is not listed)",
+            invocable.len(),
+            invocable_total,
+            invocable_total - invocable.len()
+        ));
     }
     Some(lines.join("\n"))
 }
@@ -623,10 +699,10 @@ mod tests {
         let empty_home = temp.path().join("home");
         std::fs::create_dir_all(&empty_home).unwrap();
         // CUA disabled (the default discovery path): no packed skill.
-        let without = discover_in(&project, None, Some(empty_home.clone()), false);
+        let (without, _) = discover_in(&project, None, Some(empty_home.clone()), false);
         assert!(!without.iter().any(|skill| skill.name == CUA_DRIVER_SKILL_NAME));
         // CUA enabled: the packed skill appears with the verbatim body.
-        let with = discover_in(&project, None, Some(empty_home), true);
+        let (with, _) = discover_in(&project, None, Some(empty_home), true);
         let packed = with
             .iter()
             .find(|skill| skill.name == CUA_DRIVER_SKILL_NAME)
@@ -665,7 +741,7 @@ mod tests {
         .unwrap();
 
         // A project skill named cua-driver wins over the packed body.
-        let skills = discover_in(&project, None, Some(home.clone()), true);
+        let (skills, _) = discover_in(&project, None, Some(home.clone()), true);
         assert_eq!(skills.iter().filter(|s| s.name == "cua-driver").count(), 1);
         let winner = skills.iter().find(|s| s.name == "cua-driver").unwrap();
         assert_eq!(winner.body, "Project body.\n");
@@ -676,22 +752,200 @@ mod tests {
         // legacy home copy of the same name.
         let bare = temp.path().join("bare");
         fs::create_dir_all(&bare).unwrap();
-        let skills = discover_in(&bare, None, Some(home), true);
+        let (skills, _) = discover_in(&bare, None, Some(home), true);
         assert_eq!(skills.iter().filter(|s| s.name == "cua-driver").count(), 1);
         let packed = skills.iter().find(|s| s.name == "cua-driver").unwrap();
         assert_eq!(packed.body, CUA_DRIVER_SKILL_BODY);
         assert_eq!(packed.scope, SkillScope::Bundled);
         // And with CUA disabled, the legacy home copy is the only one.
-        let skills = discover_in(&bare, None, Some(temp.path().join("home")), false);
+        let (skills, _) = discover_in(&bare, None, Some(temp.path().join("home")), false);
         let legacy = skills.iter().find(|s| s.name == "cua-driver").unwrap();
         assert_eq!(legacy.body, "Legacy body.\n");
+    }
+
+    // ── T15: atomic, locked SKILL.md toggles ──
+
+    #[test]
+    fn set_model_invocable_refuses_unterminated_frontmatter_and_preserves_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let skill_dir = temp.path().join("torn");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        // A file whose frontmatter opens with `---` but never closes it:
+        // rewriting it used to wrap the whole text under a *second*
+        // frontmatter block — a mangled user file. The toggle must refuse
+        // and leave the file byte-identical instead.
+        let torn = "---\nname: torn\ndescription: never closed\nbody without the closing delimiter\n";
+        fs::write(&skill_md, torn).unwrap();
+        let error = set_model_invocable(&skill_md, false).unwrap_err();
+        assert!(
+            error.contains("closing"),
+            "the refusal must name the problem: {error}"
+        );
+        assert!(
+            error.contains(skill_md.display().to_string().as_str()),
+            "the refusal must name the file: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&skill_md).unwrap(),
+            torn,
+            "a refused toggle must leave the file untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_model_invocable_waits_for_the_cross_process_toggle_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Hold the toggle lock exactly the way a concurrent VibeCode
+        // process (another session toggling a skill in the same project)
+        // would: flock on the lock file beside SKILL.md.
+        fn lock_path_for(skill_md: &Path) -> PathBuf {
+            let mut name = skill_md
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            name.insert(0, '.');
+            name.push_str(".lock");
+            skill_md.with_file_name(name)
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let skill_dir = temp.path().join("locked");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        fs::write(
+            &skill_md,
+            "---\nname: locked\ndescription: Lock demo\n---\nBody.\n",
+        )
+        .unwrap();
+
+        let lock = {
+            let lock = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path_for(&skill_md))
+                .expect("open the toggle lock file");
+            lock.lock().expect("test must hold the toggle lock");
+            lock
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let toggle_path = skill_md.clone();
+        let handle = std::thread::spawn(move || {
+            set_model_invocable(&toggle_path, false).expect("toggle succeeds once the lock frees");
+            tx.send(()).expect("report toggle completion");
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the toggle must block while another process holds the lock"
+        );
+        drop(lock);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the toggle completes after the lock is released");
+        handle.join().unwrap();
+        let text = fs::read_to_string(&skill_md).unwrap();
+        assert!(
+            text.contains("disable-model-invocation: true"),
+            "the blocked toggle applied after the lock freed: {text}"
+        );
+        // The atomic write leaves no temp-file residue in the skill dir.
+        let leftovers: Vec<_> = fs::read_dir(&skill_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name != "SKILL.md" && !name.starts_with(".SKILL.md"))
+            .collect();
+        assert!(leftovers.is_empty(), "no tmp residue: {leftovers:?}");
+    }
+
+    // ── W10: the model-facing index must not silently truncate ──
+
+    #[test]
+    fn index_block_states_when_invocable_skills_were_truncated() {
+        let skill = |name: &str| DiscoveredSkill {
+            name: name.to_string(),
+            description: format!("Skill {name}"),
+            body: String::new(),
+            file_path: PathBuf::new(),
+            scope: SkillScope::Project,
+            model_invocable: true,
+            managed: true,
+            allowed_tools: Vec::new(),
+        };
+        let skills: Vec<DiscoveredSkill> = (0..45)
+            .map(|index| skill(&format!("skill-{index:02}")))
+            .collect();
+        let block = index_block(&skills, false).expect("index block exists");
+        let listed = block.lines().filter(|line| line.starts_with("- `skill-")).count();
+        assert_eq!(listed, 40, "the cap itself is unchanged: {block}");
+        assert!(
+            block.contains("45"),
+            "the block must state the real invocable count: {block}"
+        );
+        assert!(
+            block.contains("omitted"),
+            "the block must say entries were omitted: {block}"
+        );
+        // Below the cap nothing is omitted and the notice must not appear.
+        let small = index_block(&skills[..39], false).expect("index block exists");
+        assert!(!small.contains("omitted"), "no truncation notice below the cap");
     }
 }
 
 /// Persist a skill's model-invocation switch in its SKILL.md frontmatter.
 /// Enabling removes the disable key; disabling writes `true`.
+///
+/// T15: two sessions on one project can toggle the same skill, and a crash
+/// mid-write used to truncate the file the skill is discovered from (a
+/// truncated SKILL.md silently disappears from discovery). The rewrite is
+/// therefore serialized across processes with an advisory `File::lock` on
+/// a `.lock` file beside the skill (the same std-only pattern the
+/// checkpoint store uses — flock/LockFileEx auto-releases on process
+/// death, so a crash cannot leave the lock held) and lands through a
+/// tmp+rename atomic write, so readers only ever see a complete file.
 pub fn set_model_invocable(file_path: &Path, enabled: bool) -> Result<(), String> {
-    let text = fs::read_to_string(file_path).map_err(|error| error.to_string())?;
+    // Serialize read→modify→write against other processes toggling the same
+    // skill. Create (not truncate) so a concurrent holder's lock survives.
+    let lock_name = format!(
+        ".{}.lock",
+        file_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "SKILL.md".to_string())
+    );
+    let lock_path = file_path.with_file_name(lock_name);
+    let lock_file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            format!(
+                "could not open the skill toggle lock {}: {error}",
+                lock_path.display()
+            )
+        })?;
+    lock_file.lock().map_err(|error| {
+        format!(
+            "could not acquire the skill toggle lock {}: {error}",
+            lock_path.display()
+        )
+    })?;
+    // The OS lock is held for the whole read-modify-write cycle below;
+    // dropping `lock_file` at scope end releases it.
+    let _lock = lock_file;
+
+    let text = fs::read_to_string(file_path).map_err(|error| {
+        format!(
+            "could not read {} before toggling its model invocation: {error}",
+            file_path.display()
+        )
+    })?;
     let normalized = text.replace("\r\n", "\n");
     let (front, body) = if normalized.starts_with("---\n") {
         match normalized[4..].find("\n---") {
@@ -700,7 +954,16 @@ pub fn set_model_invocable(file_path: &Path, enabled: bool) -> Result<(), String
                 let body = normalized[4 + end + 4..].trim_start_matches('\n').to_string();
                 (front, body)
             }
-            None => (String::new(), normalized.clone()),
+            // T15: a file whose frontmatter opens with `---` but never
+            // closes it used to be re-wrapped under a *second* frontmatter
+            // block — a mangled user file. Refuse instead; the caller
+            // surfaces the refusal as a settings error.
+            None => {
+                return Err(format!(
+                    "{} has a frontmatter opening `---` with no closing `---`; refusing to rewrite it (fix or remove the unterminated frontmatter, then toggle again)",
+                    file_path.display()
+                ))
+            }
         }
     } else {
         (String::new(), normalized.clone())
@@ -723,5 +986,28 @@ pub fn set_model_invocable(file_path: &Path, enabled: bool) -> Result<(), String
     } else {
         format!("---\n{}\n---\n{body}", lines.join("\n"))
     };
-    fs::write(file_path, rebuilt).map_err(|error| error.to_string())
+    write_atomic(file_path, &rebuilt).map_err(|error| {
+        format!(
+            "could not write {}: {error}",
+            file_path.display()
+        )
+    })
+}
+
+/// Swift `String.write(atomically: true)` — temp file + rename (the same
+/// pattern `memory.rs` uses for MEMORY.md): a crash mid-write can never
+/// leave a truncated SKILL.md behind.
+fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("md.tmp-{}", uuid::Uuid::new_v4()));
+    fs::write(&tmp, contents)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
 }

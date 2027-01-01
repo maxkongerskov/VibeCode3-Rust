@@ -483,6 +483,8 @@ pub struct EngineReport {
     pub computer_use: ComputerUseSettings,
     #[serde(rename = "files")]
     pub files: Vec<EngineFile>,
+    #[serde(rename = "diagnostics")] #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
