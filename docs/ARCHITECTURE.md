@@ -303,18 +303,29 @@ with the model's explicit overrides winning.
 The store keeps VibeCode2's file names and JSON shapes (`projects.json`, `sessions.json`,
 `modes.json`, `settings.json`, `permissions.json`, `engine.json`, `blocked.json`,
 `automations.json`, `api-keys.json`, `conversations/`, `browse/`, `worktrees/`). Reads sanitize
-and degrade safely; writes are atomic temp+rename; store mutations serialize through an
-`Arc<Mutex<()>>` lock (audit fix `50f5c36`). The Rust sanitizers mirror the TS validation
-surface (ids, absolute paths, enum values, API key stripping, engine history length/format).
+and degrade safely; a corrupted (or unreadable) `settings.json` fails closed — it is moved aside as
+`settings.json.corrupt-<ts>` (nothing a later write destroys) and surfaces as a `settingsError`
+in `workspace:load` instead of silently resetting to defaults. Writes are atomic temp+rename,
+and `api-keys.json` is written with the private discipline: the temp file is born 0600 and the
+chmod is checked, so the keys are never world-readable at any instant. Store mutations serialize
+through an `Arc<Mutex<()>>` lock (audit fix `50f5c36`). The Rust sanitizers mirror the TS
+validation surface (ids, absolute paths, enum values, API key stripping, engine history
+length/format).
 
 Worktrees are created under `<store>/worktrees/<projectId>/<sessionId>` on branch
 `vibecode3/<session>`; the store accepts both `vibecode3/` (this harness) and legacy
 `vibecode2/` records (audit fix `50f5c36` — the prefix rename at `380d3ed` had made every
 worktree session record unsavable). Git commands are argv-only (no shell interpolation) with
 terminal prompts disabled. Reviews use a disposable index copy and exclude top-level `.vibecoder`
-metadata from status/review/merge. Creation links ignored dependency directories
-(`node_modules`, `.venv`, `venv` — top-level only) from the main checkout and appends them to
-the worktree's local `info/exclude` so symlinks never pollute diffs.
+metadata from status/review/merge. Creation links gitignored dependency directories from the
+main checkout — the three top-level names (`node_modules`, `.venv`, `venv`) plus a bounded
+scan for nested ones (`packages/*/node_modules`, a sub-directory `.venv`) — and appends each
+link to the worktree's local `info/exclude` so symlinks never pollute diffs.
+`workspace:worktree:revert-file` refuses paths under those links, so a revert can never
+resolve through a symlink and delete shared files in the main checkout. Session move and
+delete keep the same contract as the renderer: a chat's worktree is discarded before the
+record is dropped, and the operation refuses — with the reason — when the checkout cannot be
+removed; a checkout is never orphaned with no record pointing at it.
 
 ## 7. Data model / persistence
 
@@ -413,6 +424,24 @@ open with line-cited chains and fix lists in the audit docs.
 - T2: seatbelt fence made the store's control plane writable and secrets readable — writable
   roots no longer include the store; hooks/api-keys/credentials/audit are deny-read (`09bd30c`).
 - T4: Approve-mode MCP risk flag missed every namespaced tool — now `is_mcp_tool_name` (`09bd30c`).
+- F3: `session:move` silently orphaned worktrees it could not discard and `session:delete` never
+  touched the worktree — both now discard the checkout before rewriting/dropping the record and
+  refuse (with the reason) when git will not let it go; legacy `vibecode2/` worktrees are valid
+  move/delete/review targets again.
+- F5: `session:export` honored any absolute path the renderer named — a renderer-named path is now
+  confined to a bound project, the store, or `$HOME`; the native save dialog stays unrestricted.
+- F6: corrupted settings silently reset to defaults and the next write destroyed the original —
+  a corrupted or unreadable `settings.json` is preserved as `settings.json.corrupt-<ts>` and
+  `workspace:load` surfaces an explicit `settingsError`.
+- F7: `api-keys.json` was world-readable between rename and chmod, and a failed chmod was ignored —
+  the temp file is born 0600 and the chmod is checked (private write discipline, like
+  `McpTokenStore`).
+- F8: `fork_conversation` re-read its source between boundary resolution and the prefix slice
+  (TOCTOU with a reachable `messages[..K]` panic) — one read under the store's mutation lock; the
+  slice is in bounds by construction.
+- F15: worktree dependency linking was top-level-only and `revert_worktree_file` could delete
+  through a dependency symlink into the main checkout — nested gitignored dependency dirs are
+  linked (bounded scan) and revert refuses paths under the linked names.
 
 **Open (ranked by the audits; details in the audit docs):**
 
@@ -437,12 +466,13 @@ open with line-cited chains and fix lists in the audit docs.
   lock-poison paths fabricate defaults; no `wait_approval` timeout; denied redirects surface as
   "navigation timed out" after 20 s; `browser.visit` rows fire-and-forget; no-cua `acquire` arms
   default-allow; memory/skills/checkpoint silent-degradation edges; compaction micro-edges.
-- Shell audit F3, F5–F11, F13–F16: session move/delete worktree cleanup gaps; export path not
-  confined; corrupt settings reset then get destroyed; api-keys chmod-after-rename window;
-  `fork_conversation` TOCTOU panic; gateway cursors memory-only (duplicate dispatch after
+- Shell audit F6 sessions/projects granularity: session/project records still drop malformed
+  entries silently (per-record granularity is reasonable but mute).
+- Shell audit F9–F11, F13, F14, F16: gateway cursors memory-only (duplicate dispatch after
   restart); loopback server slowloris; phantom automation runs; eviction ignores running jobs
-  and stale resolves answer `ok:true`; worktree revert can delete through dependency symlinks;
-  `run_git` has no timeout.
+  and stale resolves answer `ok:true`; browser subresource fence / iframe-paint caveats still not
+  carried into §5's browser claims (F14); `run_git` has no timeout. F12's doc-drift rows (P2
+  "not yet ported" list, `types.ts:51` branch prefix) remain to be swept.
 - JS suite: 98/396 tests (24.7%) exercise Node-only twin modules the shipped webview never
   loads; 4 tested-validator policies contradict the shipped Rust validator (key stripping vs
   refusal, `turn.resume` grammar, empty answers, input caps); 6 test-file headers cite
@@ -512,8 +542,7 @@ Chronological, one entry per major decision, with the commit that landed it:
 Swift's compact-model `core` schema policy; journal evidence layer (W1); `updatedInput`
 re-authorization (T3); checkpoint integrity + capture fail-closed (T13/T14).
 
-**Workspace/UI:** corrupt-settings backup + signal; export path confinement; session
-move/delete worktree cleanup; gateway cursor persistence; `run_git` timeouts; folder
+**Workspace/UI:** gateway cursor persistence; `run_git` timeouts; folder
 attachment picker; final-checkpoint-on-close strategy; export/copy polish.
 
 **Release engineering:** code signing, notarization, updater; app icon/branding pass;
