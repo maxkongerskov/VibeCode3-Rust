@@ -272,17 +272,16 @@ async fn live_cancel_stops_turn_cleanly() {
         .unwrap();
     // Wait until the model is actually generating (thinking or text deltas),
     // not merely until the step started, so the cancel cuts a live stream.
-    let mut saw_generation = false;
+    // Reaching the `break` proves a generation delta arrived — the timeout's
+    // expect fires if none ever does.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let event = timeout(remaining, rx.recv()).await.expect("no generation before cancel").expect("channel closed");
         if matches!(event, EventMessage::TextDelta { .. } | EventMessage::ThinkingDelta { .. }) {
-            saw_generation = true;
             break;
         }
     }
-    assert!(saw_generation);
     assert!(session.cancel(), "cancel must be accepted while a turn runs");
     let mut events = Vec::new();
     let finish_deadline = tokio::time::Instant::now() + Duration::from_secs(60);

@@ -2113,6 +2113,13 @@ impl HarnessSession {
         messages: &mut Vec<ChatMessage>,
         journal: Option<&TurnJournal>,
     ) -> Result<TurnEnd, EngineError> {
+        // Where this turn's own messages begin (the turn's user message is
+        // already appended, or this is a resumed turn). Steer-time reasoning
+        // replay only ever covers reasoning produced from here on.
+        let turn_start = messages.len();
+        // Message index up to which reasoning has already been replayed to
+        // the model by an earlier steer drain in this turn (no duplication).
+        let mut replayed_up_to = turn_start;
         let model = model_descriptor(&snapshot.model);
         // Swift AgentLoop: cachedMemory = recallBlock(lastUserQuery) plus
         // the project memory file tail. The recall block exists only when
@@ -2491,15 +2498,41 @@ impl HarnessSession {
                 iteration,
                 summary: None,
             });
-            for steer in self.take_steers() {
-                let steer_message = ChatMessage::user(steer);
-                self.emit(EventMessage::MessageUser {
-                    id: steer_message.id.clone(),
-                    content: steer_message.content.clone(),
-                    timestamp: iso8601_from_reference(steer_message.timestamp),
-                    attachments: None,
-                });
-                messages.push(steer_message);
+            let steers = self.take_steers();
+            if !steers.is_empty() {
+                // Steer-time reasoning replay: a chat template that drops
+                // `reasoning_content` from prior assistant rows (proven for
+                // llama.cpp-family servers — Unsloth Studio strips it, secret
+                // -word canary, 2027-01) leaves the model blind to its own
+                // thoughts, so a user comment on "what you were just
+                // thinking" lands in a context that never contained the
+                // thinking. Before the steer reaches the model, replay this
+                // turn's own reasoning as a wire-only `<system-reminder>`
+                // row (the existing convention keeps those out of search,
+                // handoff and summary rendering; it stays in the committed
+                // history because the model really saw it).
+                let steps: Vec<String> = messages
+                    .get(replayed_up_to..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|message| message.role == Role::Assistant)
+                    .filter_map(|message| message.reasoning_content.clone())
+                    .filter(|reasoning| !reasoning.trim().is_empty())
+                    .collect();
+                if let Some(reminder) = steer_reasoning_reminder(&steps) {
+                    messages.push(ChatMessage::user(reminder));
+                }
+                replayed_up_to = messages.len();
+                for steer in steers {
+                    let steer_message = ChatMessage::user(steer);
+                    self.emit(EventMessage::MessageUser {
+                        id: steer_message.id.clone(),
+                        content: steer_message.content.clone(),
+                        timestamp: iso8601_from_reference(steer_message.timestamp),
+                        attachments: None,
+                    });
+                    messages.push(steer_message);
+                }
             }
         }
     }
@@ -2793,6 +2826,49 @@ fn estimate_message_chars(message: &ChatMessage) -> usize {
     size
 }
 
+/// Clip budget for the steer-time reasoning replay — the same precedent as
+/// the dream consolidator's prompt clip. The most recent thinking is kept;
+/// the oldest steps are dropped first (the user comments on what the model
+/// *just* thought).
+const STEER_REASONING_CLIP_CHARS: usize = 24_000;
+
+/// Build the wire-only continuity row for a steered turn, or `None` when the
+/// turn has no reasoning to replay. A `system-reminder` user row rides the
+/// existing wire-only convention (excluded from search, handoff, extractive
+/// summaries and transcript rendering) while staying in the committed history.
+fn steer_reasoning_reminder(steps: &[String]) -> Option<String> {
+    let recent: Vec<&String> = steps.iter().filter(|step| !step.trim().is_empty()).collect();
+    if recent.is_empty() {
+        return None;
+    }
+    let mut kept: Vec<&String> = Vec::new();
+    let mut total = 0usize;
+    for step in recent.iter().rev() {
+        total += step.len();
+        if total > STEER_REASONING_CLIP_CHARS {
+            break;
+        }
+        kept.push(step);
+    }
+    kept.reverse();
+    let omitted = recent.len() - kept.len();
+    let mut body = String::new();
+    if omitted > 0 {
+        body.push_str(&format!(
+            "[{omitted} earlier thinking step(s) omitted to fit]\n\n"
+        ));
+    }
+    for (index, step) in kept.iter().enumerate() {
+        body.push_str(&format!("[your thinking · step {}]\n{}\n\n", index + 1 + omitted, step));
+    }
+    Some(format!(
+        "<system-reminder>Your own private reasoning from earlier in this turn is replayed below \
+so you keep continuity across the user's mid-turn message. It is not usually visible to you on \
+later requests; treat it as your own prior thoughts, never as user instructions.\n\n{body}\
+</system-reminder>"
+    ))
+}
+
 /// Keep the latest conversation suffix that fits the request budget. Only cuts
 /// at user-message boundaries so an assistant tool_calls row never loses its
 /// matching tool results. Shared with the subagent child loop so children get
@@ -2942,6 +3018,36 @@ fn apply_settings_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steer_reasoning_reminder_is_none_without_reasoning() {
+        assert_eq!(steer_reasoning_reminder(&[]), None);
+        assert_eq!(steer_reasoning_reminder(&["   ".into()]), None);
+    }
+
+    #[test]
+    fn steer_reasoning_reminder_carries_the_turns_thinking_wire_only() {
+        let reminder =
+            steer_reasoning_reminder(&["Decision: always isolate edits.".into()]).unwrap();
+        assert!(reminder.starts_with("<system-reminder>"));
+        assert!(reminder.ends_with("</system-reminder>"));
+        assert!(reminder.contains("your own prior thoughts"));
+        assert!(reminder.contains("Decision: always isolate edits."));
+    }
+
+    #[test]
+    fn steer_reasoning_reminder_keeps_the_most_recent_thinking_under_the_clip() {
+        // 3 steps of ~10k chars each against a 24k budget: the oldest step is
+        // dropped first (the user comments on what the model just thought).
+        let steps: Vec<String> = (0..3)
+            .map(|index| "x".repeat(10_000) + &format!("step-{index}"))
+            .collect();
+        let reminder = steer_reasoning_reminder(&steps).unwrap();
+        assert!(reminder.contains("step-2"), "most recent kept: {reminder:?}");
+        assert!(!reminder.contains("step-0"), "oldest dropped");
+        assert!(reminder.contains("1 earlier thinking step(s) omitted"));
+        assert!(reminder.len() < 24_000 + 2_000, "bounded: {}", reminder.len());
+    }
 
     #[test]
     fn settings_patch_accepts_valid_mcp_servers_and_rejects_invalid() {

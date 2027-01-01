@@ -131,24 +131,26 @@ npm run verify         # native bundle assertions: no sidecar / no libswift
 
 All numbers below were re-computed fresh on the v0.1.0 release tree (2026-12-31).
 
-- `cargo test --workspace`: **579 passing, 0 failed** — 429 harness unit tests (provider
+- `cargo test --workspace`: **682 passing, 0 failed** — 485 harness unit tests (provider
   wire, journal incl. poisoning, checkpoints incl. path-shape guards, compaction incl.
   prepare-ahead, hooks incl. wrapper peeling + re-authorization, edit cascade, MCP + OAuth,
-  browser, cua, memory, subagents, skill gate, cron suite, plan-mode pair, xcode pair) +
-  68 harness integration tests (14 session, 12 interruption, 18 safety, 9 invariants,
-  5 subagents, 4 compaction, 2 cua, plus 4 opt-in **live-model** tests that skip without a
-  local server) + 17 workspace (16 unit + 1 env-gated store-seed helper) + 55 src-tauri shell
-  tests (models, remote/ACP, MCP probe, workspace, browser policy, updater, startup probe)
-  + the 10-test `vibe-bench` suite. The two custom-main smokes also PASS outside cargo's
-  count: **real-WKWebView** browser smoke and **real-Wry** engine shell smoke (pool
+  browser, cua, memory incl. the LLM dream consolidator + wire mock, steering incl.
+  steer-time reasoning replay, subagents, skill gate, cron suite, plan-mode pair, xcode pair) +
+  80 harness integration tests (14 interruption incl. the steer-replay proof, plus session,
+  safety, invariants, subagents, compaction, cua, memory edges, and 4 opt-in **live-model**
+  tests that skip without a local server) + 30 workspace (29 unit + 1 env-gated store-seed
+  helper) + 77 src-tauri shell tests (models incl. runtime-vs-trained context resolution,
+  remote/ACP, MCP probe, workspace, browser policy, updater, startup probe) + the 10-test
+  `vibe-bench` suite. The two custom-main smokes also PASS outside cargo's count:
+  **real-WKWebView** browser smoke and **real-Wry** engine shell smoke (pool
   eviction + rewind).
   Known flake: `acp_bridge_enforces_auth_and_returns_the_active_chat_reply` hit its
   server-startup poll timeout once in three full runs under parallel load; it passes in
   isolation (5/5) and in two of three full runs. See RELEASE_NOTES.md.
-- `npm run test:js`: **396 passing in 37 files** — VibeCode2's module suite (transcript,
+- `npm run test:js`: **398 passing in 37 files** — VibeCode2's module suite (transcript,
   modes, permissions, composer, session/workspace, protocol, design-system) ported to vitest,
   plus the 12 publish-update manifest contract tests. Honest caveat from the JS audit
-  (`docs/evidence/audit-js.md`): **98 of the 396 (24.7%) are
+  (`docs/evidence/audit-js.md`): **100 of the 398 (25.1%) are
   dead-path tests** that exercise Node-only twin modules (`@modules/projects`,
   `@modules/engine-bridge`) the shipped webview never loads; 286 prove shipped renderer code.
   23 sidecar/Electron-main/benchmark-only test files were excluded at the port commit, each

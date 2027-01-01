@@ -1478,6 +1478,11 @@ async fn steer_during_active_turn_drains_into_the_next_model_request() {
         second[steer_index]["role"], "user",
         "the steer must reach the model as a user message"
     );
+    // No reasoning in this turn → no replay row; the steer rides alone.
+    assert!(!second.iter().any(|message| message["content"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("<system-reminder>")));
     // …and the committed history keeps it.
     let history = history_rows(&session.history_json().unwrap());
     assert!(history
@@ -1502,6 +1507,128 @@ async fn steer_during_active_turn_drains_into_the_next_model_request() {
 }
 
 // ─────────────────── 9. compaction + interruption ──────────────────────────
+
+// ─────────────── 8b. steer replays the turn's own reasoning ───────────────
+
+#[tokio::test]
+async fn steered_turn_replays_this_turns_reasoning_before_the_steer() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let session_id = "s-steer-reasoning";
+    let marker = workspace.join("steer-reasoning-marker.txt");
+    // llama.cpp-family servers strip `reasoning_content` from prior assistant
+    // rows (proven live against Unsloth Studio, 2027-01), so a user comment on
+    // "what you were just thinking" would land in a context that never
+    // contained the thinking. The harness must replay the turn's own reasoning
+    // as a wire-only <system-reminder> row BEFORE the steer drains.
+    let reasoning_text =
+        "The user wants the widget aligned to the LEFT edge, not centered.";
+    let shell_args = json!({"command": "touch steer-reasoning-marker.txt; sleep 5"}).to_string();
+    let server = StreamingServer::start(vec![
+        Script::Respond(vec![
+            sse(json!({"choices": [{"delta": {"reasoning_content": reasoning_text}}]})),
+            sse(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_slow", "type": "function", "function": {"name": "run_shell", "arguments": shell_args}}
+            ]}}]})),
+            sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})),
+            "data: [DONE]\n\n".into(),
+        ]),
+        Script::Respond(text_response("Steered with continuity.")),
+    ])
+    .await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = harness_session(
+        session_id,
+        &workspace,
+        &store,
+        &server.base_url,
+        ExecutionMode::Approve,
+        false,
+        None,
+        Arc::new(ChannelSink(tx)),
+    )
+    .unwrap();
+
+    session
+        .start_turn("Align the widget".into(), None, None, None)
+        .unwrap();
+    loop {
+        let event = recv_event(&mut rx).await;
+        if matches!(event, EventMessage::ToolStarted { .. }) {
+            break;
+        }
+    }
+    wait_for_file(&marker).await;
+    // The user comments on what the model was just thinking about.
+    session
+        .steer("Why are you not keeping it left-aligned like you were thinking?".into())
+        .unwrap();
+
+    let events = collect_until_finished(&mut rx).await;
+    assert!(matches!(
+        finished(&events),
+        EventMessage::TurnFinished { reason, outcome: Some(TurnOutcome::Completed) }
+            if reason == "stop"
+    ));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0]["messages"].as_array().unwrap();
+    // The first request predates any reasoning: no replay row.
+    assert!(!first.iter().any(|message| message["content"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("<system-reminder>")));
+    let second = requests[1]["messages"].as_array().unwrap();
+    let reminder_index = second
+        .iter()
+        .position(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("<system-reminder>")
+        })
+        .expect("the turn's reasoning must be replayed before the steer");
+    let reminder = second[reminder_index]["content"].as_str().unwrap();
+    assert!(
+        reminder.contains(reasoning_text),
+        "the replay carries the turn's own thinking verbatim: {reminder}"
+    );
+    let tool_index = second
+        .iter()
+        .position(|message| message["role"] == "tool")
+        .expect("tool result in iteration 2");
+    let steer_index = second
+        .iter()
+        .position(|message| {
+            message["role"] == "user"
+                && message["content"] == "Why are you not keeping it left-aligned like you were thinking?"
+        })
+        .expect("steer in iteration 2");
+    assert!(
+        reminder_index < steer_index && tool_index < steer_index,
+        "replay and tool result must both precede the steer: reminder={reminder_index} tool={tool_index} steer={steer_index}"
+    );
+
+    // The replay is wire-only for the UI: no MessageUser event for it, but it
+    // stays in the committed history because the model really saw it.
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        EventMessage::MessageUser { content, .. } if content.starts_with("<system-reminder>")
+    )));
+    let history = history_rows(&session.history_json().unwrap());
+    assert!(history.iter().any(|message| message["content"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("<system-reminder>")));
+    // The reasoning itself is still on the assistant row too (cloud servers
+    // that honor reasoning_content get both).
+    assert!(history.iter().any(|message| message["role"] == "assistant"
+        && message["reasoningContent"] == json!(reasoning_text)));
+}
 
 #[tokio::test]
 async fn compaction_boundary_survives_process_death_and_recovery() {

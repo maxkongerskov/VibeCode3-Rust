@@ -2155,7 +2155,6 @@ mod tests {
             message(Role::User, "Please use worktrees for agent edits."),
             message(Role::Assistant, "Decision: always use git worktrees."),
         ];
-        let cancel = CancellationToken::new();
         let result = backend
             .end_turn_capture_with("s-c", &messages, false, 16, 1, 0.0, None, &cancel)
             .await
@@ -2171,7 +2170,6 @@ mod tests {
     async fn end_turn_skips_trivial_does_not_flush() {
         let cancel = CancellationToken::new();
         let (backend, _root) = make_backend("pc3-2");
-        let cancel = CancellationToken::new();
         let result = backend
             .end_turn_capture_with("s-d", &[message(Role::User, "yo")], true, 16, 1, 0.0, None, &cancel)
             .await
@@ -3020,18 +3018,6 @@ mod tests {
         make_backend(name)
     }
 
-    fn llm_consolidator<'a>(
-        client: &'a reqwest::Client,
-        backend: &'a vibe_protocol::BackendConfig,
-        model: &'a str,
-    ) -> DreamConsolidator<'a> {
-        DreamConsolidator::Llm {
-            client,
-            backend,
-            model,
-        }
-    }
-
     #[tokio::test]
     async fn injected_consolidator_marker_is_used_with_llm_tag() {
         let (backend, _root) = make_llm_backend("grok-llm-1");
@@ -3182,7 +3168,6 @@ mod llm_wire_tests {
         base_url: String,
         requests: Arc<Mutex<Vec<Value>>>,
         shutdown: tokio::sync::oneshot::Sender<()>,
-        status: u16,
     }
 
     impl WireMock {
@@ -3240,7 +3225,6 @@ mod llm_wire_tests {
                 base_url: format!("http://127.0.0.1:{port}/v1"),
                 requests,
                 shutdown,
-                status,
             }
         }
 
@@ -3249,7 +3233,6 @@ mod llm_wire_tests {
         }
     }
 
-    use std::io::Read as _;
     use serde_json::json;
 
     #[tokio::test]

@@ -121,12 +121,19 @@ function intField(record: Record<string, unknown>, keys: string[]): number | und
   return undefined
 }
 
-/** Extract the advertised window from a /v1/models item (mirrors ModelContextLengthResolver.fromAPIItem). */
+/**
+ * Extract the advertised window from a /v1/models item (mirrors
+ * ModelContextLengthResolver.fromAPIItem). `context_length` is the runtime
+ * truth (what the backend loaded the model with — Unsloth Studio reports
+ * `context_length: 500000` next to `native_context_length: 1048576`, the
+ * GGUF trained maximum); the ceilings only apply when no runtime value exists.
+ */
 export function advertisedContextLength(item: Record<string, unknown>): number | undefined {
+  const runtime = intField(item, ['context_length', 'contextLength'])
+  if (runtime !== undefined) return runtime
   const direct = advertisedMax(
-    intField(item, ['native_context_length', 'nativeContextLength']),
     intField(item, ['max_context_length', 'maxContextLength']),
-    intField(item, ['context_length', 'contextLength']),
+    intField(item, ['native_context_length', 'nativeContextLength']),
     intField(item, ['max_model_len', 'maxModelLen']),
     intField(item, ['inputTokenLimit', 'input_token_limit'])
   )
@@ -526,17 +533,24 @@ export function parseOllamaTags(json: unknown): Array<{ id: string; patch: Parti
   return out
 }
 
-/** Ollama `/api/ps` — models currently resident in memory. */
-export function parseOllamaPs(json: unknown): string[] {
+/**
+ * Ollama `/api/ps` — models currently resident in memory, with the *runtime*
+ * context each was loaded with. The runtime value is the truth about what the
+ * model is served with; `/api/show`'s `model_info.*.context_length` is the
+ * trained maximum and can be far larger.
+ */
+export function parseOllamaPs(json: unknown): Array<{ id: string; runtimeContextLength?: number }> {
   if (!json || typeof json !== 'object' || Array.isArray(json)) return []
   const list = (json as { models?: unknown }).models
   if (!Array.isArray(list)) return []
-  const out: string[] = []
+  const out: Array<{ id: string; runtimeContextLength?: number }> = []
   for (const entry of list) {
     if (!entry || typeof entry !== 'object') continue
     const item = entry as Record<string, unknown>
     const id = stringField(item, ['name', 'model'])
-    if (id) out.push(id)
+    if (!id) continue
+    const runtimeContextLength = intField(item, ['context_length', 'contextLength'])
+    out.push(runtimeContextLength !== undefined ? { id, runtimeContextLength } : { id })
   }
   return out
 }
@@ -630,8 +644,15 @@ async function enrichOllama(
   const tagged = parseOllamaTags(tags)
   for (const entry of tagged) upsertModel(models, byId, entry.id, entry.patch)
   const ps = await fetchJson(fetchImpl, `${root}/api/ps`, headers, nativeTimeout)
+  const runtimeContexts = new Map<string, number>()
   if (ps !== null) {
-    const running = new Set(parseOllamaPs(ps).map((id) => id.toLowerCase()))
+    const parsedPs = parseOllamaPs(ps)
+    const running = new Set(parsedPs.map((entry) => entry.id.toLowerCase()))
+    for (const entry of parsedPs) {
+      if (entry.runtimeContextLength !== undefined) {
+        runtimeContexts.set(entry.id.toLowerCase(), entry.runtimeContextLength)
+      }
+    }
     for (const model of models) model.loaded = running.has(model.id.toLowerCase())
   }
 
@@ -658,6 +679,12 @@ async function enrichOllama(
     }
   }
   await Promise.all([worker(), worker(), worker(), worker()])
+  // The loaded runtime window is the truth about what the model is served
+  // with — it replaces whatever `/api/show` advertised (trained maximum).
+  for (const [id, context] of runtimeContexts) {
+    const target = byId.get(id)
+    if (target) target.contextLength = context
+  }
   if (embeddingOnly.size > 0) {
     const kept = models.filter((model) => !embeddingOnly.has(model.id.toLowerCase()))
     models.length = 0

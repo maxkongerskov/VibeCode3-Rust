@@ -556,10 +556,31 @@ Chronological, one entry per major decision, with the commit that landed it:
     found 98 dead-path tests (Node twins of Rust paths) and 4 validator contradictions; the
     twins are retained as the reference mirror with the disposition documented, not deleted
     silently.
+15. **The runtime context window beats the trained ceiling, everywhere** (this session, live
+    receipts): Unsloth Studio reports `context_length: 500000` (what the loaded GLM-5.3-Flash
+    GGUF is served with) next to `native_context_length`/`max_context_length: 1048576` (the
+    GGUF trained maximum); the probe used to read the ceiling first and displayed 1M — a lie
+    the meter, compaction budgets and subagent budgets all inherited. Resolution precedence is
+    now `context_length` (runtime) → `max_context_length` → `native_context_length`, mirrored
+    in Rust (`src-tauri/src/models.rs`) and TS (`src/modules/engine-bridge/models.ts`); for
+    Ollama the `/api/ps` runtime context replaces `/api/show`'s trained maximum for loaded
+    models. Regression tests carry the live Studio shape.
+16. **Steer-time reasoning replay** (this session, server-behavior receipts): llama.cpp-family
+    servers strip `reasoning_content` from prior assistant rows when building the prompt —
+    proven live against Unsloth Studio with a secret-word canary (the model denied ever being
+    told a word that existed only in replayed reasoning, in both the plain and tool-call
+    shapes). The harness therefore replays the current turn's own reasoning as a wire-only
+    `<system-reminder>` row before a mid-turn steer drains, so commenting on "what the model
+    was just thinking" works regardless of the server's template. It rides the existing
+    wire-only convention (excluded from search/handoff/summary rendering), stays in the
+    committed history because the model really saw it, emits no UI event, clips to 24k chars
+    keeping the most recent thinking, and never re-replays reasoning an earlier steer already
+    delivered. Swift parity note: VibeCode2's default (`reasoningField: nil`) replayed no
+    reasoning at all — this is a deliberate improvement, not a regression.
 
 ## 13. Remaining work (was: parity roadmap)
 
-**Engine:** LLM memory consolidator; LSP backend for `find_symbol` (today: text-index only);
+**Engine:** LSP backend for `find_symbol` (today: text-index only);
 Swift's compact-model `core` schema policy; journal evidence layer (W1); `updatedInput`
 re-authorization (T3); checkpoint integrity + capture fail-closed (T13/T14).
 

@@ -85,6 +85,20 @@ describe('context length resolution', () => {
     expect(advertisedContextLength({})).toBeUndefined()
   })
 
+  it('the runtime context wins over the trained ceilings (live Unsloth Studio shape)', () => {
+    // The loaded GLM-5.3-Flash GGUF reports context_length: 500000 next to
+    // native/max 1048576; the meter must show 500k, not the 1M lie.
+    expect(
+      advertisedContextLength({
+        context_length: 500_000,
+        max_context_length: 1_048_576,
+        native_context_length: 1_048_576
+      })
+    ).toBe(500_000)
+    // Without a runtime value the ceilings still apply.
+    expect(advertisedContextLength({ native_context_length: 1_048_576 })).toBe(1_048_576)
+  })
+
   it('knows a few catalog windows and never invents others', () => {
     expect(knownContextLength('glm-5.2')).toBe(256_000)
     expect(knownContextLength('Qwen3-Coder-Next')).toBe(262_144)
@@ -821,5 +835,25 @@ describe('loaded/resident model metadata', () => {
     const probe = await probeModels('http://127.0.0.1:11434/v1', { kind: 'ollama', fetchImpl })
     expect(probe.models.find((model) => model.id === 'qwen3:8b')?.loaded).toBe(true)
     expect(probe.models.find((model) => model.id === 'llama3.2:3b')?.loaded).toBe(false)
+  })
+
+  it('Ollama /api/ps runtime context replaces the /api/show trained maximum', async () => {
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/v1/models')) return new Response(JSON.stringify({ data: [{ id: 'glm5.3-flash:q6' }, { id: 'idle:8b' }] }), { status: 200 })
+      if (url.endsWith('/api/tags')) {
+        return new Response(JSON.stringify({ models: [{ name: 'glm5.3-flash:q6' }, { name: 'idle:8b' }] }), { status: 200 })
+      }
+      if (url.endsWith('/api/ps')) {
+        return new Response(JSON.stringify({ models: [{ name: 'glm5.3-flash:q6', context_length: 500_000 }] }), { status: 200 })
+      }
+      if (url.endsWith('/api/show')) return new Response(JSON.stringify({ model_info: { 'glm4.context_length': 1_048_576 } }), { status: 200 })
+      return new Response('{}', { status: 404 })
+    }) as typeof fetch
+    const probe = await probeModels('http://127.0.0.1:11434/v1', { kind: 'ollama', fetchImpl })
+    // The loaded model serves 500k — /api/show's 1048576 trained maximum is a lie for it.
+    expect(probe.models.find((model) => model.id === 'glm5.3-flash:q6')?.contextLength).toBe(500_000)
+    // Not loaded: the trained maximum remains the best available answer.
+    expect(probe.models.find((model) => model.id === 'idle:8b')?.contextLength).toBe(1_048_576)
   })
 })

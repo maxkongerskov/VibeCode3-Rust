@@ -132,16 +132,22 @@ fn int_field(record: &Map<String, Value>, keys: &[&str]) -> Option<i64> {
     None
 }
 
+/// The context window a model is actually served with. `context_length` is
+/// the runtime truth (what the backend loaded the model with — Unsloth Studio
+/// reports `context_length: 500000` next to `native_context_length: 1048576`,
+/// the GGUF *trained* maximum, and VibeCode3 used to display the 1M lie);
+/// `max_context_length` / `native_context_length` are ceilings, only used when
+/// no runtime value is present.
 fn advertised_context_length(item: &Map<String, Value>) -> Option<i64> {
     let direct = int_field(
         item,
         &[
-            "native_context_length",
-            "nativeContextLength",
-            "max_context_length",
-            "maxContextLength",
             "context_length",
             "contextLength",
+            "max_context_length",
+            "maxContextLength",
+            "native_context_length",
+            "nativeContextLength",
             "max_model_len",
             "maxModelLen",
             "inputTokenLimit",
@@ -783,15 +789,22 @@ fn parse_ollama_tags(json: &Value) -> Vec<(String, Map<String, Value>)> {
     out
 }
 
-/// Ollama `/api/ps` — model names currently resident in memory
-/// (TS `parseOllamaPs`).
-fn parse_ollama_ps(json: &Value) -> Vec<String> {
+/// Ollama `/api/ps` — model names currently resident in memory, with the
+/// *runtime* context each was loaded with (TS `parseOllamaPs`). The runtime
+/// value is the truth about what the model is served with; `/api/show`'s
+/// `model_info.*.context_length` is the trained maximum and can be far
+/// larger (e.g. 1048576 trained vs. a smaller loaded `num_ctx`).
+fn parse_ollama_ps(json: &Value) -> Vec<(String, Option<i64>)> {
     let Some(list) = json.get("models").and_then(Value::as_array) else {
         return Vec::new();
     };
     list.iter()
         .filter_map(|entry| entry.as_object())
-        .filter_map(|item| string_field(item, &["name", "model"]))
+        .filter_map(|item| {
+            let name = string_field(item, &["name", "model"])?;
+            let runtime_context = int_field(item, &["context_length", "contextLength"]);
+            Some((name, runtime_context))
+        })
         .collect()
 }
 
@@ -987,9 +1000,22 @@ async fn enrich_ollama(
     for (id, patch) in &tagged {
         upsert_model(&mut models, &mut by_id, id, patch.clone());
     }
+    // Runtime context per loaded model from `/api/ps` — applied after the
+    // `/api/show` merge below so the loaded `num_ctx` wins over the trained
+    // maximum.
+    let mut runtime_contexts: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
     if let Some(ps) = fetch_json_value(client, &format!("{root}/api/ps"), &headers, timeout).await {
-        let running: std::collections::HashSet<String> =
-            parse_ollama_ps(&ps).into_iter().map(|id| id.to_lowercase()).collect();
+        let parsed_ps = parse_ollama_ps(&ps);
+        let running: std::collections::HashSet<String> = parsed_ps
+            .iter()
+            .map(|(id, _)| id.to_lowercase())
+            .collect();
+        runtime_contexts.extend(
+            parsed_ps
+                .iter()
+                .filter_map(|(id, context)| context.map(|value| (id.to_lowercase(), value))),
+        );
         for model in models.iter_mut() {
             if let Some(object) = model.as_object_mut() {
                 let id = object.get("id").and_then(Value::as_str).unwrap_or_default().to_lowercase();
@@ -1022,6 +1048,15 @@ async fn enrich_ollama(
         if let Some(index) = by_id.get(&id.to_lowercase()).copied() {
             let patch = parse_ollama_show(&json);
             merge_model_patch(&mut models[index], &patch);
+        }
+    }
+    // The loaded runtime window is the truth about what the model is served
+    // with — it replaces whatever `/api/show` advertised (trained maximum).
+    for (id, context) in &runtime_contexts {
+        if let Some(index) = by_id.get(id).copied() {
+            if let Some(object) = models[index].as_object_mut() {
+                object.insert("contextLength".into(), json!(context));
+            }
         }
     }
     if !embedding_only.is_empty() {
@@ -1508,6 +1543,92 @@ mod tests {
             .expect("gemma2:2b present");
         // /api/ps overwrites the loaded flag for every model, running or not.
         assert_eq!(gemma["loaded"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn ollama_ps_runtime_context_wins_over_show_trained_maximum() {
+        let server = MockServer::spawn(Arc::new(move |method, path, body| {
+            if path == "/v1/models" {
+                return Some((
+                    200,
+                    json!({"data": [{"id": "glm5.3-flash:q6"}, {"id": "idle:8b"}]}).to_string(),
+                ));
+            }
+            if path == "/api/tags" {
+                return Some((
+                    200,
+                    json!({"models": [{"name": "glm5.3-flash:q6"}, {"name": "idle:8b"}]})
+                        .to_string(),
+                ));
+            }
+            if path == "/api/ps" {
+                // The loaded model reports the runtime window it was loaded
+                // with — smaller than the trained maximum /api/show advertises.
+                return Some((
+                    200,
+                    json!({"models": [{"name": "glm5.3-flash:q6", "context_length": 500000}]})
+                        .to_string(),
+                ));
+            }
+            if path == "/api/show" && method == "POST" {
+                let name = serde_json::from_str::<Value>(body)
+                    .ok()
+                    .and_then(|payload| payload.get("name").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                if name == "glm5.3-flash:q6" || name == "idle:8b" {
+                    return Some((
+                        200,
+                        json!({"model_info": {"glm4.context_length": 1048576}}).to_string(),
+                    ));
+                }
+            }
+            None
+        }));
+        let client = reqwest::Client::new();
+        let result = probe_models(&client, &server.url(), Some(BackendKind::Ollama), None).await;
+        assert_eq!(result["ok"], json!(true), "probe result: {result}");
+        let models = result["models"].as_array().expect("models array");
+        let by_id = |id: &str| {
+            models
+                .iter()
+                .find(|model| model["id"] == json!(id))
+                .unwrap_or_else(|| panic!("missing {id} in {models:?}"))
+        };
+        // The loaded model's runtime context (500000) is the truth about what
+        // it is served with — not the 1048576 trained maximum.
+        assert_eq!(by_id("glm5.3-flash:q6")["contextLength"], json!(500000));
+        // A model that is not loaded has no runtime value: the /api/show
+        // trained maximum remains the best available answer.
+        assert_eq!(by_id("idle:8b")["contextLength"], json!(1048576));
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_runtime_context_beats_native_trained_maximum() {
+        // Live Unsloth Studio shape (2027-01): the loaded GGUF reports the
+        // runtime window (`context_length: 500000`) next to the trained
+        // ceilings (`native_context_length` / `max_context_length: 1048576`).
+        // VibeCode3 displayed 1M for a 500k model — the ceiling must never
+        // beat the runtime value.
+        let payload = json!({"data": [{
+            "id": "unsloth/GLM-5.3-Flash-GGUF",
+            "owned_by": "unsloth-studio",
+            "quant": "UD-Q4_K_XL",
+            "context_length": 500000,
+            "max_context_length": 1048576,
+            "vram_fit_context_length": 1048576,
+            "native_context_length": 1048576,
+            "loaded": true
+        }]});
+        let models = parse_models_payload(&payload);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["contextLength"], json!(500000));
+        // Without a runtime value, the ceilings still apply (best available).
+        let unloaded = parse_models_payload(&json!({"data": [{
+            "id": "unsloth/GLM-5.3-Flash-GGUF:BF16",
+            "native_context_length": 1048576,
+            "max_context_length": 1048576
+        }]}));
+        assert_eq!(unloaded[0]["contextLength"], json!(1048576));
     }
 
     #[tokio::test]
