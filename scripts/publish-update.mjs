@@ -8,7 +8,7 @@
 // and then publishes what the bundler produced.
 //
 // Usage:
-//   node scripts/publish-update.mjs [--skip-build] [--dry-run] [--notes <text>]
+//   node scripts/publish-update.mjs [--build-only] [--skip-build] [--dry-run] [--notes <text>]
 //
 // Environment:
 //   VIBECODE3_UPDATE_BASE_URL   required for a real publish: https origin the
@@ -124,6 +124,7 @@ function findArtifacts(version) {
 
 async function main() {
   const args = process.argv.slice(2)
+  const buildOnly = args.includes('--build-only')
   const skipBuild = args.includes('--skip-build')
   const dryRun = args.includes('--dry-run')
   const notesFlagIndex = args.indexOf('--notes')
@@ -143,6 +144,15 @@ async function main() {
     })
   } else {
     log('build skipped (--skip-build); publishing existing artifacts')
+  }
+
+  if (buildOnly) {
+    // Signed local build without publishing anything: the artifacts stay in
+    // target/release/bundle. This is the honest way to use
+    // VIBECODE3_SIGN_IDENTITY locally — a bare `cargo tauri build` reads
+    // APPLE_SIGNING_IDENTITY directly and silently ships ad-hoc without it.
+    log(`build-only: artifacts left in target/release/bundle (no manifest written, version ${version})`)
+    return
   }
 
   const { dmg, arch, appTar, appTarSig } = findArtifacts(version)

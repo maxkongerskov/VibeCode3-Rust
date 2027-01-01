@@ -28,17 +28,26 @@ signature **and** a notarization ticket. The certificate exists in the keychain
 # SHA-1 hash form is the robust default: plain ASCII survives every shell
 # and pipeline (the human-readable name with "ø" can be re-encoded by some
 # non-UTF-8 layers, which makes codesign fail with "no identity found").
-export VIBECODE3_SIGN_IDENTITY="0EF5E5C4F619F8322BB10EE8255603A26AB18553"
+export APPLE_SIGNING_IDENTITY="0EF5E5C4F619F8322BB10EE8255603A26AB18553"
 # equivalently: "Developer ID Application: Max Køngerskov (6LZ2DS9JPD)"
 npm run build          # .app + .dmg signed with the Developer ID
 ```
 
-`VIBECODE3_SIGN_IDENTITY` is this repo's one knob; `scripts/publish-update.mjs`
-maps it onto `APPLE_SIGNING_IDENTITY`, the variable the Tauri bundler reads.
-Calling `cargo tauri build` directly? Export `APPLE_SIGNING_IDENTITY` yourself.
-A SHA-1 hash (`6LZ2DS9JPD`-adjacent hash from `security find-identity -v -p
-codesigning`) works too. Without it, builds stay ad-hoc signed: fine locally,
-rejected by Gatekeeper on other Macs.
+**Mind the variable name.** `npm run build` (a direct `cargo tauri build`)
+reads `APPLE_SIGNING_IDENTITY` — without it the build silently ships **ad-hoc
+signed** (this bit us live on 2027-01: the build "succeeded", Gatekeeper said
+rejected). `VIBECODE3_SIGN_IDENTITY` is the *publish script's* knob:
+`scripts/publish-update.mjs` maps it onto `APPLE_SIGNING_IDENTITY` for you.
+For a signed local build without publishing anything:
+
+```bash
+VIBECODE3_SIGN_IDENTITY="0EF5E5C4F619F8322BB10EE8255603A26AB18553" \
+  npm run publish:update -- --build-only
+```
+
+A SHA-1 hash survives every shell (the human-readable name has "ø", which some
+non-UTF-8 layers re-encode into "no identity found"). Without an identity,
+builds stay ad-hoc signed: fine locally, rejected by Gatekeeper on other Macs.
 
 ### Notarization credentials (external, needed to ship)
 
@@ -59,8 +68,23 @@ What each piece costs/requires, for the record:
 - **Apple Developer Program** enrollment — $99/yr, already active for this team.
 - **Developer ID Application certificate** — created from the developer
   account, stored in the login keychain. Present.
-- **App-specific password** — the notarization credential above. Create and
-  export before a release; it is the only missing credential today.
+- **App-specific password** — created 2027-01-02 and stored as a notarytool
+  keychain profile (never in the repo or shell env files):
+
+  ```bash
+  xcrun notarytool store-credentials vibecode3-notary \
+    --apple-id maxkongerskov@icloud.com --team-id 6LZ2DS9JPD
+  # use: xcrun notarytool submit <file> --keychain-profile vibecode3-notary --wait
+  ```
+
+  The Tauri bundler reads the plain env vars (`APPLE_ID`/`APPLE_PASSWORD`/
+  `APPLE_TEAM_ID`), not the profile — export them for `npm run build`.
+  Caveat learned the same day: the bundler notarizes and staples the **app**
+  automatically, but the **DMG** only gets signed — notarize it separately
+  (`notarytool submit … --keychain-profile vibecode3-notary --wait` then
+  `xcrun stapler staple <dmg>`), or Gatekeeper can still question the
+  container. Verified 2027-01-02: app `spctl -a` accepted, DMG staple
+  validates.
 
 ## 2. The auto-updater
 
