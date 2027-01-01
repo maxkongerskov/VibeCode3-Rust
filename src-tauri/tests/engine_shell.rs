@@ -625,6 +625,203 @@ mod shell {
         Ok(())
     }
 
+    // ─────────────────── scenario 1b: stale rows + eviction (F13) ───────────────────
+
+    async fn pending_row_blocks_eviction_until_it_settles(
+        handle: &tauri::AppHandle,
+        state: &AppState,
+        root: &std::path::Path,
+        exit_events: &Arc<Mutex<Vec<Value>>>,
+        engine_events: &Arc<Mutex<Vec<Value>>>,
+    ) -> Result<(), String> {
+        let stall = StallServer::start();
+        let project = root.join("stale-project");
+        std::fs::create_dir_all(&project).expect("create the stale project");
+        let project_str = project.to_string_lossy().to_string();
+
+        // The oldest chat opens an approval row (no active turn).
+        let reply = engine::engine_start(
+            state,
+            handle,
+            &[start_args("s-stale-pending", "pending-old", &stall.url(), &project_str)],
+        )
+        .await;
+        assert_ok(&reply, "start pending-old")?;
+        let pending_session = state
+            .pool
+            .lock()
+            .unwrap()
+            .sessions
+            .get("pending-old")
+            .cloned()
+            .ok_or("pending-old must be pooled")?;
+        let waiter_session = Arc::clone(&pending_session);
+        let project_path = project.clone();
+        tokio::spawn(async move {
+            let _ = waiter_session
+                .interaction()
+                .wait_approval(
+                    waiter_session.sink().as_ref(),
+                    &tokio_util::sync::CancellationToken::new(),
+                    vibe_harness::interaction::ApprovalPrompt {
+                        tool_name: "run_shell",
+                        reason: "Ask for approval",
+                        command: Some("echo hi".into()),
+                        detail: "test",
+                        project_root: &project_path,
+                        worktree_root: None,
+                        permission_request_already_evaluated: false,
+                    },
+                )
+                .await;
+        });
+        wait_until("an approval.requested row for pending-old", Duration::from_secs(15), || {
+            engine_events.lock().unwrap().iter().any(|event| {
+                event["chatKey"] == "pending-old" && event["message"]["type"] == "approval.requested"
+            })
+        })
+        .await?;
+        let approval_id = engine_events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["chatKey"] == "pending-old" && event["message"]["type"] == "approval.requested"
+            })
+            .map(|event| event["message"]["id"].as_str().unwrap_or_default().to_string())
+            .ok_or("approval row id")?;
+        assert!(
+            pending_session.has_pending_interaction(),
+            "the open row must register"
+        );
+        assert!(
+            pending_session.is_busy_for_eviction(),
+            "an open approval row is busy even with no active turn"
+        );
+
+        // Fill the pool to the cap with idle chats.
+        for index in 1..=5 {
+            let reply = engine::engine_start(
+                state,
+                handle,
+                &[start_args(
+                    &format!("s-stale-idle-{index}"),
+                    &format!("idle-{index}"),
+                    &stall.url(),
+                    &project_str,
+                )],
+            )
+            .await;
+            assert_ok(&reply, "start an idle chat")?;
+        }
+
+        // Overflow: pending-old is the oldest, but its row is open, so the
+        // oldest *idle* chat (idle-1) is the victim.
+        let reply = engine::engine_start(
+            state,
+            handle,
+            &[start_args("s-stale-new", "new-chat", &stall.url(), &project_str)],
+        )
+        .await;
+        assert_ok(&reply, "start the 7th chat")?;
+        wait_until("the idle-1 eviction to broadcast", Duration::from_secs(15), || {
+            exit_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event["chatKey"] == "idle-1")
+        })
+        .await?;
+        {
+            let pool = state.pool.lock().unwrap();
+            assert!(pool.sessions.contains_key("pending-old"), "an open row blocks eviction");
+            assert!(!pool.sessions.contains_key("idle-1"));
+        }
+
+        // A live resolve delivers; the same id a second time is stale.
+        let reply = engine::engine_command(
+            state,
+            handle,
+            &[json!({"type": "approval.decision", "chatKey": "pending-old", "requestId": approval_id, "decision": "once"})],
+        )
+        .await;
+        assert_ok(&reply, "resolve the live approval")?;
+        let reply = engine::engine_command(
+            state,
+            handle,
+            &[json!({"type": "approval.decision", "chatKey": "pending-old", "requestId": approval_id, "decision": "once"})],
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(false), "a stale resolve must error: {reply}");
+        assert_eq!(reply["code"], json!("invalid_state"));
+        wait_until("the approval row to settle", Duration::from_secs(15), || {
+            !pending_session.has_pending_interaction()
+        })
+        .await?;
+
+        // Unknown ids on a live session error for every resolve kind.
+        for (kind, extra) in [
+            ("approval.decision", json!({"decision": "once"})),
+            ("question.answer", json!({"answer": "yes"})),
+            ("patch.decision", json!({"decision": "acceptAll"})),
+        ] {
+            let mut command = json!({"type": kind, "chatKey": "new-chat", "requestId": "never-existed"});
+            if let Some(object) = command.as_object_mut() {
+                for (key, value) in extra.as_object().unwrap() {
+                    object.insert(key.clone(), value.clone());
+                }
+            }
+            let reply = engine::engine_command(state, handle, &[command]).await;
+            assert_eq!(reply["ok"], json!(false), "{kind} with an unknown id must error: {reply}");
+            assert_eq!(reply["code"], json!("invalid_state"), "{kind}: {reply}");
+        }
+        let reply = engine::engine_command(
+            state,
+            handle,
+            &[json!({"type": "cancel", "chatKey": "new-chat"})],
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(false), "cancel with no active turn must error: {reply}");
+
+        // The resolve above touched pending-old, refreshing its recency.
+        // Touch every other pooled chat so pending-old is the LRU idle
+        // chat again; the next overflow must then evict it — its settled
+        // row no longer protects it.
+        for chat_key in ["idle-2", "idle-3", "idle-4", "idle-5", "new-chat"] {
+            let reply = engine::engine_command(
+                state,
+                handle,
+                &[json!({"type": "jobs.list", "chatKey": chat_key})],
+            )
+            .await;
+            assert_ok(&reply, &format!("touch {chat_key}"))?;
+        }
+        let reply = engine::engine_start(
+            state,
+            handle,
+            &[start_args("s-stale-newer", "newer-chat", &stall.url(), &project_str)],
+        )
+        .await;
+        assert_ok(&reply, "start the 8th chat")?;
+        wait_until("the pending-old eviction to broadcast", Duration::from_secs(15), || {
+            exit_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event["chatKey"] == "pending-old")
+        })
+        .await?;
+        {
+            let pool = state.pool.lock().unwrap();
+            assert!(!pool.sessions.contains_key("pending-old"), "a settled row no longer blocks eviction");
+            assert!(pool.sessions.contains_key("idle-2"), "idle-2 survives once pending-old is stale");
+        }
+
+        engine::close_all(state);
+        drop(stall);
+        Ok(())
+    }
+
     fn assert_ok(reply: &Value, what: &str) -> Result<(), String> {
         if reply["ok"] != json!(true) {
             return Err(format!("{what} failed: {reply}"));
@@ -666,6 +863,17 @@ mod shell {
             )
             .await
             .map_err(|failure| format!("pool eviction scenario: {failure}"))?;
+
+            let state = make_state(&handle, root.path());
+            pending_row_blocks_eviction_until_it_settles(
+                &handle,
+                &state,
+                root.path(),
+                &exit_events,
+                &engine_events,
+            )
+            .await
+            .map_err(|failure| format!("stale eviction scenario: {failure}"))?;
 
             let state = make_state(&handle, root.path());
             checkpoint_restore_rewind_broadcasts_session_rewound(

@@ -253,12 +253,14 @@ pub async fn engine_start(state: &AppState, app: &AppHandle, args: &[Value]) -> 
         pool.last_used.remove(&chat_key);
     }
     // Bounded LRU: evict the least-recently-used idle chat before exceeding the
-    // session cap. Busy chats are never evicted.
+    // session cap. Busy chats are never evicted — busy means an active
+    // turn, a running background job, or an open interaction row (Audit
+    // F13); a chat whose rows have all settled is evictable again.
     while pool.sessions.len() >= pool.max_sessions {
         let victim = pool
             .sessions
             .iter()
-            .filter(|(key, session)| key.as_str() != chat_key && !session.has_active_turn())
+            .filter(|(key, session)| key.as_str() != chat_key && !session.is_busy_for_eviction())
             .min_by_key(|(key, _)| pool.last_used.get(*key).copied().unwrap_or(0))
             .map(|(key, _)| key.clone());
         let Some(victim) = victim else { break };
@@ -474,16 +476,23 @@ pub async fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -
             let Some(decision) = parse_field::<ApprovalDecision>(&raw, "decision") else {
                 return error_result("bad_request", "approval.decision needs a valid decision");
             };
-            let _ = session.resolve_approval(request_id, decision);
-            json!({"ok": true})
+            // Audit F13: a stale/unknown requestId must not answer ok:true.
+            if session.resolve_approval(request_id, decision) {
+                json!({"ok": true})
+            } else {
+                error_result("invalid_state", format!("No pending approval with request id {request_id}."))
+            }
         }
         "question.answer" => {
             let Some(request_id) = object.get("requestId").and_then(Value::as_str) else {
                 return error_result("bad_request", "question.answer needs requestId");
             };
             let answer = object.get("answer").and_then(Value::as_str).unwrap_or("").to_string();
-            let _ = session.answer_question(request_id, answer);
-            json!({"ok": true})
+            if session.answer_question(request_id, answer) {
+                json!({"ok": true})
+            } else {
+                error_result("invalid_state", format!("No pending question with request id {request_id}."))
+            }
         }
         "patch.decision" => {
             let Some(request_id) = object.get("requestId").and_then(Value::as_str) else {
@@ -492,8 +501,11 @@ pub async fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -
             let Some(decision) = parse_field::<PatchDecision>(&raw, "decision") else {
                 return error_result("bad_request", "patch.decision needs a valid decision");
             };
-            let _ = session.resolve_patch(request_id, decision);
-            json!({"ok": true})
+            if session.resolve_patch(request_id, decision) {
+                json!({"ok": true})
+            } else {
+                error_result("invalid_state", format!("No pending patch review with request id {request_id}."))
+            }
         }
         "permissions.set" => {
             let Some(rules) = parse_field::<Vec<PermissionRule>>(&raw, "rules") else {
@@ -583,8 +595,13 @@ pub async fn engine_command(state: &AppState, app: &AppHandle, args: &[Value]) -
             }
         }
         "cancel" => {
-            let _ = session.cancel();
-            json!({"ok": true})
+            // Audit F13: cancelling with no active turn is not a success
+            // that delivered anything — say so instead of ok:true.
+            if session.cancel() {
+                json!({"ok": true})
+            } else {
+                error_result("invalid_state", "No active turn to cancel.")
+            }
         }
         "session.close" => {
             if let Ok(mut pool) = state.pool.lock() {

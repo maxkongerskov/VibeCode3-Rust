@@ -633,7 +633,26 @@ fn automation_target(store: &WorkspaceStore, task: &Value) -> Option<SessionReco
 }
 
 fn dispatch_automation(state: &AppState, app: &AppHandle, id: &str) -> Value {
-    let store = &state.store;
+    use tauri::Manager;
+    let window_open = app.get_webview_window("main").is_some();
+    let mut emit = |payload: &Value| {
+        app.emit("workspace:automation:due", payload.clone())
+            .map_err(|error| error.to_string())
+    };
+    dispatch_automation_inner(&state.store, id, window_open, &mut emit)
+}
+
+/// Audit F11: record a run only when a window can actually hear it, and
+/// roll the record back if delivery fails. Previously the run was saved
+/// as `"running"` and `lastRunAt` advanced *before* `app.emit`, which
+/// succeeds with no listener — a missed dispatch left a phantom run the
+/// renderer would never close.
+fn dispatch_automation_inner(
+    store: &WorkspaceStore,
+    id: &str,
+    window_open: bool,
+    emit: &mut dyn FnMut(&Value) -> Result<(), String>,
+) -> Value {
     let mut tasks = store.read_automations();
     let Some(index) = tasks.iter().position(|task| task.get("id").and_then(Value::as_str) == Some(id)) else {
         return json!({"ok": false, "error": "No such automation."});
@@ -642,8 +661,12 @@ fn dispatch_automation(state: &AppState, app: &AppHandle, id: &str) -> Value {
     let Some(target) = automation_target(store, &task) else {
         return json!({"ok": false, "error": "Target chat or project is no longer available."});
     };
+    if !window_open {
+        return json!({"ok": false, "error": "The VibeCode3 window is not open."});
+    }
     let run_id = format!("run-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let now = now_ms();
+    let previous_last_run_at = task.get("lastRunAt").cloned();
     let mut runs = task.get("runs").and_then(Value::as_array).cloned().unwrap_or_default();
     runs.push(json!({
         "id": run_id,
@@ -662,10 +685,30 @@ fn dispatch_automation(state: &AppState, app: &AppHandle, id: &str) -> Value {
     if store.write_automations(&tasks).is_err() {
         return json!({"ok": false, "error": "Could not save the automation."});
     }
-    let _ = app.emit(
-        "workspace:automation:due",
-        json!({"automation": next, "runId": run_id, "sessionId": target.id}),
-    );
+    let payload = json!({"automation": next, "runId": run_id, "sessionId": target.id});
+    if let Err(error) = emit(&payload) {
+        // Delivery failed: undo the record so the run does not phantom
+        // as `"running"` forever and the next tick may retry it.
+        let mut tasks = store.read_automations();
+        if let Some(task) = tasks
+            .iter_mut()
+            .find(|task| task.get("id").and_then(Value::as_str) == Some(id))
+        {
+            if let Some(runs) = task.get_mut("runs").and_then(Value::as_array_mut) {
+                runs.retain(|run| run.get("id").and_then(Value::as_str) != Some(run_id.as_str()));
+            }
+            match previous_last_run_at {
+                Some(previous) => {
+                    task["lastRunAt"] = previous;
+                }
+                None => {
+                    task.as_object_mut().map(|object| object.remove("lastRunAt"));
+                }
+            }
+        }
+        let _ = store.write_automations(&tasks);
+        return json!({"ok": false, "error": format!("Could not deliver the automation prompt: {error}")});
+    }
     json!({"ok": true, "runId": run_id})
 }
 
@@ -2486,5 +2529,98 @@ for line in sys.stdin:
             error.contains("exited") || error.contains("not connected") || error.contains("answer in time"),
             "error: {error}"
         );
+    }
+
+    // ── F11: automation dispatch must not phantom-run ──
+
+    fn seed_automation_store(store: &WorkspaceStore) {
+        let record = SessionRecord {
+            id: "s-1".into(),
+            title: "Chat".into(),
+            project_id: "p-1".into(),
+            project_root: "/tmp/proj".into(),
+            workdir: "/tmp/proj".into(),
+            worktree: None,
+            backend: BackendConfig { kind: BackendKind::Ollama, base_url: None, api_key: None },
+            model_id: None,
+            modes: WorkspaceModes {
+                think: "medium".into(),
+                verbose: "standard".into(),
+                permission: "approve".into(),
+                focus: false,
+            },
+            created_at: 1,
+            updated_at: 2,
+            preview: "".into(),
+            turns: 0,
+            pinned: None,
+            queued: None,
+        };
+        store.write_sessions(&[record]).unwrap();
+        store
+            .write_automations(&[json!({
+                "id": "a-1",
+                "sessionId": "s-1",
+                "runs": [],
+                "lastRunAt": 111,
+            })])
+            .unwrap();
+    }
+
+    #[test]
+    fn dispatch_with_no_window_records_no_phantom_run() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        seed_automation_store(&store);
+        let mut emitted = 0;
+        let result = dispatch_automation_inner(&store, "a-1", false, &mut |_| {
+            emitted += 1;
+            Ok(())
+        });
+        assert_eq!(result["ok"], json!(false), "no window means no dispatch: {result}");
+        assert_eq!(emitted, 0, "nothing may be emitted when the window is gone");
+        let tasks = store.read_automations();
+        assert_eq!(tasks[0]["lastRunAt"], json!(111), "lastRunAt must not advance");
+        assert_eq!(
+            tasks[0]["runs"],
+            json!([]),
+            "no 'running' row may be recorded for a prompt nobody received"
+        );
+    }
+
+    #[test]
+    fn dispatch_rolls_back_the_run_when_delivery_fails() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        seed_automation_store(&store);
+        let result = dispatch_automation_inner(&store, "a-1", true, &mut |_| {
+            Err("event bus unavailable".to_string())
+        });
+        assert_eq!(result["ok"], json!(false), "failed delivery must report failure: {result}");
+        let tasks = store.read_automations();
+        assert_eq!(tasks[0]["lastRunAt"], json!(111), "rollback must restore lastRunAt");
+        assert_eq!(tasks[0]["runs"], json!([]), "rollback must remove the phantom run");
+    }
+
+    #[test]
+    fn dispatch_records_a_run_only_after_successful_delivery() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        seed_automation_store(&store);
+        let mut seen: Vec<Value> = Vec::new();
+        let result = dispatch_automation_inner(&store, "a-1", true, &mut |payload| {
+            seen.push(payload.clone());
+            Ok(())
+        });
+        assert_eq!(result["ok"], json!(true), "delivery must succeed: {result}");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["sessionId"], json!("s-1"));
+        assert_eq!(seen[0]["runId"], result["runId"]);
+        let tasks = store.read_automations();
+        assert!(tasks[0]["lastRunAt"].as_i64().unwrap() > 111);
+        let runs = tasks[0]["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["status"], json!("running"));
+        assert_eq!(runs[0]["id"], result["runId"]);
     }
 }

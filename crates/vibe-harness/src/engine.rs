@@ -553,6 +553,23 @@ impl HarnessSession {
         }
     }
 
+    /// Audit F13: eviction used only `has_active_turn`, so a chat with a
+    /// running background job or an open approval row was evicted as
+    /// "idle". Busy means any of the three: an active turn, a running
+    /// job, or a pending interaction row. A session whose rows have all
+    /// settled (stale) is evictable again.
+    pub fn is_busy_for_eviction(&self) -> bool {
+        self.has_active_turn() || self.has_running_jobs() || self.has_pending_interaction()
+    }
+
+    pub fn has_running_jobs(&self) -> bool {
+        self.jobs.has_running()
+    }
+
+    pub fn has_pending_interaction(&self) -> bool {
+        self.interaction.has_pending()
+    }
+
     /// Inject (or remove) the host browser driver (Swift
     /// `BrowserUseRuntime.install` / `resetInstalled`, driven by the
     /// sidecar's `syncBrowserDriver`). The shell injects when the
@@ -3255,6 +3272,81 @@ mod tests {
             session.has_active_turn(),
             "a poisoned state lock must fail closed (busy), not fabricate idle (W5)"
         );
+    }
+
+    #[tokio::test]
+    async fn eviction_busy_counts_pending_rows_and_running_jobs_not_stale_ones() {
+        // Audit F13: `has_active_turn` alone called a chat with an open
+        // approval row or a running background job "idle". The eviction
+        // predicate must count both; once the row settles / the job
+        // ends, the session is evictable again.
+        let root = tempfile::tempdir().unwrap();
+        let sink = Arc::new(CollectingSink(Mutex::new(Vec::new())));
+        let session = unit_session(root.path(), "s-f13-busy", sink.clone());
+        assert!(!session.is_busy_for_eviction(), "a fresh session is idle");
+
+        // Open approval row (no active turn): busy.
+        let desk = Arc::clone(session.interaction());
+        let waiter = tokio::spawn({
+            let desk = Arc::clone(&desk);
+            let sink = Arc::clone(&sink);
+            async move {
+                desk.wait_approval(
+                    &*sink,
+                    &CancellationToken::new(),
+                    crate::interaction::ApprovalPrompt {
+                        tool_name: "run_shell",
+                        reason: "Ask for approval",
+                        command: Some("echo hi".into()),
+                        detail: "test",
+                        project_root: std::path::Path::new("/tmp"),
+                        worktree_root: None,
+                        permission_request_already_evaluated: false,
+                    },
+                )
+                .await
+            }
+        });
+        let mut attempts = 0;
+        while !session.has_pending_interaction() && attempts < 200 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            attempts += 1;
+        }
+        assert!(session.has_pending_interaction(), "the approval row must register");
+        assert!(session.is_busy_for_eviction(), "an open approval row is busy");
+        let approval_id = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match event {
+                EventMessage::ApprovalRequested { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .expect("approval.requested event");
+        assert!(session.resolve_approval(&approval_id, ApprovalDecision::Once));
+        let _ = waiter.await;
+        assert!(!session.has_pending_interaction(), "a settled row is gone");
+        assert!(!session.is_busy_for_eviction(), "a stale (settled) row must not block eviction");
+        // A stale resolve is reported as undelivered, not swallowed.
+        assert!(!session.resolve_approval(&approval_id, ApprovalDecision::Once));
+
+        // Running background job (no active turn): busy until killed.
+        let workspace = root.path().join("workspace");
+        let job_id = session
+            .jobs
+            .start_shell("sleep 30".into(), &workspace, 60)
+            .expect("start a background job");
+        assert!(session.has_running_jobs(), "a running job must register");
+        assert!(session.is_busy_for_eviction(), "a running job is busy");
+        assert!(session.kill_job(&job_id), "kill the job");
+        let mut attempts = 0;
+        while session.has_running_jobs() && attempts < 200 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            attempts += 1;
+        }
+        assert!(!session.has_running_jobs(), "a killed job is not running");
+        assert!(!session.is_busy_for_eviction(), "an idle session is evictable");
     }
 
     #[test]

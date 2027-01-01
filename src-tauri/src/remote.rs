@@ -45,11 +45,22 @@ pub const DEFAULT_PORT: u16 = 47821;
 /// Wire constant the renderer matches (`workspace:remote:close` handler).
 pub const ACP_ACTIVE_SESSION_ID: &str = "vibecode2-active";
 const CONFIG_FILE: &str = "remote.json";
+const CURSORS_FILE: &str = "gateway-cursors.json";
 const JOURNAL_FILE: &str = "acp-events.json";
 const PAGE_BYTES: usize = 1024 * 1024;
 const MAX_EVENTS: usize = 2000;
 const MAX_BODY_BYTES: usize = 64_000;
 const PROMPT_TIMEOUT_MS: u64 = 5 * 60_000;
+/// Audit F9: a stalled loopback client must not pin a task + socket
+/// forever. The whole request (headers + body) is bounded by this.
+const LOOPBACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Audit F9: response writes get the same bound, so a dead reader cannot
+/// pin the connection task either.
+const LOOPBACK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Audit F11: `session/new` waited only 350 ms — a merely slow renderer
+/// fell into the legacy alias branch while it was still creating a real
+/// chat. Every other control call waits 8 s; session/new matches.
+const SESSION_NEW_TIMEOUT_MS: u64 = 8000;
 const APP_NAME: &str = "VibeCode3";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -90,6 +101,21 @@ fn safe_session_id_owned(raw: &str) -> Option<String> {
 /// JS `String.slice` semantics via chars (tokens can be arbitrary UTF-8).
 fn char_truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// Audit F9: constant-time equality for the bearer check. A plain `!=`
+/// short-circuits on the first differing byte; this scans the full length
+/// (folding the length difference into the accumulator) so the timing
+/// does not leak how much of a guessed token was right.
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let mut diff = (left.len() ^ right.len()) as u8;
+    for index in 0..left.len().max(right.len()) {
+        let l = left.get(index).copied().unwrap_or(0);
+        let r = right.get(index).copied().unwrap_or(0);
+        diff |= l ^ r;
+    }
+    diff == 0
 }
 
 fn token_preview(token: &str) -> String {
@@ -331,6 +357,52 @@ impl RemoteConfig {
             slack_bot_token: field("slackBotToken"),
             slack_channel_id: field("slackChannelId"),
         }
+    }
+}
+
+/// Audit F10: gateway poll cursors, persisted so a restart resumes where
+/// the last poll left off instead of re-delivering recent messages as new
+/// prompts. Written with `write_private` (atomic tmp+rename, 0600).
+#[derive(Clone, Default)]
+struct GatewayCursors {
+    telegram_offset: i64,
+    last_discord_id: String,
+    last_slack_ts: String,
+}
+
+impl GatewayCursors {
+    fn load(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            return Self::default();
+        };
+        Self {
+            telegram_offset: parsed
+                .get("telegramOffset")
+                .and_then(Value::as_i64)
+                .filter(|offset| *offset >= 0)
+                .unwrap_or(0),
+            last_discord_id: parsed
+                .get("lastDiscordId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            last_slack_ts: parsed
+                .get("lastSlackTs")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "telegramOffset": self.telegram_offset,
+            "lastDiscordId": self.last_discord_id,
+            "lastSlackTs": self.last_slack_ts,
+        })
     }
 }
 
@@ -771,6 +843,9 @@ impl RemoteHub {
     ) -> Arc<Self> {
         let journal = AcpJournal::new(options.store_dir.join(JOURNAL_FILE), MAX_EVENTS);
         let config = RemoteConfig::load(&options.store_dir.join(CONFIG_FILE));
+        // Audit F10: resume gateway polls from the persisted cursors so a
+        // restart does not re-deliver recent messages as new prompts.
+        let cursors = GatewayCursors::load(&options.store_dir.join(CURSORS_FILE));
         let hub = Arc::new(Self {
             options,
             client,
@@ -785,9 +860,9 @@ impl RemoteHub {
             control_pending: Mutex::new(HashMap::new()),
             server: Mutex::new(None),
             pollers: Mutex::new(Vec::new()),
-            telegram_offset: Mutex::new(0),
-            last_discord_id: Mutex::new(String::new()),
-            last_slack_ts: Mutex::new(String::new()),
+            telegram_offset: Mutex::new(cursors.telegram_offset),
+            last_discord_id: Mutex::new(cursors.last_discord_id),
+            last_slack_ts: Mutex::new(cursors.last_slack_ts),
         });
         // Best effort like the TS: an unreadable journal is handled by the
         // normal request path.
@@ -811,6 +886,23 @@ impl RemoteHub {
         );
         if write_private(&file, body.as_bytes()).is_err() {
             self.set_last_error("Could not save remote settings.");
+        }
+    }
+
+    /// Audit F10: persist the three gateway cursors (atomic 0600 write,
+    /// the same discipline as `persist`). Called whenever a poll advances
+    /// a cursor, so the next hub resumes instead of re-delivering.
+    fn persist_cursors(&self) {
+        let cursors = GatewayCursors {
+            telegram_offset: *self.telegram_offset.lock().unwrap(),
+            last_discord_id: self.last_discord_id.lock().unwrap().clone(),
+            last_slack_ts: self.last_slack_ts.lock().unwrap().clone(),
+        };
+        let file = self.options.store_dir.join(CURSORS_FILE);
+        let _ = std::fs::create_dir_all(&self.options.store_dir);
+        let body = format!("{}\n", serde_json::to_string_pretty(&cursors.to_value()).unwrap_or_default());
+        if write_private(&file, body.as_bytes()).is_err() {
+            self.set_last_error("Could not save gateway cursors.");
         }
     }
 
@@ -1290,6 +1382,10 @@ impl RemoteHub {
                 &json!({"id": id, "chatId": chat_id, "text": text, "sessionId": null}),
             );
         }
+        // Audit F10: persist when this poll advanced the offset.
+        if *self.telegram_offset.lock().unwrap() != offset {
+            self.persist_cursors();
+        }
     }
 
     async fn telegram_reply(&self, chat_id: &str, text: &str) {
@@ -1404,6 +1500,10 @@ impl RemoteHub {
             self.send_to_window(
                 &json!({"id": id, "chatId": null, "text": text, "sessionId": null}),
             );
+        }
+        // Audit F10: persist when this poll advanced the cursor.
+        if self.last_discord_id.lock().unwrap().as_str() != last.as_str() {
+            self.persist_cursors();
         }
     }
 
@@ -1541,6 +1641,10 @@ impl RemoteHub {
                 &json!({"id": id, "chatId": null, "text": text, "sessionId": null}),
             );
         }
+        // Audit F10: persist when this poll advanced the cursor.
+        if self.last_slack_ts.lock().unwrap().as_str() != last.as_str() {
+            self.persist_cursors();
+        }
     }
 
     async fn slack_reply(&self, channel_id: &str, text: &str) {
@@ -1600,7 +1704,7 @@ impl RemoteHub {
         }
         let config = self.config.lock().unwrap().clone();
         let auth = request.header("authorization").unwrap_or("");
-        if auth != format!("Bearer {}", config.token) {
+        if !constant_time_eq(auth, &format!("Bearer {}", config.token)) {
             return Ok(HttpResponse::json(
                 401,
                 json!({"ok": false, "error": "Unauthorized"}),
@@ -1854,7 +1958,7 @@ impl RemoteHub {
 
     async fn handle_session_new(self: &Arc<Self>, rpc_id: Value) -> HttpResponse {
         let created = self
-            .request_renderer("workspace:remote:new", json!({}), 350)
+            .request_renderer("workspace:remote:new", json!({}), SESSION_NEW_TIMEOUT_MS)
             .await;
         if created.ok {
             let Some(session_id) = created.session_id.clone() else {
@@ -1890,9 +1994,18 @@ impl RemoteHub {
                     .unwrap_or_else(|| "The VibeCode3 window is not open.".into()),
             ),
             Some("timeout") => {
-                // Older renderers have no chat creator; preserve the active-chat alias.
-                *self.active_session_id.lock().unwrap() = Some(ACP_ACTIVE_SESSION_ID.into());
-                rpc_ok(&rpc_id, json!({"sessionId": ACP_ACTIVE_SESSION_ID}))
+                // Audit F11: a timeout is not proof the renderer cannot
+                // create chats — it may still be creating one. Answering
+                // with the active-chat alias reported success for a chat
+                // that was never created (and orphaned the real one). Fail
+                // honestly instead.
+                rpc_fail(
+                    &rpc_id,
+                    -32000,
+                    &created
+                        .error
+                        .unwrap_or_else(|| "The VibeCode3 window did not answer.".into()),
+                )
             }
             _ => rpc_fail(
                 &rpc_id,
@@ -2583,14 +2696,38 @@ fn status_reason(status: u16) -> &'static str {
 /// Parse one HTTP/1.1 request off the socket. Shared by the app server and
 /// the test loopback mocks.
 async fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    read_http_request_bounded(stream, LOOPBACK_REQUEST_TIMEOUT).await
+}
+
+/// Audit F9: parse one request under a total deadline. Every read is
+/// bounded by the time remaining, so a client that drips bytes or stalls
+/// after a partial header cannot pin a task + socket indefinitely —
+/// auth is checked only after a complete request, so this bound is what
+/// keeps unauthenticated connections from holding the server.
+async fn read_http_request_bounded(
+    stream: &mut TcpStream,
+    timeout: Duration,
+) -> Option<HttpRequest> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    async fn read_chunk(
+        stream: &mut TcpStream,
+        chunk: &mut [u8; 4096],
+        deadline: tokio::time::Instant,
+    ) -> Option<usize> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(remaining, stream.read(chunk)).await {
+            Ok(Ok(read)) if read > 0 => Some(read),
+            _ => None,
+        }
+    }
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end;
     loop {
-        let read = stream.read(&mut chunk).await.ok()?;
-        if read == 0 {
-            return None;
-        }
+        let read = read_chunk(stream, &mut chunk, deadline).await?;
         buf.extend_from_slice(&chunk[..read]);
         if let Some(position) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
             header_end = position;
@@ -2627,10 +2764,8 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     }
     let mut body: Vec<u8> = buf[header_end + 4..].to_vec();
     while body.len() < content_length {
-        let read = stream.read(&mut chunk).await.ok()?;
-        if read == 0 {
-            break;
-        }
+        // A short read (EOF, error or deadline) is not a request.
+        let read = read_chunk(stream, &mut chunk, deadline).await?;
         body.extend_from_slice(&chunk[..read]);
         if body.len() > MAX_BODY_BYTES {
             return None;
@@ -2644,6 +2779,14 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         headers,
         body,
     })
+}
+
+/// Audit F9: response writes are bounded too — a client that stops
+/// reading must not pin the connection task on a blocked `write_all`.
+async fn write_all_bounded(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(LOOPBACK_WRITE_TIMEOUT, stream.write_all(bytes))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "loopback write timed out"))?
 }
 
 async fn handle_connection(hub: Arc<RemoteHub>, mut stream: TcpStream) {
@@ -2660,8 +2803,8 @@ async fn handle_connection(hub: Arc<RemoteHub>, mut stream: TcpStream) {
                 status_reason(status),
                 body.len()
             );
-            let _ = stream.write_all(head.as_bytes()).await;
-            let _ = stream.write_all(body.as_bytes()).await;
+            let _ = write_all_bounded(&mut stream, head.as_bytes()).await;
+            let _ = write_all_bounded(&mut stream, body.as_bytes()).await;
         }
         HttpResponse::Empty { status } => {
             let head = format!(
@@ -2669,18 +2812,18 @@ async fn handle_connection(hub: Arc<RemoteHub>, mut stream: TcpStream) {
                 status,
                 status_reason(status)
             );
-            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = write_all_bounded(&mut stream, head.as_bytes()).await;
         }
         HttpResponse::Stream { plan } => {
             let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
-            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = write_all_bounded(&mut stream, head.as_bytes()).await;
             let mut dead = false;
             let answer = if let Some(frames) = plan.frames {
                 let mut frames = frames;
                 loop {
                     match frames.recv().await {
                         Some(PromptMsg::Frame(frame)) => {
-                            if !dead && stream.write_all(frame.as_bytes()).await.is_err() {
+                            if !dead && write_all_bounded(&mut stream, frame.as_bytes()).await.is_err() {
                                 dead = true;
                             }
                         }
@@ -2706,7 +2849,7 @@ async fn handle_connection(hub: Arc<RemoteHub>, mut stream: TcpStream) {
                         answer.cursor,
                         json!({"jsonrpc": "2.0", "id": plan.rpc_id, "result": {"stopReason": answer.stop_reason, "_meta": {"text": answer.text}}})
                     );
-                    let _ = stream.write_all(frame.as_bytes()).await;
+                    let _ = write_all_bounded(&mut stream, frame.as_bytes()).await;
                 }
             }
             let _ = stream.shutdown().await;
@@ -3673,8 +3816,9 @@ mod tests {
         );
         assert_eq!(init_body["result"]["authMethods"], json!([]));
 
-        // The test sink never answers control calls: session/new times out
-        // after 350ms and preserves the legacy active-chat alias.
+        // The test sink never answers control calls: session/new waits the
+        // full 8 s bound (Audit F11) and then fails honestly instead of
+        // reporting the legacy active-chat alias as a created session.
         let created = call(
             json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": dir, "mcpServers": []}}),
             Some(auth.clone()),
@@ -3682,10 +3826,12 @@ mod tests {
         .await;
         let created_body = created.json::<Value>().await.unwrap();
         assert_eq!(created_body["id"], json!(2));
+        assert_eq!(created_body["error"]["code"], json!(-32000));
         assert_eq!(
-            created_body["result"]["sessionId"],
-            json!(ACP_ACTIVE_SESSION_ID)
+            created_body["error"]["message"],
+            json!("The VibeCode3 window did not answer.")
         );
+        assert!(created_body.get("result").is_none());
 
         let prompt = tokio::spawn(call(
             json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
@@ -4802,6 +4948,197 @@ mod tests {
         hub.shutdown();
         sink.release();
         upstream.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- 14. F9: loopback read bounds + constant-time token compare -----------
+
+    #[test]
+    fn constant_time_compare_matches_only_exact_strings() {
+        assert!(constant_time_eq("Bearer abc123", "Bearer abc123"));
+        assert!(constant_time_eq("", ""));
+        assert!(!constant_time_eq("Bearer abc123", "Bearer abc124"));
+        assert!(!constant_time_eq("Bearer abc123", "Bearer abc12"));
+        assert!(!constant_time_eq("Bearer abc12", "Bearer abc123"));
+        assert!(!constant_time_eq("", "Bearer abc123"));
+        assert!(!constant_time_eq("Bearer abc123", ""));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_request_read_aborts_a_stalled_client() {
+        // Audit F9: a client that sends a partial request and then stalls
+        // used to pin a task + socket forever, unauthenticated. The bounded
+        // read must give up instead of waiting on the socket.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .await
+                .unwrap();
+            // Hold the connection open without completing the request.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            stream
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let parsed = read_http_request_bounded(&mut client, Duration::from_millis(100)).await;
+        assert!(parsed.is_none(), "a stalled request must not parse");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the read bound must fire promptly, took {:?}",
+            started.elapsed()
+        );
+        server.abort();
+
+        // A complete request still parses under the same bound.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stream
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let parsed = read_http_request_bounded(&mut client, Duration::from_secs(2)).await;
+        let request = parsed.expect("a complete request must parse");
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/health");
+        server.abort();
+    }
+
+    // -- 15. F10: gateway cursors survive a hub restart ------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_cursors_round_trip_through_the_cursor_file() {
+        let dir = temp_dir();
+        let sink = Arc::new(TestSink::default());
+        let hub = test_hub(&dir, &sink, GatewayEndpoints::default(), None);
+        *hub.telegram_offset.lock().unwrap() = 42;
+        *hub.last_discord_id.lock().unwrap() = "99".into();
+        *hub.last_slack_ts.lock().unwrap() = "100.5".into();
+        hub.persist_cursors();
+
+        let cursor_path = dir.join("gateway-cursors.json");
+        assert_eq!(file_mode(&cursor_path), 0o600, "cursors file must be 0600");
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cursor_path).unwrap()).unwrap();
+        assert_eq!(stored["telegramOffset"], json!(42));
+        assert_eq!(stored["lastDiscordId"], json!("99"));
+        assert_eq!(stored["lastSlackTs"], json!("100.5"));
+
+        let sink2 = Arc::new(TestSink::default());
+        let hub2 = test_hub(&dir, &sink2, GatewayEndpoints::default(), None);
+        assert_eq!(*hub2.telegram_offset.lock().unwrap(), 42);
+        assert_eq!(hub2.last_discord_id.lock().unwrap().as_str(), "99");
+        assert_eq!(hub2.last_slack_ts.lock().unwrap().as_str(), "100.5");
+        hub.shutdown();
+        hub2.shutdown();
+        sink.release();
+        sink2.release();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn telegram_poll_persists_its_offset_across_restart() {
+        let dir = temp_dir();
+        let telegram = MockUpstream::start(|request| {
+            if request.path.contains("/getUpdates") {
+                (
+                    200,
+                    json!({"ok": true, "result": [
+                        {"update_id": 10, "message": {"chat": {"id": 42}, "text": "hi"}}
+                    ]}).to_string(),
+                )
+            } else {
+                (200, json!({"ok": true}).to_string())
+            }
+        });
+        let sink = Arc::new(TestSink::default());
+        let endpoints = GatewayEndpoints {
+            telegram_base: format!("http://127.0.0.1:{}", telegram.port),
+            ..GatewayEndpoints::default()
+        };
+        let hub = test_hub(&dir, &sink, endpoints.clone(), Some(25));
+        hub.configure(Some(&json!({
+            "enabled": true, "port": free_port(), "token": "cursor-test-token-0123456789",
+            "telegramBotToken": "123:abc", "telegramChatId": "42"
+        })));
+        assert!(
+            wait_until(4000, || !sink.messages().is_empty()).await,
+            "telegram poll never reached the renderer"
+        );
+        assert!(
+            wait_until(2000, || *hub.telegram_offset.lock().unwrap() == 11).await,
+            "offset never advanced past the served update"
+        );
+        hub.shutdown();
+        sink.release();
+
+        // A fresh hub on the same store must resume at the persisted offset
+        // instead of re-serving update 10 as a brand-new prompt.
+        let sink2 = Arc::new(TestSink::default());
+        let hub2 = test_hub(&dir, &sink2, endpoints, Some(25));
+        assert_eq!(
+            *hub2.telegram_offset.lock().unwrap(),
+            11,
+            "the persisted offset must be restored on restart"
+        );
+        telegram.stop();
+        hub2.shutdown();
+        sink2.release();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- 16. F11: session/new waits for a slow renderer ------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_new_waits_for_a_slow_renderer_instead_of_returning_the_alias() {
+        let dir = temp_dir();
+        let sink = Arc::new(TestSink::default());
+        let hub = test_hub(&dir, &sink, GatewayEndpoints::default(), None);
+        let port = free_port();
+        let token = "slow-new-token-0123456789";
+        configure_and_wait_running(&hub, port, token).await;
+        // The renderer answers 600 ms late — past the old 350 ms fallback,
+        // well inside the 8 s bound every other control call uses.
+        sink.auto_reply(move |hub, channel, payload| {
+            if channel != "workspace:remote:new" {
+                return;
+            }
+            let request_id = payload["requestId"].as_str().unwrap().to_string();
+            let hub = Arc::clone(hub);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                hub.handle_control_reply_value(&[
+                    json!(request_id),
+                    json!({"ok": true, "sessionId": "s-slow", "title": "Slow chat", "projectRoot": "/tmp/slow"}),
+                ]);
+            });
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let response = client()
+            .post(format!("{base}/acp"))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}}))
+            .send()
+            .await
+            .unwrap();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["id"], json!(2));
+        assert_eq!(
+            body["result"]["sessionId"],
+            json!("s-slow"),
+            "a merely slow renderer must not fall into the legacy alias: {body}"
+        );
+        assert!(body.get("error").is_none(), "no error expected: {body}");
+        hub.shutdown();
+        sink.release();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

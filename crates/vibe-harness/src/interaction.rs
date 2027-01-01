@@ -135,6 +135,29 @@ impl InteractionDesk {
         settle
     }
 
+    /// True while any approval/question/patch row is still open. A
+    /// poisoned map lock fails closed (busy) so eviction never assumes
+    /// a pending row is gone. Settled/timed-out rows are removed, so
+    /// only live waits count.
+    pub fn has_pending(&self) -> bool {
+        // Each map has a distinct sender type; check them individually.
+        // A poisoned lock fails closed (busy) so eviction never assumes
+        // a pending row is gone.
+        let approvals_pending = match self.approvals.lock() {
+            Ok(guard) => !guard.is_empty(),
+            Err(_) => true,
+        };
+        let questions_pending = match self.questions.lock() {
+            Ok(guard) => !guard.is_empty(),
+            Err(_) => true,
+        };
+        let patches_pending = match self.patches.lock() {
+            Ok(guard) => !guard.is_empty(),
+            Err(_) => true,
+        };
+        approvals_pending || questions_pending || patches_pending
+    }
+
     pub fn resolve_approval(&self, id: &str, decision: ApprovalDecision) -> bool {
         let sender = self
             .approvals

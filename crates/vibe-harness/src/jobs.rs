@@ -147,6 +147,15 @@ impl BackgroundJobs {
             .unwrap_or(0)
     }
 
+    /// True while any background job is still running. A poisoned jobs
+    /// lock fails closed (busy) so eviction never assumes a job is done.
+    pub fn has_running(&self) -> bool {
+        match self.jobs.lock() {
+            Ok(jobs) => jobs.values().any(|job| job.snapshot.status == JobStatus::Running),
+            Err(_) => true,
+        }
+    }
+
     /// Spawn a background shell job. Output is captured live; the process is
     /// killed when the timeout expires.
     pub fn start_shell(

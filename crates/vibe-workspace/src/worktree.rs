@@ -12,7 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::Serialize;
 use uuid::Uuid;
@@ -38,10 +39,40 @@ struct GitResult {
     stderr: String,
 }
 
+/// Audit F16: every git invocation is bounded. A hung `worktree add` or a
+/// `commit` tripping a credential prompt used to hang the IPC handler with
+/// no cancel path; 30 s matches the shell's other long-operation bounds
+/// (project diagnostics 20 s, MCP probes 30 s).
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn run_git(cwd: &Path, args: &[&str], env: &[(&str, String)]) -> GitResult {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(cwd).args(args);
+    // `run_bounded` borrows `args`; the `-C <cwd>` prefix needs an owned
+    // cwd string for the duration of the call.
+    let mut owned: Vec<String> = Vec::with_capacity(args.len() + 2);
+    owned.push("-C".to_string());
+    owned.push(cwd.to_string_lossy().into_owned());
+    owned.extend(args.iter().map(|arg| arg.to_string()));
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    run_bounded("git", &refs, cwd, env, GIT_TIMEOUT)
+}
+
+/// Run a command with a hard timeout, killing the child when the bound
+/// fires. stdout/stderr are drained on reader threads so a chatty child
+/// cannot block on a full pipe while the poll loop waits.
+fn run_bounded(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    env: &[(&str, String)],
+    timeout: Duration,
+) -> GitResult {
+    let mut command = Command::new(program);
     command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -50,17 +81,79 @@ fn run_git(cwd: &Path, args: &[&str], env: &[(&str, String)]) -> GitResult {
     for (key, value) in env {
         command.env(key, value);
     }
-    match command.output() {
-        Ok(output) => GitResult {
-            ok: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        },
-        Err(error) => GitResult {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return GitResult {
+                ok: false,
+                stdout: String::new(),
+                stderr: error.to_string(),
+            }
+        }
+    };
+    use std::io::Read;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return GitResult {
+                    ok: false,
+                    stdout: String::new(),
+                    stderr: error.to_string(),
+                };
+            }
+        }
+    };
+    let Some(status) = status else {
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        return GitResult {
             ok: false,
             stdout: String::new(),
-            stderr: error.to_string(),
-        },
+            stderr: format!("git timed out after {timeout:?}"),
+        };
+    };
+    let stdout = stdout_reader
+        .join()
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .join()
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .unwrap_or_default();
+    GitResult {
+        ok: status.success(),
+        stdout,
+        stderr,
     }
 }
 
@@ -649,16 +742,26 @@ pub fn review_worktree(handle: &WorktreeHandle) -> WorktreeReview {
 }
 
 fn identity_args(dir: &Path) -> Vec<String> {
-    let email = run_git(dir, &["config", "user.email"], &[]);
-    if email.ok && !email.stdout.trim().is_empty() {
-        return Vec::new();
+    identity_args_with_env(dir, &[])
+}
+
+fn identity_args_with_env(dir: &Path, env: &[(&str, String)]) -> Vec<String> {
+    // Audit F16: check both fields independently — an email without a name
+    // (or vice versa) still fails `git commit`/`merge` with an identity
+    // error. Only the missing field gets a fallback; configured values
+    // are never overridden.
+    let configured = |key: &str| {
+        let result = run_git(dir, &["config", key], env);
+        result.ok && !result.stdout.trim().is_empty()
+    };
+    let mut args = Vec::new();
+    if !configured("user.name") {
+        args.extend(["-c".into(), "user.name=VibeCode3".into()]);
     }
-    vec![
-        "-c".into(),
-        "user.name=VibeCode3".into(),
-        "-c".into(),
-        "user.email=vibecode2@localhost".into(),
-    ]
+    if !configured("user.email") {
+        args.extend(["-c".into(), "user.email=vibecode2@localhost".into()]);
+    }
+    args
 }
 
 pub fn merge_worktree(handle: &WorktreeHandle, message: &str) -> WorktreeActionResult {
@@ -970,6 +1073,95 @@ mod tests {
         assert_eq!(status.stdout.trim(), "", "status: {}", status.stdout);
         // Idempotent: a second prepare links nothing new.
         assert!(prepare_worktree_dependencies(&repo, &dir).is_empty());
+    }
+
+    /// Audit F16: `identity_args` only checked `user.email`. A repo with an
+    /// email but no `user.name` still failed every commit/merge with a git
+    /// identity error. The fallback must be per-field.
+    #[test]
+    fn identity_args_falls_back_per_field_not_only_on_email() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        // Isolate from the developer's global/system git config so only the
+        // repo-local values below decide.
+        let env: Vec<(&str, String)> = vec![
+            ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
+            ("GIT_CONFIG_SYSTEM", "/dev/null".into()),
+        ];
+        // Email only: the name fallback must appear, the email one must not.
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        let args = identity_args_with_env(&repo, &env);
+        assert!(
+            args.iter().any(|arg| arg == "user.name=VibeCode3"),
+            "missing user.name must get the fallback, got {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("user.email=")),
+            "a configured email must not be overridden, got {args:?}"
+        );
+        // Name only: symmetric.
+        git(&repo, &["config", "--unset", "user.email"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        let args = identity_args_with_env(&repo, &env);
+        assert!(
+            args.iter().any(|arg| arg == "user.email=vibecode2@localhost"),
+            "missing user.email must get the fallback, got {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("user.name=")),
+            "a configured name must not be overridden, got {args:?}"
+        );
+        // Both configured: no fallback at all.
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        assert!(identity_args_with_env(&repo, &env).is_empty(), "both set means no fallback");
+        // Neither configured: both fallbacks.
+        git(&repo, &["config", "--unset", "user.email"]);
+        git(&repo, &["config", "--unset", "user.name"]);
+        let args = identity_args_with_env(&repo, &env);
+        assert_eq!(args.len(), 4, "both missing means both fallbacks: {args:?}");
+    }
+
+    /// Audit F16: `run_git` used `Command::output()` with no bound — a hung
+    /// git invocation hung the IPC handler forever. The bounded runner must
+    /// kill a hanging command and report a timeout instead of waiting.
+    #[test]
+    fn bounded_command_kills_a_hanging_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let result = run_bounded(
+            "/bin/sleep",
+            &["30"],
+            temp.path(),
+            &[],
+            std::time::Duration::from_millis(100),
+        );
+        assert!(!result.ok, "a timed-out command must report failure");
+        assert!(
+            result.stderr.contains("timed out"),
+            "timeout must be reported honestly: {}",
+            result.stderr
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the bound must fire promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn bounded_command_returns_output_for_a_fast_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let result = run_bounded(
+            "/bin/echo",
+            &["hello"],
+            temp.path(),
+            &[],
+            std::time::Duration::from_secs(5),
+        );
+        assert!(result.ok, "stderr: {}", result.stderr);
+        assert_eq!(result.stdout.trim(), "hello");
     }
 
     #[test]
