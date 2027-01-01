@@ -13,7 +13,6 @@ futures-util.workspace = true
 getrandom.workspace = true
 glob.workspace = true
 hex.workspace = true
-libc.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

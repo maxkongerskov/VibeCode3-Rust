@@ -276,7 +276,15 @@ impl MemoryStorage {
         session_id: &str,
         content: &str,
     ) -> std::io::Result<Option<PathBuf>> {
-        self.ensure_dirs()?;
+        // T16: a bare `ensure_dirs?` error carries no path ("File exists"),
+        // which turns the caller's honest failure message into an
+        // undiagnosable one. Name the directory that could not be created.
+        self.ensure_dirs().map_err(|error| {
+            std::io::Error::other(format!(
+                "session log could not be created under {}: {error}",
+                self.sessions_dir().display()
+            ))
+        })?;
         if self.ephemeral {
             return Ok(None);
         }
@@ -397,6 +405,11 @@ pub struct MemorySearchHit {
 pub struct MemoryIndex {
     index_path: PathBuf,
     chunks: Mutex<Vec<MemoryChunk>>,
+    /// W10: entries dropped at load because their line was corrupt. A
+    /// non-zero count means the on-disk index is lossy — the backend
+    /// surfaces it once per turn start instead of presenting a silently
+    /// truncated recall view.
+    unreadable_entries: std::sync::atomic::AtomicUsize,
 }
 
 impl MemoryIndex {
@@ -404,6 +417,7 @@ impl MemoryIndex {
         let index = Self {
             index_path: index_path.to_path_buf(),
             chunks: Mutex::new(Vec::new()),
+            unreadable_entries: std::sync::atomic::AtomicUsize::new(0),
         };
         index.load_from_disk();
         index
@@ -417,17 +431,23 @@ impl MemoryIndex {
                 return;
             }
         };
-        // Skip lines that cannot be decoded rather than discarding the file.
-        let decoded: Vec<MemoryChunk> = raw
-            .lines()
-            .filter(|line| !line.is_empty())
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        if !raw.trim().is_empty() && decoded.is_empty() {
-            // Swift logs a Diagnostics.warn here; the harness has no
-            // diagnostics channel, so the corrupt index is treated as empty.
+        // Skip lines that cannot be decoded rather than discarding the file,
+        // but W10: never silently. A corrupt `index.jsonl` used to be
+        // treated as empty with no trace while the retrieval recall block
+        // claimed to be a real memory view.
+        let mut decoded: Vec<MemoryChunk> = Vec::new();
+        let mut unreadable = 0usize;
+        for line in raw.lines().filter(|line| !line.is_empty()) {
+            match serde_json::from_str(line) {
+                Ok(chunk) => decoded.push(chunk),
+                Err(_) => unreadable += 1,
+            }
         }
-        *self.lock_chunks() = decoded;
+        let mut slot = self.lock_chunks();
+        *slot = decoded;
+        drop(slot);
+        self.unreadable_entries
+            .store(unreadable, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn lock_chunks(&self) -> std::sync::MutexGuard<'_, Vec<MemoryChunk>> {
@@ -440,16 +460,23 @@ impl MemoryIndex {
         self.lock_chunks().len()
     }
 
+    /// W10: entries dropped at load because their `index.jsonl` line was
+    /// corrupt. Zero for a healthy or not-yet-created index.
+    pub fn unreadable_entries(&self) -> usize {
+        self.unreadable_entries
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn all_chunks(&self) -> Vec<MemoryChunk> {
         self.lock_chunks().clone()
     }
 
-    fn set_chunks(&self, next: Vec<MemoryChunk>) {
+    fn set_chunks(&self, next: Vec<MemoryChunk>) -> std::io::Result<()> {
         *self.lock_chunks() = next.clone();
-        self.persist(&next);
+        self.persist(&next)
     }
 
-    pub fn upsert(&self, chunk: MemoryChunk) {
+    pub fn upsert(&self, chunk: MemoryChunk) -> std::io::Result<()> {
         let mut chunks = self.lock_chunks();
         if let Some(existing) = chunks.iter_mut().find(|c| c.id == chunk.id) {
             *existing = chunk;
@@ -458,10 +485,10 @@ impl MemoryIndex {
         }
         let snapshot = chunks.clone();
         drop(chunks);
-        self.persist(&snapshot);
+        self.persist(&snapshot)
     }
 
-    pub fn upsert_many(&self, new_chunks: Vec<MemoryChunk>) {
+    pub fn upsert_many(&self, new_chunks: Vec<MemoryChunk>) -> std::io::Result<()> {
         let mut chunks = self.lock_chunks();
         for chunk in new_chunks {
             if let Some(existing) = chunks.iter_mut().find(|c| c.id == chunk.id) {
@@ -472,7 +499,7 @@ impl MemoryIndex {
         }
         let snapshot = chunks.clone();
         drop(chunks);
-        self.persist(&snapshot);
+        self.persist(&snapshot)
     }
 
     /// Rebuild chunks from memory files + session logs. Keeps explicitly
@@ -542,7 +569,15 @@ impl MemoryIndex {
             })
             .collect();
         let next: Vec<MemoryChunk> = kept.into_iter().chain(aged).collect();
-        self.set_chunks(next);
+        if let Err(error) = self.set_chunks(next) {
+            // W10: a failed index persist silently dropped every chunk that
+            // only lived in index.jsonl (compaction-recovery chunks in
+            // particular — they vanish across restart with no trace).
+            eprintln!(
+                "vibe-harness: project memory index could not be persisted to {}: {error}. Memory written this turn may not survive a restart.",
+                self.index_path.display()
+            );
+        }
     }
 
     pub fn search(&self, query: &str, max_results: usize) -> Vec<MemorySearchHit> {
@@ -593,7 +628,7 @@ impl MemoryIndex {
 
     /// Always write, including an empty snapshot, so a full reindex cannot
     /// leave a stale index.jsonl behind (Swift's persist note).
-    fn persist(&self, snapshot: &[MemoryChunk]) {
+    fn persist(&self, snapshot: &[MemoryChunk]) -> std::io::Result<()> {
         let mut out = String::new();
         for chunk in snapshot {
             if let Ok(line) = serde_json::to_string(chunk) {
@@ -601,7 +636,7 @@ impl MemoryIndex {
                 out.push('\n');
             }
         }
-        let _ = write_atomic(&self.index_path, &out);
+        write_atomic(&self.index_path, &out)
     }
 }
 
@@ -998,18 +1033,33 @@ impl MemoryBackend {
             self.storage.workspace_memory_file()
         };
         let chunks = chunk_markdown(text, &path.to_string_lossy(), scope.as_str());
-        self.index.upsert_many(chunks);
-        Ok(())
+        // W10: the MEMORY.md append succeeded but the index persist is what
+        // makes the note retrievable — a silent failure here would leave
+        // "remembered" text unfindable by memory_search forever. Surface it.
+        self.index.upsert_many(chunks).map_err(|error| {
+            std::io::Error::other(format!(
+                "the memory file was appended but the memory index could not be persisted to {}: {error}",
+                self.storage.index_file().display()
+            ))
+        })
     }
 
     pub fn remember_tool_fact(&self, text: &str) {
-        self.index.upsert(MemoryChunk::new(
+        let chunk = MemoryChunk::new(
             "tool://memory",
             "tool",
             text.to_string(),
             1,
             1,
-        ));
+        );
+        if let Err(error) = self.index.upsert(chunk) {
+            // Out-of-band fact; no caller can retry, but it must not vanish
+            // silently (W10).
+            eprintln!(
+                "vibe-harness: tool memory fact could not be persisted to {}: {error}",
+                self.storage.index_file().display()
+            );
+        }
     }
 
     pub fn write_session_log(
@@ -1235,7 +1285,11 @@ impl MemoryBackend {
 
         let (consolidated, reason_tag) = run_consolidate(&prompt_input);
 
-        if trim_full(&consolidated).is_empty() || consolidated.contains("NO_REPLY") {
+        // W10: NO_REPLY is the exact return value meaning "no durable
+        // signals". A substring check dropped real consolidations whose
+        // text merely *mentions* the sentinel (e.g. a user discussing the
+        // sentinel itself) — compare against the exact sentinel value.
+        if trim_full(&consolidated).is_empty() || consolidated == "NO_REPLY" {
             return Ok(DreamResult {
                 did_run: false,
                 dream_reason: if reason_tag == "extractive" {
@@ -1248,9 +1302,16 @@ impl MemoryBackend {
         self.storage
             .append_memory(MemoryScope::Workspace, &consolidated)?;
         // Only delete session logs that were included in the consolidation
-        // blob — older logs beyond the cap must not be wiped.
+        // blob — older logs beyond the cap must not be wiped. W10: a failed
+        // deletion used to be silently swallowed, so the next dream would
+        // re-consolidate the same logs and duplicate the memory entry.
         for url in &consumed {
-            let _ = fs::remove_file(url);
+            if let Err(error) = fs::remove_file(url) {
+                return Err(std::io::Error::other(format!(
+                    "the consolidated memory was appended, but the consumed session log {} could not be deleted: {error} — the next dream would duplicate this consolidation",
+                    url.display()
+                )));
+            }
         }
         self.index.reindex(&self.storage);
         MemoryDream::record_consolidation(&self.storage.dream_lock_file());
@@ -1290,13 +1351,22 @@ impl MemoryBackend {
     }
 
     pub fn mark_compaction_recovery(&self, text: &str) {
-        self.index.upsert(MemoryChunk::new(
+        let chunk = MemoryChunk::new(
             "compaction://recovery",
             "compaction_recovery",
             text.to_string(),
             1,
             1,
-        ));
+        );
+        if let Err(error) = self.index.upsert(chunk) {
+            // W10: a recovery chunk that fails to persist silently vanished
+            // across restart — the post-compaction session then had no
+            // memory recovery with no trace.
+            eprintln!(
+                "vibe-harness: compaction recovery chunk could not be persisted to {}: {error}. Memory recovery after compaction will be missing this note.",
+                self.storage.index_file().display()
+            );
+        }
     }
 }
 
@@ -1479,7 +1549,15 @@ fn memory_log_decision(runtime: &ToolRuntime, args: &Value, base: &Path) -> Tool
     if let Some(parent) = url.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    runtime.checkpoints.capture_before(&runtime.turn_id, &url);
+    // T13 parity (main): a failed checkpoint capture refuses the mutation —
+    // the memory tool captures DECISIONS.md's pre-state, and mutating
+    // without it would lose the rewind forever while reporting success.
+    if !runtime.checkpoints.capture_before(&runtime.turn_id, &url) {
+        return ToolOutcome::error(format!(
+            "memory: checkpoint persistence failed before mutation: the pre-mutation snapshot of {} could not be saved. No changes were made.",
+            url.display()
+        ));
+    }
     if !url.exists() {
         if let Err(error) = write_atomic(&url, DECISIONS_HEADER) {
             return ToolOutcome::error(format!("Error creating {}: {error}", url.display()));
@@ -1542,7 +1620,13 @@ fn memory_write_handoff(runtime: &ToolRuntime, args: &Value, base: &Path) -> Too
     let content = format!(
         "# Session Handoff — {date_only}\n\n> Generated at {timestamp}. Read this before making any changes in a new session.\n\n## What Was Done\n\n{summary}\n\n## Current Build / Test State\n\n{state_section}\n\n## Next Steps (in priority order)\n\n{next_section}\n\n---\n*Read DECISIONS.md for architectural context on past choices.*"
     );
-    runtime.checkpoints.capture_before(&runtime.turn_id, &url);
+    // T13 parity (main): a failed checkpoint capture refuses the mutation.
+    if !runtime.checkpoints.capture_before(&runtime.turn_id, &url) {
+        return ToolOutcome::error(format!(
+            "memory: checkpoint persistence failed before mutation: the pre-mutation snapshot of {} could not be saved. No changes were made.",
+            url.display()
+        ));
+    }
     match write_atomic(&url, &content) {
         Ok(()) => MemoryUpdateReminder::result(
             format!("Session handoff written to {}.", url.display()),
@@ -1602,17 +1686,25 @@ fn memory_remember(runtime: &ToolRuntime, args: &Value, base: &Path) -> ToolOutc
     if let Err(error) = backend.remember(&text) {
         return ToolOutcome::error(format!("Error remembering: {error}"));
     }
-    // Keep DECISIONS.md human-readable export when rationale present (Swift
-    // discards the log_decision result here — port faithfully).
+    // Keep DECISIONS.md human-readable export when rationale present. W10:
+    // the discarded export result used to report clean success while the
+    // DECISIONS.md write silently never happened — the ack must say so.
+    let mut export_note = String::new();
     if arg_opt_str(args, "rationale")
         .map(|r| !trim_full(r).is_empty())
         .unwrap_or(false)
     {
-        let _ = memory_log_decision(runtime, args, base);
+        let export = memory_log_decision(runtime, args, base);
+        if export.is_error {
+            export_note = format!(
+                "\n\nWarning: the memory was written, but the human-readable DECISIONS.md export failed: {}",
+                export.content
+            );
+        }
     }
     let clipped: String = text.chars().take(80).collect();
     MemoryUpdateReminder::result(
-        format!("Remembered in workspace memory ({clipped}…)."),
+        format!("Remembered in workspace memory ({clipped}…).{export_note}"),
         "remember",
         &text,
         Vec::new(),

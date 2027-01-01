@@ -178,6 +178,7 @@ export interface EngineReport {
   browser: BrowserSettings
   computerUse: ComputerUseSettings
   files: EngineFile[]
+  diagnostics?: string[]
 }
 
 export interface BackgroundJobInfo {
@@ -961,7 +962,8 @@ export const PROTOCOL_SCHEMA = {
       "memory": "MemorySettings",
       "browser": "BrowserSettings",
       "computerUse": "ComputerUseSettings",
-      "files": "[EngineFile]"
+      "files": "[EngineFile]",
+      "diagnostics?": "[string]"
     },
     "BackgroundJobInfo": {
       "id": "string",

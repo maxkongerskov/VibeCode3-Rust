@@ -226,6 +226,10 @@ pub struct HarnessSession {
     /// turns reuse the connected pool instead of re-spawning stdio
     /// servers and re-running tools/list on every send.
     mcp_holder: Arc<crate::mcp_oauth::McpSessionHolder>,
+    /// W10: out-of-turn degradation notices (unreadable SKILL.md skips)
+    /// buffered for the next `inspect_capabilities` report after being
+    /// emitted on the sink. Drained on read.
+    diagnostics: Mutex<Vec<String>>,
     /// Host browser driver slot (Swift `BrowserUseRuntime.install` /
     /// `syncBrowserDriver`): the Tauri shell injects its wry/WKWebView
     /// driver (`src-tauri/src/browser.rs`, `WryBrowserDriver`) here when
@@ -293,19 +297,6 @@ fn bool_from_toggles(toggles: &[vibe_protocol::ToolToggle], catalog: &[(&str, &s
         next.insert(name.to_string(), toggle.enabled);
     }
     Ok(next)
-}
-
-fn discover_session_skills(
-    workspace: &Path,
-    project_root: &Path,
-    has_cua_driver: bool,
-) -> Vec<DiscoveredSkill> {
-    let main = if workspace != project_root {
-        Some(workspace)
-    } else {
-        None
-    };
-    skills::discover_with_cua(project_root, main, has_cua_driver)
 }
 
 fn session_backend_valid(backend: &BackendConfig) -> Result<(), EngineError> {
@@ -469,16 +460,16 @@ impl HarnessSession {
             &mcp_oauth,
         ))));
 
-        Ok(Arc::new(Self {
+        let session = Arc::new(Self {
             id: session_id,
             jobs,
             job_history: Mutex::new(history),
-            workspace,
+            workspace: workspace.clone(),
             project_root,
             main_checkout,
             store_dir: options.store_dir,
             sandbox: options.sandbox,
-            sink: options.sink,
+            sink: Arc::clone(&options.sink),
             client: options.client.unwrap_or_else(http_client),
             interaction: Arc::new(InteractionDesk::new()),
             hooks,
@@ -488,7 +479,46 @@ impl HarnessSession {
             plan_approval_reviewer: Mutex::new(None),
             background_compaction: Mutex::new(None),
             state: Mutex::new(state),
-        }))
+            diagnostics: Mutex::new(Vec::new()),
+        });
+        // W10: degradation that happens outside a turn (unreadable
+        // SKILL.md, corrupt memory index) has no event stream to ride —
+        // surface it through the report and drain it.
+        session.report_skill_discovery_skips();
+        Ok(session)
+    }
+
+    /// W10: discovery skips from session construction and settings reads
+    /// are emitted on the session sink (a turn's `Info` stream) and
+    /// buffered for `inspect_capabilities` to append to its report.
+    fn report_skill_discovery_skips(&self) {
+        let (_, skips) = crate::skills::discover_in_public(
+            &self.workspace,
+            Some(self.project_root.as_path()),
+            self.state
+                .lock()
+                .map(|state| state.prefs.has_cua_driver())
+                .unwrap_or(false),
+        );
+        for message in skips {
+            self.emit(EventMessage::Info { message: message.clone() });
+            let mut buffer = self
+                .diagnostics
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            buffer.push(message);
+        }
+    }
+
+    /// Drain buffered out-of-turn diagnostics (discovery skips). Each
+    /// message is delivered exactly once: on the sink at buffer time and
+    /// here in report form afterwards.
+    fn drain_diagnostics(&self) -> Vec<String> {
+        let mut buffer = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        std::mem::take(&mut *buffer)
     }
 
     pub fn id(&self) -> &str {
@@ -608,11 +638,22 @@ impl HarnessSession {
             Ok(state) => (state.prefs.clone(), state.model.clone()),
             Err(_) => (EnginePrefs::defaults(), ModelSpec { id: "unknown".into(), display_name: None, context_length: None, parameter_count_b: None, supports_tools: None, supports_thinking: None, supports_vision: None, family: None, quantization: None, compatibility: None }),
         };
-        let discovered = discover_session_skills(
+        let (discovered, skips) = crate::skills::discover_in_public(
             &self.workspace,
-            &self.project_root,
+            Some(self.project_root.as_path()),
             prefs.has_cua_driver(),
         );
+        // W10: a report that silently omitted an unreadable skill would
+        // mislead the UI's skills surface — emit the skip on the sink and
+        // buffer it for this report's `diagnostics`.
+        for message in skips {
+            self.emit(EventMessage::Info { message: message.clone() });
+            let mut buffer = self
+                .diagnostics
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            buffer.push(message);
+        }
         let mut tools: Vec<ToolState> = tool_catalog()
             .into_iter()
             // Sidecar EnginePreferences.report: the browser verbs are in
@@ -724,6 +765,14 @@ impl HarnessSession {
             browser: prefs.browser,
             computer_use: prefs.computer_use,
             files,
+            diagnostics: {
+                let drained = self.drain_diagnostics();
+                if drained.is_empty() {
+                    None
+                } else {
+                    Some(drained)
+                }
+            },
         }
     }
 
@@ -737,9 +786,13 @@ impl HarnessSession {
             .map_err(EngineError::BadRequest)?;
         // Persist skill toggles on disk so they survive a relaunch.
         if let Some(switches) = patch.skills.as_ref() {
-            let discovered = discover_session_skills(
+            // W10: the discovery here also collects unreadable-SKILL.md
+            // skips; the report this update returns emits them (on the sink
+            // and in `diagnostics`) via `inspect_capabilities` — emitting
+            // twice would be noise.
+            let (discovered, _) = crate::skills::discover_in_public(
                 &self.workspace,
-                &self.project_root,
+                Some(self.project_root.as_path()),
                 next.has_cua_driver(),
             );
             for toggle in switches {
@@ -747,8 +800,25 @@ impl HarnessSession {
                 if id.is_empty() {
                     return Err(EngineError::BadRequest("skill id must not be empty".into()));
                 }
-                if let Some(skill) = discovered.iter().find(|skill| skill.name.to_lowercase() == id) {
-                    if skill.managed {
+                match discovered.iter().find(|skill| skill.name.to_lowercase() == id) {
+                    // W10: a toggle that persists nothing while claiming Ok
+                    // lies — an undiscovered skill used to silently no-op.
+                    None => {
+                        return Err(EngineError::BadRequest(format!(
+                            "skill '{id}' was not discovered in this project, so its toggle cannot be persisted (check the spelling and the project's skills directories)"
+                        )));
+                    }
+                    Some(skill) if !skill.managed => {
+                        // W10: a non-managed skill (scope User/Bundled) has
+                        // no toggle-managed SKILL.md to rewrite; failing
+                        // loudly beats a silent no-op the UI reports as
+                        // persisted.
+                        return Err(EngineError::BadRequest(format!(
+                            "skill '{}' is not managed by this project (scope {:?}), so its model-invocation toggle cannot be persisted",
+                            skill.name, skill.scope
+                        )));
+                    }
+                    Some(skill) => {
                         skills::set_model_invocable(&skill.file_path, toggle.enabled)
                             .map_err(EngineError::BadRequest)?;
                     }
@@ -1330,7 +1400,16 @@ impl HarnessSession {
             .map(|(name, _)| name.clone())
             .collect();
         let has_cua_driver = state.prefs.has_cua_driver();
-        let skills = discover_session_skills(&self.workspace, &self.project_root, has_cua_driver);
+        // W10: turn-start discovery reports unreadable SKILL.md skips on
+        // the session's event stream instead of silently omitting them.
+        let (skills, skips) = crate::skills::discover_in_public(
+            &self.workspace,
+            Some(self.project_root.as_path()),
+            has_cua_driver,
+        );
+        for message in skips {
+            self.emit(EventMessage::Info { message });
+        }
         let sandbox_on = self.sandbox && state.permission != ExecutionMode::Full;
         TurnSnapshot {
             backend: state.backend.clone(),
@@ -1757,10 +1836,23 @@ impl HarnessSession {
         // rooted at convo.projectRoot (so worktrees of one project share an
         // AppSupport identity), under the engine's memory home.
         let memory_backend = if snapshot.memory_enabled {
-            Some(MemoryBackend::new(
+            let backend = MemoryBackend::new(
                 &self.project_root,
                 Some(engine_memory_root(&self.store_dir)),
-            ))
+            );
+            // W10: a corrupt index.jsonl used to be treated as empty with
+            // no trace — dropped entries are named here so the truncated
+            // recall view is never silently accepted.
+            let dropped = backend.index().unreadable_entries();
+            if dropped > 0 {
+                self.emit(EventMessage::Info {
+                    message: format!(
+                        "Project memory index {} had {dropped} unreadable entries that were skipped; the affected memory notes may not be retrieved until the index is rebuilt.",
+                        backend.storage.index_file().display()
+                    ),
+                });
+            }
+            Some(backend)
         } else {
             None
         };
@@ -1782,8 +1874,19 @@ impl HarnessSession {
         // `captureEndOfTurnMemory` only logs a warning). Dream is gated by
         // the `consolidate` setting (extractive-only; the LLM consolidator
         // is not ported).
+        //
+        // T16: "only logs a warning" means the warning is *visible*. The
+        // discarded `Err` used to lose the turn's session log — dream's
+        // fuel — with no log, no event, no retry. The failure now surfaces
+        // as an Info event naming what was lost, parity with the cited
+        // Swift warning.
         if let Some(backend) = memory_backend.as_ref() {
-            let _ = backend.end_turn_capture(&self.id, &messages, snapshot.dream_enabled);
+            if let Err(error) = backend.end_turn_capture(&self.id, &messages, snapshot.dream_enabled) {
+                let message = format!(
+                    "Memory capture failed at end of turn; this turn's session log was not written and dream will not see it: {error}"
+                );
+                self.emit(EventMessage::Info { message });
+            }
         }
 
         // Clear active-turn state before any terminal event so a quick next

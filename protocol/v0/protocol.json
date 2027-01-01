@@ -242,7 +242,8 @@
       "memory": "MemorySettings",
       "browser": "BrowserSettings",
       "computerUse": "ComputerUseSettings",
-      "files": "[EngineFile]"
+      "files": "[EngineFile]",
+      "diagnostics?": "[string]"
     },
     "BackgroundJobInfo": {
       "id": "string",

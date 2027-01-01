@@ -74,6 +74,32 @@ impl RawMockServer {
                         break;
                     }
                 }
+                // Drain the request body before replying (like
+                // invariants.rs): answering before the client finished
+                // writing makes hyper see a truncated exchange.
+                let header_end = buffer
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|pos| pos + 4)
+                    .unwrap_or(buffer.len());
+                let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                let content_length = header_text
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buffer.len() < header_end + content_length {
+                    let read = match socket.read(&mut temp).await {
+                        Ok(0) => break,
+                        Ok(read) => read,
+                        Err(_) => break,
+                    };
+                    buffer.extend_from_slice(&temp[..read]);
+                }
                 let response = responses
                     .get(index)
                     .cloned()
@@ -234,12 +260,16 @@ async fn end_turn_capture_failure_emits_visible_info_event() {
     let store = temp.path().join("store");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    // Break exactly the end-of-turn capture: the sessions directory
-    // becomes a file, so the session-log write fails. The turn itself
-    // completes normally — the failure is in the memory layer only.
-    let memory_dir = memory_workspace_dir(&store, &workspace);
-    std::fs::create_dir_all(&memory_dir).unwrap();
-    std::fs::write(memory_dir.join("sessions"), b"not a directory").unwrap();
+    // Break exactly the end-of-turn capture: the memory store root becomes
+    // a *file*, so `ensure_dirs` — the first thing every capture path
+    // touches — fails for every workspace. The turn itself completes
+    // normally; the failure is in the memory layer only. (A break inside
+    // the workspace's own memory dir cannot fire here: workspaces under
+    // the OS temp dir are flagged ephemeral, and an ephemeral storage
+    // skips session-log writes with Ok before touching that path.)
+    let memory_root = engine_memory_root(&store);
+    std::fs::create_dir_all(memory_root.parent().unwrap()).unwrap();
+    std::fs::write(&memory_root, b"not a directory").unwrap();
 
     let server = RawMockServer::start(vec![completion_response(
         "Decision: always use git worktrees for agent edits.",
@@ -274,16 +304,15 @@ async fn end_turn_capture_failure_emits_visible_info_event() {
     assert!(
         infos
             .iter()
-            .any(|message| message.contains("memory capture failed")),
+            .any(|message| message.to_ascii_lowercase().contains("memory capture failed")),
         "end_turn_capture failure must be visible: {infos:?}"
     );
     assert!(
         infos
             .iter()
-            .any(|message| message.contains(memory_dir.display().to_string().as_str())),
+            .any(|message| message.contains(memory_root.display().to_string().as_str())),
         "the failure must name the broken store: {infos:?}"
     );
-
     session.close();
     server.stop();
 }
