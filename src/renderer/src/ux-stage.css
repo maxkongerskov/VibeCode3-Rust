@@ -15,7 +15,6 @@
   padding: 0 var(--vc-space-4);
   border-bottom: var(--vc-hairline-width) solid var(--vc-hairline);
   background: var(--vc-surface);
-  -webkit-app-region: drag;
 }
 
 .vc-ux__brand {

@@ -19,7 +19,6 @@
   padding: 10px var(--vc-space-4) 10px 88px;
   border-bottom: var(--vc-hairline-width) solid var(--vc-hairline);
   background: var(--vc-surface);
-  -webkit-app-region: drag;
 }
 
 .vc-gallery__title {

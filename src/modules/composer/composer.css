@@ -237,7 +237,6 @@
   color: var(--vc-ink);
   font-family: var(--vc-font-ui);
   animation: vc-fade-in var(--vc-t-fast) var(--vc-ease);
-  -webkit-app-region: no-drag;
 }
 
 .vc-composer__behavior-panel[hidden] {

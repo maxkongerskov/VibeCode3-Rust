@@ -761,7 +761,7 @@ function ModelsList({
 export function Sidebar(props: SidebarProps) {
   const { state, section, onSection, query, onQuery, onOpenSettings, onNewChat, binding, onBindProject, searchResults, folded = false, onToggleFold } = props
   return (
-    <aside className="vc-sidebar" data-testid="sidebar" aria-label="Workspace" data-folded={folded ? 'true' : 'false'}>
+    <aside className="vc-sidebar" data-testid="sidebar" aria-label="Workspace" data-folded={folded ? 'true' : 'false'} data-drag-region>
       <div className="vc-sidebar__top">
         <button
           type="button"

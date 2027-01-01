@@ -34,7 +34,6 @@ body {
   position: fixed;
   inset: 0 0 auto 0;
   height: var(--vc-titlebar-height);
-  -webkit-app-region: drag;
 }
 
 ::selection {
@@ -55,7 +54,6 @@ select {
 }
 
 button {
-  -webkit-app-region: no-drag;
 }
 
 /* Quiet scrollbars — chrome fades until needed. */
@@ -79,7 +77,6 @@ button {
 
 /* DRY: the no-drag default for interactive chrome. */
 .vc-no-drag {
-  -webkit-app-region: no-drag;
 }
 
 /* Reduced motion collapses every transition to opacity-only (DIRECTION §4). */

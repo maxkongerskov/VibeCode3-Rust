@@ -20,11 +20,15 @@
   font-size: 13px;
 }
 
+/* Window dragging is attribute-driven, not CSS: mark a subtree with
+   `data-drag-region` and src/renderer/src/shell/dragRegion.ts starts the
+   native drag (the Electron-era `-webkit-app-region` property is
+   Chromium-only and did nothing in Tauri's WKWebView — the window could not
+   be dragged at all). */
 .vc-shell__dragstrip {
   position: absolute;
   inset: 0 0 auto 0;
   height: var(--vc-titlebar-height);
-  -webkit-app-region: drag;
 }
 
 /* ── Sidebar ─────────────────────────────────────────────────────────────── */
@@ -37,7 +41,6 @@
   min-height: 0;
   background: var(--vc-sidebar-bg);
   border-right: var(--vc-hairline-width) solid var(--vc-hairline);
-  -webkit-app-region: drag;
 }
 
 .vc-sidebar__top {
@@ -46,7 +49,6 @@
   align-items: center;
   height: var(--vc-titlebar-height);
   padding: 0 12px 0 78px;
-  -webkit-app-region: drag;
 }
 
 .vc-sidebar__new {
@@ -66,7 +68,6 @@
   font-weight: 500;
   text-align: left;
   cursor: pointer;
-  -webkit-app-region: no-drag;
   transition: background-color var(--vc-t-fast) var(--vc-ease);
 }
 
@@ -96,7 +97,6 @@
   border-radius: 8px;
   background: transparent;
   color: var(--vc-muted);
-  -webkit-app-region: no-drag;
   transition: background-color var(--vc-t-fast) var(--vc-ease);
 }
 
@@ -115,7 +115,6 @@
   font-family: var(--vc-font-ui);
   font-size: 13px;
   outline: none;
-  -webkit-app-region: no-drag;
 }
 
 .vc-sidebar__search-input::placeholder {
@@ -150,7 +149,6 @@
   flex-direction: column;
   gap: 1px;
   padding: 2px 10px 8px;
-  -webkit-app-region: no-drag;
 }
 
 .vc-sidebar__tab {
@@ -209,7 +207,6 @@
   overflow-y: auto;
   padding: 0 10px 8px;
   scrollbar-width: thin;
-  -webkit-app-region: no-drag;
 }
 
 .vc-sidebar__list {
@@ -566,7 +563,6 @@
   flex: none;
   padding: 8px 10px 10px;
   border-top: var(--vc-hairline-width) solid var(--vc-hairline);
-  -webkit-app-region: no-drag;
 }
 
 .vc-sidebar__account {
@@ -786,7 +782,6 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  -webkit-app-region: no-drag;
 }
 
 .vc-titlemenu__button {
@@ -1876,7 +1871,6 @@
   background: transparent;
   color: var(--vc-muted);
   cursor: pointer;
-  -webkit-app-region: no-drag;
   transition: background-color var(--vc-t-fast) var(--vc-ease), color var(--vc-t-fast) var(--vc-ease);
 }
 
@@ -1904,7 +1898,6 @@
   background: var(--vc-surface);
   color: var(--vc-muted);
   cursor: pointer;
-  -webkit-app-region: no-drag;
 }
 
 .vc-shell__stage {
@@ -2148,7 +2141,6 @@
   font-size: 13px;
   font-weight: 550;
   cursor: pointer;
-  -webkit-app-region: no-drag;
   transition: background-color var(--vc-t-fast) var(--vc-ease);
 }
 

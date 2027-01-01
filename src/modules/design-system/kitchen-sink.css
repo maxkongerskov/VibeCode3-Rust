@@ -6,7 +6,6 @@
   background: var(--vc-canvas);
   color: var(--vc-ink);
   font-family: var(--vc-font-ui);
-  -webkit-app-region: no-drag;
 }
 .vc-kitchen__head {
   display: flex;

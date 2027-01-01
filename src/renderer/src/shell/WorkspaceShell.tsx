@@ -1148,7 +1148,7 @@ export function WorkspaceShell() {
   if (!ws.loaded) {
     return (
       <div className="vc-shell vc-shell--loading" data-testid="shell" data-loaded="false">
-        <div className="vc-shell__dragstrip" aria-hidden="true" />
+        <div className="vc-shell__dragstrip" aria-hidden="true" data-drag-region />
         <span className="vc-shell__loading">Opening your workspace…</span>
       </div>
     )
@@ -1324,7 +1324,7 @@ export function WorkspaceShell() {
           <>
             {sidebarFolded ? reopenSidebar(false) : null}
             <div className="vc-shell__restoring" data-testid="shell-restoring">
-              <div className="vc-shell__dragstrip" aria-hidden="true" />
+              <div className="vc-shell__dragstrip" aria-hidden="true" data-drag-region />
               <span>Opening chat…</span>
             </div>
           </>
@@ -1332,7 +1332,7 @@ export function WorkspaceShell() {
           <>
             {sidebarFolded ? reopenSidebar(false) : null}
             <div className="vc-shell__empty" data-testid="shell-empty">
-              <div className="vc-shell__dragstrip" aria-hidden="true" />
+              <div className="vc-shell__dragstrip" aria-hidden="true" data-drag-region />
               <div className="vc-shell__hero">
                 <h1 className="vc-shell__hero-title">Start a chat on your own models</h1>
                 <p className="vc-shell__lede">

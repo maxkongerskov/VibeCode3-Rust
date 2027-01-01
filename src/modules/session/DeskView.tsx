@@ -753,7 +753,7 @@ export function DeskView({
       data-read-only={state.appliedModes.permission === 'plan' ? 'true' : 'false'}
       data-rules={state.rules.length}
     >
-      <header className="vc-desk__bar">
+      <header className="vc-desk__bar" data-drag-region>
         {leading}
         {projectLabel !== 'No folder' ? (
           <span className="vc-desk__crumb">

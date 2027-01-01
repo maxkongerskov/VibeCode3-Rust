@@ -138,7 +138,6 @@
   color: var(--vc-ink-soft);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  -webkit-app-region: no-drag;
 }
 
 .vc-hud__seg {
@@ -229,7 +228,6 @@
   padding: 0 14px 0 88px;
   border-bottom: var(--vc-hairline-width) solid var(--vc-hairline);
   background: var(--vc-surface);
-  -webkit-app-region: drag;
 }
 
 .vc-stage__title {

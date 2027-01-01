@@ -21,7 +21,6 @@
   padding: 0 14px 0 88px;
   border-bottom: 0;
   background: var(--vc-canvas);
-  -webkit-app-region: drag;
 }
 
 .vc-desk__title {
@@ -160,7 +159,6 @@
   font-family: var(--vc-font-ui);
   font-size: 11.5px;
   cursor: pointer;
-  -webkit-app-region: no-drag;
 }
 
 .vc-desk__action-toggle > span {
@@ -373,7 +371,6 @@
   background: transparent;
   color: var(--vc-muted);
   cursor: pointer;
-  -webkit-app-region: no-drag;
   transition: background-color var(--vc-t-fast) var(--vc-ease), color var(--vc-t-fast) var(--vc-ease);
 }
 
@@ -400,7 +397,6 @@
   color: var(--vc-ink);
   font-family: var(--vc-font-ui);
   animation: vc-fade-in var(--vc-t-fast) var(--vc-ease);
-  -webkit-app-region: no-drag;
 }
 
 .vc-activity-panel__head {
