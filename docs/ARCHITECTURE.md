@@ -303,7 +303,7 @@ with the model's explicit overrides winning.
 The store keeps VibeCode2's file names and JSON shapes (`projects.json`, `sessions.json`,
 `modes.json`, `settings.json`, `permissions.json`, `engine.json`, `blocked.json`,
 `automations.json`, `api-keys.json`, `conversations/`, `browse/`, `worktrees/`). Reads sanitize
-and degrade safely; a corrupted `settings.json` fails closed — it is moved aside as
+and degrade safely; a corrupted (or unreadable) `settings.json` fails closed — it is moved aside as
 `settings.json.corrupt-<ts>` (nothing a later write destroys) and surfaces as a `settingsError`
 in `workspace:load` instead of silently resetting to defaults. Writes are atomic temp+rename,
 and `api-keys.json` is written with the private discipline: the temp file is born 0600 and the
@@ -424,6 +424,24 @@ open with line-cited chains and fix lists in the audit docs.
 - T2: seatbelt fence made the store's control plane writable and secrets readable — writable
   roots no longer include the store; hooks/api-keys/credentials/audit are deny-read (`09bd30c`).
 - T4: Approve-mode MCP risk flag missed every namespaced tool — now `is_mcp_tool_name` (`09bd30c`).
+- F3: `session:move` silently orphaned worktrees it could not discard and `session:delete` never
+  touched the worktree — both now discard the checkout before rewriting/dropping the record and
+  refuse (with the reason) when git will not let it go; legacy `vibecode2/` worktrees are valid
+  move/delete/review targets again.
+- F5: `session:export` honored any absolute path the renderer named — a renderer-named path is now
+  confined to a bound project, the store, or `$HOME`; the native save dialog stays unrestricted.
+- F6: corrupted settings silently reset to defaults and the next write destroyed the original —
+  a corrupted or unreadable `settings.json` is preserved as `settings.json.corrupt-<ts>` and
+  `workspace:load` surfaces an explicit `settingsError`.
+- F7: `api-keys.json` was world-readable between rename and chmod, and a failed chmod was ignored —
+  the temp file is born 0600 and the chmod is checked (private write discipline, like
+  `McpTokenStore`).
+- F8: `fork_conversation` re-read its source between boundary resolution and the prefix slice
+  (TOCTOU with a reachable `messages[..K]` panic) — one read under the store's mutation lock; the
+  slice is in bounds by construction.
+- F15: worktree dependency linking was top-level-only and `revert_worktree_file` could delete
+  through a dependency symlink into the main checkout — nested gitignored dependency dirs are
+  linked (bounded scan) and revert refuses paths under the linked names.
 
 **Open (ranked by the audits; details in the audit docs):**
 
@@ -448,12 +466,13 @@ open with line-cited chains and fix lists in the audit docs.
   lock-poison paths fabricate defaults; no `wait_approval` timeout; denied redirects surface as
   "navigation timed out" after 20 s; `browser.visit` rows fire-and-forget; no-cua `acquire` arms
   default-allow; memory/skills/checkpoint silent-degradation edges; compaction micro-edges.
-- Shell audit F3, F5–F11, F13–F16: session move/delete worktree cleanup gaps; export path not
-  confined; corrupt settings reset then get destroyed; api-keys chmod-after-rename window;
-  `fork_conversation` TOCTOU panic; gateway cursors memory-only (duplicate dispatch after
+- Shell audit F6 sessions/projects granularity: session/project records still drop malformed
+  entries silently (per-record granularity is reasonable but mute).
+- Shell audit F9–F11, F13, F14, F16: gateway cursors memory-only (duplicate dispatch after
   restart); loopback server slowloris; phantom automation runs; eviction ignores running jobs
-  and stale resolves answer `ok:true`; worktree revert can delete through dependency symlinks;
-  `run_git` has no timeout.
+  and stale resolves answer `ok:true`; browser subresource fence / iframe-paint caveats still not
+  carried into §5's browser claims (F14); `run_git` has no timeout. F12's doc-drift rows (P2
+  "not yet ported" list, `types.ts:51` branch prefix) remain to be swept.
 - JS suite: 98/396 tests (24.7%) exercise Node-only twin modules the shipped webview never
   loads; 4 tested-validator policies contradict the shipped Rust validator (key stripping vs
   refusal, `turn.resume` grammar, empty answers, input caps); 6 test-file headers cite
@@ -523,8 +542,7 @@ Chronological, one entry per major decision, with the commit that landed it:
 Swift's compact-model `core` schema policy; journal evidence layer (W1); `updatedInput`
 re-authorization (T3); checkpoint integrity + capture fail-closed (T13/T14).
 
-**Workspace/UI:** corrupt-settings backup + signal; export path confinement; session
-move/delete worktree cleanup; gateway cursor persistence; `run_git` timeouts; folder
+**Workspace/UI:** gateway cursor persistence; `run_git` timeouts; folder
 attachment picker; final-checkpoint-on-close strategy; export/copy polish.
 
 **Release engineering:** code signing, notarization, updater; app icon/branding pass;

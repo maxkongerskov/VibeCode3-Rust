@@ -134,6 +134,14 @@ fn write_json_private(path: &Path, value: &Value) -> Result<(), String> {
     }
 }
 
+/// Where a corrupted/unreadable `settings.json` is preserved before any
+/// write can replace it (audit F6): `<name>.corrupt-<millis>` beside it.
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".corrupt-{}", now_ms()));
+    PathBuf::from(name)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRecord {
@@ -714,11 +722,11 @@ impl WorkspaceStore {
     }
 
     /// Settings read with an honest corruption channel (audit F6): a
-    /// `settings.json` that exists but fails to parse or sanitize is moved
-    /// aside to `settings.json.corrupt-<ts>` — so no later write can destroy
-    /// the original — and reported as an explicit error instead of silently
-    /// degrading to defaults. Defaults are still served (the app stays
-    /// usable); the error says what happened to the file.
+    /// `settings.json` that exists but fails to parse, sanitize, or even
+    /// be read is moved aside to `settings.json.corrupt-<ts>` — so no later
+    /// write can destroy the original — and reported as an explicit error
+    /// instead of silently degrading to defaults. Defaults are still served
+    /// (the app stays usable); the error says what happened to the file.
     pub fn read_settings_state(&self) -> (AppSettings, Option<String>) {
         let path = self.settings_file();
         let text = match fs::read_to_string(&path) {
@@ -727,9 +735,26 @@ impl WorkspaceStore {
                 return (AppSettings::default(), None);
             }
             Err(error) => {
+                // An unreadable settings file is one write away from being
+                // silently replaced (the atomic write renames over the
+                // target without ever reading it) — preserve it first, the
+                // same as a parse/sanitize failure (audit F6).
+                let backup = corrupt_backup_path(&path);
+                let preserved = fs::rename(&path, &backup).is_ok();
+                let detail = if preserved {
+                    format!(
+                        " — the original was preserved as {}",
+                        backup
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    )
+                } else {
+                    " — the original is still in place but could not be moved aside".to_string()
+                };
                 return (
                     AppSettings::default(),
-                    Some(format!("Could not read settings.json: {error}.")),
+                    Some(format!("Could not read settings.json: {error}.{detail}.")),
                 );
             }
         };
@@ -741,11 +766,7 @@ impl WorkspaceStore {
             Some(settings) => (settings, None),
             None => {
                 // Preserve the original before any write replaces it.
-                let backup = {
-                    let mut name = path.as_os_str().to_os_string();
-                    name.push(format!(".corrupt-{}", now_ms()));
-                    PathBuf::from(name)
-                };
+                let backup = corrupt_backup_path(&path);
                 let preserved = fs::rename(&path, &backup).is_ok();
                 let error = if preserved {
                     format!(
@@ -1540,6 +1561,78 @@ mod tests {
         assert_eq!(settings, AppSettings::default());
         assert!(error.is_none(), "no file is not corruption");
         assert!(store.load().get("settingsError").is_none());
+    }
+
+    /// Audit F6 covers more than parse failures: an unreadable settings file
+    /// is one atomic write away from being silently replaced, so it is
+    /// preserved the same way before defaults are served.
+    #[test]
+    fn unreadable_settings_are_preserved_like_corrupt_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path());
+        let path = store.settings_file();
+        fs::write(&path, "{\"version\":1,\"settings\":{}}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        #[cfg(unix)]
+        let (settings, error) = store.read_settings_state();
+        #[cfg(not(unix))]
+        let (settings, error) = {
+            // Non-unix cannot make a file unreadable via mode bits; the
+            // corruption path above covers the semantics.
+            let _ = &path;
+            (AppSettings::default(), None)
+        };
+        #[cfg(unix)]
+        {
+            assert_eq!(settings, AppSettings::default());
+            let error = error.expect("an unreadable file must be an explicit error");
+            assert!(error.contains("Could not read"), "{error}");
+            assert!(
+                error.contains("preserved") || !path.exists(),
+                "the original must be preserved or moved aside: {error}"
+            );
+            // One backup exists. (It keeps the original's 000 mode — the
+            // bytes are the owner's to recover from after chmodding it.)
+            let backups: Vec<_> = fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settings.json.corrupt-")
+                })
+                .collect();
+            assert_eq!(backups.len(), 1, "exactly one backup");
+            // The next write cannot destroy what it cannot see:
+            store.write_settings(&AppSettings::default()).unwrap();
+            let still_there: Vec<_> = fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settings.json.corrupt-")
+                })
+                .collect();
+            assert_eq!(
+                still_there.len(),
+                backups.len(),
+                "the preserved original survives the next settings write"
+            );
+            // Restore permissions so the tempdir can be cleaned up.
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (settings, error);
+        }
     }
 
     /// The README's `mode 0600` claim, now enforced by the write discipline

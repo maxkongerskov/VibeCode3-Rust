@@ -181,6 +181,30 @@ fn export_target_allowed(store: &WorkspaceStore, path: &Path) -> bool {
         .any(|root| candidate == *root || candidate.starts_with(root))
 }
 
+/// `workspace:session:export` arg resolution: `None`/null asks for the native
+/// save dialog; a string must normalize absolute AND sit inside a
+/// user-visible root (a bound project, the store, `$HOME`) — see
+/// `export_target_allowed`. The returned error string is the handler's reply.
+fn resolve_export_target(
+    store: &WorkspaceStore,
+    raw: Option<&Value>,
+) -> Result<Option<String>, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => match normalize_abs(raw) {
+            Some(path) => {
+                if export_target_allowed(store, Path::new(&path)) {
+                    Ok(Some(path))
+                } else {
+                    Err("Export path must be inside a project folder, the workspace store, or your home folder.".into())
+                }
+            }
+            None => Err("Export path must be absolute.".into()),
+        },
+        _ => Err("Export path must be absolute.".into()),
+    }
+}
+
 fn command_root(state: &AppState, raw: Option<&Value>) -> Option<PathBuf> {
     let root = normalize_abs(raw?.as_str()?)?;
     let mut allowed: Vec<String> = state
@@ -1192,24 +1216,9 @@ pub async fn handle_workspace(
                 .map(|project| project.name);
             let markdown = render_conversation_markdown(&session, &blocks, project_name.as_deref());
             let file_name = vibe_workspace::export_file_name(&session.title);
-            let mut path = match arg(args, 1) {
-                None | Some(Value::Null) => None,
-                Some(Value::String(raw)) => match normalize_abs(raw) {
-                    Some(path) => {
-                        // A renderer-named path is confined to user-visible
-                        // roots (audit F5); the native save dialog below is
-                        // the unrestricted path — the user picks it there.
-                        if !export_target_allowed(store, Path::new(&path)) {
-                            return Ok(json!({
-                                "ok": false,
-                                "error": "Export path must be inside a project folder, the workspace store, or your home folder."
-                            }));
-                        }
-                        Some(path)
-                    }
-                    None => return Ok(json!({"ok": false, "error": "Export path must be absolute."})),
-                },
-                _ => return Ok(json!({"ok": false, "error": "Export path must be absolute."})),
+            let mut path = match resolve_export_target(store, arg(args, 1)) {
+                Ok(path) => path,
+                Err(error) => return Ok(json!({"ok": false, "error": error})),
             };
             if path.is_none() {
                 let home = std::env::var("HOME").unwrap_or_else(|_| store.store_path().to_string_lossy().to_string());
@@ -2127,6 +2136,65 @@ mod tests {
         let sibling = project_root.parent().unwrap().join("proj-evil/chat.md");
         assert!(!export_target_allowed(&store, &sibling));
         assert!(!export_target_allowed(&store, Path::new("/Users/definitely-not-home/x.md")));
+    }
+
+    /// The full arg→fence path: a renderer-named export target is resolved
+    /// through `resolve_export_target`, so a path outside the allowed roots
+    /// is an explicit error — the old handler went straight from
+    /// `normalize_abs` to `fs::write` and clobbered whatever it named.
+    #[test]
+    fn export_target_resolution_refuses_paths_outside_user_visible_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::new(temp.path().join("store"));
+        let project_root = temp.path().join("proj");
+        fs::create_dir_all(&project_root).unwrap();
+        store
+            .write_projects(&[ProjectRecord {
+                id: "p-1".into(),
+                name: "proj".into(),
+                root: project_root.to_string_lossy().to_string(),
+                git_root: None,
+                branch: None,
+                isolate_by_default: false,
+                created_at: 1,
+                last_opened_at: 2,
+            }])
+            .unwrap();
+
+        // No argument → the native save dialog path (None here).
+        assert_eq!(resolve_export_target(&store, None).unwrap(), None);
+        assert_eq!(
+            resolve_export_target(&store, Some(&Value::Null)).unwrap(),
+            None
+        );
+
+        // Inside a bound project, the store, or $HOME → honored.
+        let inside_project = json!(project_root.join("notes/chat.md").to_string_lossy().to_string());
+        assert_eq!(
+            resolve_export_target(&store, Some(&inside_project)).unwrap(),
+            Some(
+                project_root
+                    .join("notes/chat.md")
+                    .to_string_lossy()
+                    .to_string()
+            )
+        );
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(!home.is_empty(), "test needs a HOME");
+        assert!(resolve_export_target(
+            &store,
+            Some(&json!(Path::new(&home).join("chat.md").to_string_lossy().to_string()))
+        )
+        .is_ok());
+
+        // Anywhere else → refused with the reason, exactly as the arm replies.
+        let outside = resolve_export_target(&store, Some(&json!("/var/tmp/evil-overwrite.md")))
+            .expect_err("a path outside the allowed roots must be refused");
+        assert!(outside.contains("home folder"), "got: {outside}");
+        // Not absolute → refused.
+        assert!(resolve_export_target(&store, Some(&json!("relative/path.md"))).is_err());
+        // Not a string → refused.
+        assert!(resolve_export_target(&store, Some(&json!(42))).is_err());
     }
 
     #[tokio::test]
