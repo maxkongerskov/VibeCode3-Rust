@@ -1374,3 +1374,80 @@ async fn deferred_tool_unlock_is_isolated_per_session() {
 }
 
 
+
+#[tokio::test]
+async fn hook_dispatch_errors_surface_as_info_events() {
+    // T11: a PreToolUse hook that times out used to vanish into
+    // `outcome.errors`, which the gate dropped on the floor. The failure
+    // must reach the transcript as an Info event instead of a silent allow.
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let engine_dir = store.join("engine");
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    std::fs::write(
+        engine_dir.join("hooks.json"),
+        json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": "sleep 30",
+                        "timeoutSeconds": 0.5
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let responses = vec![
+        vec![
+            sse(json!({"choices": [{"delta": {"role": "assistant", "tool_calls": [
+                {"index": 0, "id": "call_1", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"notes/hello.txt\","}}
+            ]}}]})),
+            sse(json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": "\"content\":\"hello\\n\"}"}}
+            ]}}]})),
+            sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})),
+            "data: [DONE]\n\n".into(),
+        ],
+        vec![
+            sse(json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 80, "completion_tokens": 2}})),
+            "data: [DONE]\n\n".into(),
+        ],
+    ];
+    let server = MockServer::start(responses).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = make_session(
+        &workspace,
+        &store,
+        &server.base_url,
+        ExecutionMode::Approve,
+        Arc::new(ChannelSink(tx)),
+        None,
+    );
+    session.start_turn("Write notes/hello.txt".into(), None, None, None).unwrap();
+    let events = collect_until_finished(&mut rx).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            EventMessage::Info { message } if message.contains("hook note:")
+        )),
+        "hook dispatch failure must surface as an Info event, got: {:?}",
+        events
+            .iter()
+            .filter_map(|event| match event {
+                EventMessage::Info { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EventMessage::ToolResult { result, .. } if !result.is_error
+    )));
+    server.stop();
+}

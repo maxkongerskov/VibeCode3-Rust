@@ -165,6 +165,10 @@ impl InteractionDesk {
             options,
         });
         let answer = tokio::select! {
+            // biased: when cancel and an answer are both ready, cancel
+            // wins deterministically (T12) instead of tokio picking at
+            // random between "cancelled" and "dismissed".
+            biased;
             _ = cancel.cancelled() => None,
             result = receiver => result.ok(),
         };
@@ -237,10 +241,13 @@ impl InteractionDesk {
                 let _ = sender.send(ApprovalDecision::Deny);
             }
         }
+        // Questions are settled by dropping the sender: the receiver then
+        // yields None deterministically, which tools.rs reports as
+        // "cancelled before the user answered" — never as a user dismissal
+        // that lets the turn continue (T12). Approvals/patches settle with
+        // explicit fail-closed decisions, as before.
         if let Ok(mut map) = self.questions.lock() {
-            for (_, sender) in map.drain() {
-                let _ = sender.send(String::new());
-            }
+            map.clear();
         }
         if let Ok(mut map) = self.patches.lock() {
             for (_, sender) in map.drain() {

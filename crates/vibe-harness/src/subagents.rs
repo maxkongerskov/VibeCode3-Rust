@@ -784,11 +784,11 @@ async fn dispatch_child_tool(
     // same contract as the parent engine seam (T3): a changed input re-runs
     // the permission check so a hook rewrite can never ride the original
     // call's authorization, and the effective arguments are what execute.
-    let rewritten = match crate::tools::pre_tool_use_gate(runtime, &invocation.name, &args).await {
+    let gate = match crate::tools::pre_tool_use_gate(runtime, &invocation.name, &args).await {
         Err(reason) => return ToolOutcome::error(reason),
-        Ok(rewritten) => rewritten,
+        Ok(gate) => gate,
     };
-    let effective_arguments = match rewritten {
+    let effective_arguments = match gate.rewritten {
         Some(value) if value != args => {
             if let Some(denied) = settle_ask(authorize_child(&value), value.clone()).await {
                 return ToolOutcome::error(denied);
@@ -797,7 +797,17 @@ async fn dispatch_child_tool(
         }
         _ => invocation.arguments.clone(),
     };
-    execute_tool(&invocation.name, &effective_arguments, runtime, cancel).await
+    let mut outcome = execute_tool(&invocation.name, &effective_arguments, runtime, cancel).await;
+    // T11: non-fatal hook diagnostics ride on the child result so a deny
+    // hook behind an unported matcher is never a silent no-op.
+    if !gate.notes.is_empty() {
+        outcome.content = format!(
+            "{}\n[hook note] {}",
+            outcome.content,
+            gate.notes.join("; ")
+        );
+    }
+    outcome
 }
 
 /// Run the bounded child agent loop (Swift `SubAgentRunner.run` core):
