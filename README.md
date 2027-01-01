@@ -250,7 +250,8 @@ against the code at HEAD):
   handlers for the events; the harness cannot produce them.
 - **Browser driver degradations** (module-documented): no subresource fence (T5 above);
   an iframe's load event can complete the navigation wait early, so `browser_snapshot` can
-  read a partial page (bounded by the 250 ms settle).
+  read a partial page (bounded by the 250 ms settle); browser policy is snapshotted at turn
+  start, so a Settings change lands on the next turn, not mid-turn.
 - **Tests**: the JS module suite carries the 98 dead-path tests described above (kept as the
   reference-implementation mirror, flagged for quarantine); the Electron-main and
   sidecar-roundtrip suites are intentionally absent (those processes don't exist); the

@@ -1416,6 +1416,11 @@ impl McpSessionHolder {
     /// (Swift `acquire`). Returns `(pool, schemas)` — the pool is already
     /// connected when `Some`, and schemas are the last-discovered set for
     /// a fingerprint-matched reuse.
+    ///
+    /// W9: this no-cua convenience arms a `cua_driver` gate with the
+    /// Swift's missing-env default (default-allow, no rules, audit off) —
+    /// production callers must use [`acquire_with_cua`] so the gate is
+    /// policy-carrying and audited. Kept for pool-shape tests only.
     pub async fn acquire(
         &self,
         servers: Vec<McpServerConfig>,

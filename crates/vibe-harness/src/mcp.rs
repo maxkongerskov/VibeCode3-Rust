@@ -33,9 +33,14 @@
 //!   `config.startupTimeout` for the HTTP/SSE clients).
 //! - `tools/list` in the pool uses a **30 s** timeout
 //!   (`MCPServerPool.listTools`).
-//! - MCP tool output cap default **65 536 bytes**, overridable via the
-//!   `VIBECODE2_MCP_MAX_OUTPUT_BYTES` env var clamped to `[64, 1 000 000]`
-//!   (`MCPOutputBudget.defaultMaxBytes` / `MCPOutputBudget.limit`).
+//! - MCP tool output **prompt** cap default **65 536 bytes**, overridable
+//!   via the `VIBECODE2_MCP_MAX_OUTPUT_BYTES` env var clamped to
+//!   `[64, 1 000 000]` (`MCPOutputBudget.defaultMaxBytes` /
+//!   `MCPOutputBudget.limit`). The cap bounds what reaches the model, not
+//!   what the process buffers: process-side line/body caps
+//!   (`MCP_MAX_LINE_BYTES`, `MCP_MAX_BODY_BYTES`) bound transport reads
+//!   first (W4), so a hostile server's multi-gigabyte line cannot OOM the
+//!   harness while the prompt budget looks intact.
 //!
 //! The HTTP/SSE clients carry the Swift OAuth hooks
 //! (`setOAuthTokenProvider` / `setOAuthOnUnauthorized`): when a server has
@@ -55,7 +60,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
 use tokio::time::Duration;
@@ -118,6 +123,15 @@ const MCP_OUTPUT_MIN_BYTES: usize = 64;
 
 /// Maximum output bound (Swift `MCPOutputBudget.limit` clamps to `min(1_000_000, ..)`).
 const MCP_OUTPUT_MAX_BYTES: usize = 1_000_000;
+
+/// Process-side cap on a single stdio line (W4): the prompt budget above
+/// bounds what reaches the model, but buffering was unbounded — a hostile
+/// server's single multi-gigabyte line could OOM the harness before the
+/// budget ever saw it. Oversized lines are dropped, never dispatched.
+pub const MCP_MAX_LINE_BYTES: usize = 1_048_576;
+
+/// Process-side cap on an HTTP response body (W4), same rationale.
+pub const MCP_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// At most this many MCP servers may be configured
 /// (Swift `EnginePreferences.maxServers = 50`).
@@ -1060,32 +1074,57 @@ impl McpStdioClient {
 fn spawn_stdio_reader(stdout: ChildStdout, session: Arc<StdioSession>, child: Arc<Mutex<Child>>) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
-        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 8192];
         loop {
-            buffer.clear();
-            match reader.read_until(b'\n', &mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    // A final chunk without the trailing newline is never
-                    // dispatched — Swift's line buffer discards it at EOF
-                    // too.
-                    if buffer.last() != Some(&b'\n') {
-                        break;
+            // Read one line, bounded (W4): once the line exceeds
+            // MCP_MAX_LINE_BYTES, drain-and-discard until the newline so
+            // a hostile server's single multi-gigabyte line cannot OOM
+            // the harness. The oversized line is dropped, never
+            // dispatched; the prompt budget below never saw it either.
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut overflowed = false;
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if !overflowed {
+                            if buffer.len() + read > MCP_MAX_LINE_BYTES {
+                                overflowed = true;
+                            } else {
+                                buffer.extend_from_slice(&chunk[..read]);
+                            }
+                        }
+                        if buffer.last() == Some(&b'\n')
+                            || (overflowed && chunk[..read].contains(&b'\n'))
+                        {
+                            break;
+                        }
                     }
-                    buffer.pop();
-                    let Ok(line) = std::str::from_utf8(&buffer) else {
-                        continue;
-                    };
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let session = Arc::clone(&session);
-                    dispatch_jsonrpc_line(trimmed, move |id, result| {
-                        session.fulfill(id, result);
-                    });
                 }
             }
+            if buffer.is_empty() && !overflowed {
+                break; // EOF
+            }
+            if overflowed {
+                continue;
+            }
+            // A final chunk without the trailing newline is never
+            // dispatched — Swift's line buffer discards it at EOF too.
+            if buffer.last() != Some(&b'\n') {
+                break;
+            }
+            buffer.pop();
+            let Ok(line) = std::str::from_utf8(&buffer) else {
+                continue;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let session = Arc::clone(&session);
+            dispatch_jsonrpc_line(trimmed, move |id, result| {
+                session.fulfill(id, result);
+            });
         }
         // EOF: mirror Swift's handleProcessEnded — running children
         // report 0, exited ones their status.
@@ -1974,11 +2013,28 @@ async fn pump_stream(
     let mut stream = response.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
     let mut state = SseBlock::default();
+    let mut discarding = false;
     use futures_util::StreamExt;
     loop {
         match stream.next().await {
             Some(Ok(chunk)) => {
+                // W4: bound the line buffer — a single multi-gigabyte SSE
+                // line must not OOM the harness before the prompt budget
+                // ever sees it. Once over the cap, drop the partial line
+                // and drain until the next newline.
+                if discarding {
+                    if let Some(position) = chunk.iter().position(|byte| *byte == b'\n') {
+                        discarding = false;
+                        buffer.extend_from_slice(&chunk[position + 1..]);
+                    }
+                    continue;
+                }
                 buffer.extend_from_slice(&chunk);
+                if buffer.len() > MCP_MAX_LINE_BYTES && !buffer.contains(&b'\n') {
+                    buffer.clear();
+                    discarding = true;
+                    continue;
+                }
                 while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
                     let mut line_bytes = buffer.drain(..=position).collect::<Vec<u8>>();
                     if line_bytes.last() == Some(&b'\n') {
@@ -2161,10 +2217,32 @@ async fn post_json(
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| McpError::ConnectionFailed(error.to_string()))?;
+    // W4: bound the response body at the process level — the prompt
+    // budget below never sees a multi-gigabyte body if the read itself
+    // is capped first.
+    if response
+        .content_length()
+        .is_some_and(|length| length > MCP_MAX_BODY_BYTES as u64)
+    {
+        return Err(McpError::InvalidResponse(
+            "Response body exceeds the 8 MiB cap".into(),
+        ));
+    }
+    let mut body_bytes: Vec<u8> = Vec::new();
+    {
+        use futures_util::StreamExt;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| McpError::ConnectionFailed(error.to_string()))?;
+            if body_bytes.len() + chunk.len() > MCP_MAX_BODY_BYTES {
+                return Err(McpError::InvalidResponse(
+                    "Response body exceeds the 8 MiB cap".into(),
+                ));
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
+    }
+    let bytes: &[u8] = &body_bytes;
 
     if status == 202 || bytes.is_empty() {
         return Ok(None);
@@ -2799,6 +2877,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "iserr", "description": "Reports isError",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "huge_line", "description": "Emits a >1 MiB garbage line before answering",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "9bad", "description": "Invalid tool name",
      "inputSchema": {"type": "object", "properties": {}}},
 ]
@@ -2837,6 +2917,14 @@ for line in sys.stdin:
             time.sleep(30)
             send({"jsonrpc": "2.0", "id": mid,
                   "result": {"content": [{"type": "text", "text": "finally"}]}})
+        elif name == "huge_line":
+            # A single line far past the process-side cap: the reader must
+            # drop it and still deliver the valid response below (W4).
+            sys.stdout.write("X" * 1500000)
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": {"content": [{"type": "text", "text": "after-huge-line"}]}})
         elif name == "iserr":
             send({"jsonrpc": "2.0", "id": mid,
                   "result": {"content": [{"type": "text", "text": "tool-level failure"}],
@@ -3044,6 +3132,30 @@ for line in sys.stdin:
                 content.contains("bytes omitted"),
                 "the marker must state the elision"
             );
+        };
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_oversized_line_is_dropped_and_session_survives() {
+        // W4: a single >1 MiB line must be dropped at the process level
+        // (bounded buffer) without breaking the session — the next valid
+        // response for the same request still fulfills.
+        let body = async {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = McpPool::connect(vec![stdio_mock_config(&dir, true)]).await;
+            assert!(
+                pool.connection_errors().is_empty(),
+                "unexpected errors: {:?}",
+                pool.connection_errors()
+            );
+            let content = pool.call("mock", "huge_line", json!({})).await.unwrap();
+            assert_eq!(content, "after-huge-line");
+            // The session is still usable after the oversized line.
+            let echo = pool.call("mock", "echo", json!({"text": "still-alive"})).await.unwrap();
+            assert_eq!(echo, "echo: still-alive");
         };
         tokio::time::timeout(Duration::from_secs(30), body)
             .await

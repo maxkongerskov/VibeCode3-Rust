@@ -37,14 +37,22 @@ impl EventSink for TauriEventSink {
 }
 
 pub fn emit_engine_event(app: &AppHandle, chat_key: &str, event: EventMessage) {
-    let value = serde_json::to_value(&event).unwrap_or(Value::Null);
-    let _ = app.emit(
+    // W8: a serialization failure must not silently degrade the event to
+    // `Null` (the audit's evidence loss), and an emit failure must be
+    // visible — both are logged instead of swallowed.
+    let Ok(value) = serde_json::to_value(&event) else {
+        eprintln!("engine:event serialization failed for chat {chat_key} — event dropped");
+        return;
+    };
+    if let Err(error) = app.emit(
         "engine:event",
         json!({
             "chatKey": chat_key,
             "message": value
         }),
-    );
+    ) {
+        eprintln!("engine:event emit failed for chat {chat_key}: {error}");
+    }
 }
 
 fn emit_exit(app: &AppHandle, chat_key: &str, reason: &str) {

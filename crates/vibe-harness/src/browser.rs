@@ -584,14 +584,50 @@ fn record_visit(
     ok: bool,
     detail: Option<String>,
 ) {
-    runtime.sink.emit(EventMessage::BrowserVisit {
+    let event = EventMessage::BrowserVisit {
         id: Uuid::new_v4().to_string(),
         url: url.to_string(),
         host: host.to_string(),
         title: title.to_string(),
         ok,
         detail,
-    });
+    };
+    // W8: the visit row is durable evidence — append it to a per-session
+    // JSONL alongside the live emit (the cua-audit pattern), so a refused
+    // navigation never vanishes when the emit fails. The write is
+    // best-effort like the Swift audit log (a journal failure must not
+    // break the tool call), but failures are logged, never swallowed.
+    let path = runtime
+        .store_dir
+        .join("engine")
+        .join(format!("browser-visits-{}.jsonl", runtime.conversation_id));
+    if let Ok(line) = serde_json::to_string(&event) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                if let Err(error) = writeln!(file, "{line}") {
+                    eprintln!(
+                        "browser visit journal append failed for {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "browser visit journal open failed for {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+    runtime.sink.emit(event);
 }
 
 /// `browser_navigate` (AgentCore `BrowserNavigateTool` + the sidecar
@@ -1193,6 +1229,38 @@ mod tests {
                 detail: None,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn refused_navigation_writes_a_durable_visit_journal_row() {
+        // W8: the visit row is durable evidence — a refused navigation
+        // must land in the per-session JSONL even though the only other
+        // record was a fire-and-forget UI broadcast.
+        let mock = mock_driver();
+        let env = browser_test_env(enabled_policy(&["example.com"]), Some(mock));
+        let outcome = call(
+            &env,
+            "browser_navigate",
+            r#"{"url":"https://evil.example/docs"}"#,
+        )
+        .await;
+        assert!(outcome.is_error);
+        let journal = env
+            ._store
+            .path()
+            .join("engine")
+            .join("browser-visits-browser-test-conversation.jsonl");
+        let rows: Vec<Value> = std::fs::read_to_string(&journal)
+            .expect("visit journal must exist")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("journal row is JSON"))
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["host"], "evil.example");
+        assert_eq!(rows[0]["ok"], false);
+        assert!(rows[0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("not on this project's browsing allow-list")));
     }
 
     #[tokio::test]

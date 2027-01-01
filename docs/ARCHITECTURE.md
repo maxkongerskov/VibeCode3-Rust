@@ -270,8 +270,9 @@ with the model's explicit overrides winning.
   module, carried here per the audits): no subresource fence (no wry API for WebKit content
   rule lists — an allow-listed page's in-page fetch/XHR/WebSocket is not confined, harness
   audit T5), and an iframe's load event can complete the navigation wait early (partial-page
-  snapshots, bounded by the 250 ms settle). Nothing fakes a navigation, snapshot or mutation
-  result.
+  snapshots, bounded by the 250 ms settle). Policy is snapshotted at turn start (the sidecar
+  re-read a `SessionBrowserDriver` policy per call), so a Settings change lands on the next
+  turn, not mid-turn. Nothing fakes a navigation, snapshot or mutation result.
 - **Computer use (cua_driver MCP server)**: the Swift sidecar wrapped the `cua_driver` stdio
   server in a re-exec'd policy proxy (`CuaProxy --cua-proxy`); the harness runs the same
   interception in-process on the pool's `tools/call` path (`cua.rs` + `mcp.rs`). Every

@@ -714,19 +714,32 @@ fn decide_navigation(
     sink: &Arc<dyn EventSink>,
     url: &Url,
 ) -> bool {
-    let (allowed_hosts, page_title) = match state.lock() {
-        Ok(state) => (state.allowed_hosts.clone(), state.current_title.clone()),
-        Err(_) => (Vec::new(), String::new()),
+    let mut state = match state.lock() {
+        Ok(state) => state,
+        Err(_) => return false,
     };
+    let allowed_hosts = state.allowed_hosts.clone();
+    let page_title = state.current_title.clone();
     if navigation_allowed(&allowed_hosts, url) {
         return true;
     }
-    // Skip the empty page (Swift `refuse`: about:blank is not reported).
+    let host = url
+        .host_str()
+        .map(|host| host.to_lowercase())
+        .unwrap_or_default();
+    // The driver's own load was redirected off the list: fail the pending
+    // load fast with the true reason (Swift `WebBox.refuse` resumes the
+    // pending continuation with hostNotAllowed) instead of letting the
+    // caller hang until the 20 s watchdog reports a fake timeout (W7).
+    if let Some(waiter) = state.nav_waiter.take() {
+        let _ = waiter.send(Err(BrowserError::HostNotAllowed(host)));
+        return false;
+    }
+    drop(state);
+    // Page-initiated navigation (no load in flight): report it as a
+    // refused visit line. Skip the empty page (Swift `refuse`:
+    // about:blank is not reported).
     if url.as_str() != "about:blank" {
-        let host = url
-            .host_str()
-            .map(|host| host.to_lowercase())
-            .unwrap_or_default();
         sink.emit(EventMessage::BrowserVisit {
             id: Uuid::new_v4().to_string(),
             url: url.to_string(),
@@ -1045,6 +1058,86 @@ pub fn sync_session_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collecting event sink for navigation-policy tests.
+    struct CollectingSink {
+        events: std::sync::Mutex<Vec<EventMessage>>,
+    }
+
+    impl EventSink for CollectingSink {
+        fn emit(&self, event: EventMessage) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    impl CollectingSink {
+        fn take(&self) -> Vec<EventMessage> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    fn test_state(allowed_hosts: Vec<String>) -> Arc<Mutex<WebBoxState>> {
+        Arc::new(Mutex::new(WebBoxState {
+            window: None,
+            loaded: false,
+            generation: 1,
+            nav_waiter: None,
+            allowed_hosts,
+            current_url: String::new(),
+            current_title: String::new(),
+        }))
+    }
+
+    #[test]
+    fn denied_redirect_fails_the_pending_load_with_host_not_allowed() {
+        // W7: the driver's own load redirected off-list must fail fast
+        // with HostNotAllowed, not hang until the 20 s watchdog reports
+        // a fake timeout.
+        let state = test_state(vec!["example.com".to_string()]);
+        let (sender, receiver) = oneshot::channel();
+        state.lock().unwrap().nav_waiter = Some(sender);
+        let sink_arc = Arc::new(CollectingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let sink: Arc<dyn EventSink> = sink_arc.clone();
+        let allowed = decide_navigation(
+            &state,
+            &sink,
+            &Url::parse("https://evil.example/redirect").unwrap(),
+        );
+        assert!(!allowed);
+        assert_eq!(
+            receiver.blocking_recv(),
+            Ok(Err(BrowserError::HostNotAllowed("evil.example".to_string())))
+        );
+        assert!(state.lock().unwrap().nav_waiter.is_none());
+        // No visit line here: the harness records the refused load from
+        // the returned error (see navigate_inner's Err arm).
+        assert!(sink_arc.take().is_empty());
+    }
+
+    #[test]
+    fn denied_page_navigation_without_a_load_emits_a_refused_visit() {
+        // No load in flight: a page-initiated off-list navigation is a
+        // refused visit line, and no waiter is disturbed.
+        let state = test_state(vec!["example.com".to_string()]);
+        let sink_arc = Arc::new(CollectingSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let sink: Arc<dyn EventSink> = sink_arc.clone();
+        let allowed = decide_navigation(
+            &state,
+            &sink,
+            &Url::parse("https://evil.example/").unwrap(),
+        );
+        assert!(!allowed);
+        let events = sink_arc.take();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            EventMessage::BrowserVisit { ok: false, host, .. } if host == "evil.example"
+        ));
+    }
 
     /* ── the Swift's JS, replicated exactly ───────────────────────── */
 

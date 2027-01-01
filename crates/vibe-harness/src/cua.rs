@@ -37,14 +37,14 @@
 //!   [`target_for_pid`] returns `None` and the call is denied with the
 //!   Swift's exact "could not identify the running app for PID" message —
 //!   the same reply the Swift gives when identification fails.
-//! - **App identity is name-variant based.** The Swift enriches targets
-//!   with bundle identifiers from `Info.plist` (via `NSWorkspace` /
-//!   `NSRunningApplication`). Without a plist/AppKit bridge the harness
-//!   matches rules on the same normalized name variants
-//!   ([`variants`]) the desk's Settings UI writes, and does not read
-//!   `Info.plist`. A rule keyed by bundle id still matches a target
-//!   spelled the same way; cross-matching name ↔ bundle id is not
-//!   available in-process.
+//! - **App identity is enriched with bundle identifiers.** The Swift
+//!   enriches targets with bundle identifiers from `Info.plist` (via
+//!   `NSWorkspace` / `NSRunningApplication`). Without an AppKit bridge
+//!   the harness reads `Contents/Info.plist` directly (XML plists only —
+//!   binary plists fall back to name variants) and indexes the standard
+//!   `/Applications` roots, so a rule keyed by bundle id matches a target
+//!   launched by display name and vice versa. PID selection remains
+//!   fail-closed (see above).
 //! - **A `cua_driver` server is never unenforced.** The Swift fell back to
 //!   a raw stdio connection when its own proxy binary was not executable;
 //!   the in-process gate has no such loophole. A missing policy config
@@ -57,7 +57,7 @@
 //! scrubbed by [`redact`]. Audit failures are swallowed exactly like the
 //! Swift's ("audit failure must never break the tool call").
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -220,28 +220,178 @@ fn expand_tilde(raw: &str) -> String {
     raw.to_string()
 }
 
+/// Read the string-valued entries of an XML `Info.plist` (Swift
+/// `PropertyListSerialization` over `Contents/Info.plist`). Binary plists
+/// (`bplist00`) are not parsed — the bundle falls back to name variants
+/// only, the same fail-soft the Swift gets when its plist read fails.
+fn read_info_plist_values(path: &Path) -> Option<HashMap<String, String>> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    if !text.trim_start().starts_with("<?xml") {
+        return None;
+    }
+    let mut values = HashMap::new();
+    let mut rest = text;
+    while let Some(key_pos) = rest.find("<key>") {
+        let after_key = &rest[key_pos + "<key>".len()..];
+        let Some(key_end) = after_key.find("</key>") else {
+            break;
+        };
+        let key = &after_key[..key_end];
+        let after_value = &after_key[key_end + "</key>".len()..];
+        let Some(string_pos) = after_value.find("<string>") else {
+            rest = after_value;
+            continue;
+        };
+        // Only a `<string>` immediately after the key counts; anything else
+        // (array/dict/int) is skipped.
+        let between = &after_value[..string_pos];
+        if !between.trim().is_empty() {
+            rest = after_value;
+            continue;
+        }
+        let value_start = string_pos + "<string>".len();
+        let Some(value_end) = after_value[value_start..].find("</string>") else {
+            break;
+        };
+        let value = unescape_xml(&after_value[value_start..value_start + value_end]);
+        if !value.is_empty() {
+            values.insert(key.to_string(), value);
+        }
+        rest = &after_value[value_start + value_end + "</string>".len()..];
+    }
+    Some(values)
+}
+
+fn unescape_xml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Identifiers for one app bundle (Swift `CuaProxy.identifiers(forBundleURL:)`):
+/// the bundle file name, any extras, and the Info.plist keys
+/// `CFBundleIdentifier` / `CFBundleName` / `CFBundleDisplayName` /
+/// `CFBundleExecutable` — all normalized through [`variants`].
+fn identifiers_for_bundle_url(path: &Path, extra: &[String]) -> HashSet<String> {
+    let mut names: Vec<String> = Vec::new();
+    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+        if !stem.is_empty() {
+            names.push(stem.to_string());
+        }
+    }
+    names.extend(extra.iter().cloned());
+    if let Some(values) = read_info_plist_values(&path.join("Contents/Info.plist")) {
+        for key in [
+            "CFBundleIdentifier",
+            "CFBundleName",
+            "CFBundleDisplayName",
+            "CFBundleExecutable",
+        ] {
+            if let Some(value) = values.get(key) {
+                if !value.is_empty() {
+                    names.push(value.clone());
+                }
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for name in names {
+        out.extend(variants(&name));
+    }
+    out
+}
+
+/// Build the installed-app index (Swift `CuaProxy.installedApps`): every
+/// `*.app` under the given roots, indexed by every variant of its label and
+/// every identifier spelling. First root wins on collisions.
+fn build_installed_index(roots: &[PathBuf]) -> HashMap<String, Target> {
+    let mut by_name: HashMap<String, Target> = HashMap::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("app") {
+                continue;
+            }
+            let Some(label) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let identifiers = identifiers_for_bundle_url(&path, &[]);
+            let target = Target {
+                label: label.to_string(),
+                identifiers: identifiers.clone(),
+            };
+            for key in variants(label) {
+                by_name.entry(key).or_insert_with(|| target.clone());
+            }
+            for key in identifiers {
+                by_name.entry(key).or_insert_with(|| target.clone());
+            }
+        }
+    }
+    by_name
+}
+
+/// The installed-app index over the standard macOS roots (Swift parity:
+/// `/Applications`, `/Applications/Utilities`, `/System/Applications`,
+/// `/System/Applications/Utilities`, `~/Applications`), built once.
+fn installed_index() -> &'static HashMap<String, Target> {
+    static INDEX: std::sync::OnceLock<HashMap<String, Target>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut roots = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/Applications/Utilities"),
+            PathBuf::from("/System/Applications"),
+            PathBuf::from("/System/Applications/Utilities"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push(PathBuf::from(home).join("Applications"));
+        }
+        build_installed_index(&roots)
+    })
+}
+
+/// Resolve a launch-by-name (or bundle-id spelling) against the installed
+/// index (Swift `installedApp(named:)` + `NSWorkspace` bundle-id lookup —
+/// the index is keyed by both name variants and identifiers).
+fn installed_app(named: &str) -> Option<Target> {
+    for key in variants(named) {
+        if let Some(target) = installed_index().get(&key) {
+            return Some(target.clone());
+        }
+    }
+    None
+}
+
 /// Resolve a launch-by-name into a policy target (Swift
-/// `CuaProxy.target(forApp:)`). Absolute bundle paths that exist use the
-/// bundle file name; everything else falls back to the trimmed spelling.
-/// See the module docs for the name-variant adaptation.
+/// `CuaProxy.target(forApp:)`): absolute bundle paths that exist use the
+/// bundle file name plus Info.plist identifiers; known installed apps
+/// resolve through the installed index (name or bundle id); everything
+/// else falls back to the trimmed spelling's name variants.
 pub fn target_for_app(raw: &str) -> Target {
     let trimmed = raw.trim();
     let expanded = expand_tilde(trimmed);
     if expanded.starts_with('/') {
         let path = Path::new(&expanded);
         if path.exists() {
-            // Swift: url.deletingPathExtension().lastPathComponent, falling
-            // back to the trimmed spelling when the name is empty.
             let label = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .filter(|stem| !stem.is_empty())
                 .unwrap_or(trimmed)
                 .to_string();
-            let mut identifiers = variants(&label);
+            let mut identifiers = identifiers_for_bundle_url(path, &[]);
             identifiers.extend(variants(trimmed));
             return Target { label, identifiers };
         }
+    }
+    if let Some(found) = installed_app(trimmed) {
+        return found;
     }
     Target {
         label: trimmed.to_string(),
@@ -454,6 +604,10 @@ struct GateState {
     /// (signature, message) of the last failed call — the repeat-failure
     /// guard (Swift `Tracker.lastFailure`).
     last_failure: Option<(String, String)>,
+    /// Audit rows that could not be written since the last successful
+    /// write (W9): the swallow stays on the call path (Swift parity),
+    /// but drops are counted and surfaced instead of invisible.
+    dropped_audit_rows: u64,
 }
 
 /// The in-process stand-in for the `vibecode2-cua-proxy` child: policy
@@ -584,9 +738,6 @@ impl CuaGate {
 
     /// Swift `CuaProxy.audit(_:tool:decision:)`.
     fn audit_decision(&self, tool: &str, decision: &Decision) {
-        let Some(path) = self.audit_path.as_deref() else {
-            return;
-        };
         let app = decision
             .target
             .as_ref()
@@ -594,15 +745,55 @@ impl CuaGate {
             .unwrap_or("");
         let outcome = if decision.allowed { "allow" } else { "deny" };
         let reason = decision.reason.as_deref().unwrap_or("");
-        write_audit_line(path, tool, app, outcome, reason);
+        self.audit_write(tool, app, outcome, reason);
     }
 
     /// Swift `CuaProxy.auditEvent` (proxy start, repeat refusals).
     pub fn audit_event(&self, tool: &str, app: &str, decision: &str, reason: &str) {
+        self.audit_write(tool, app, decision, reason);
+    }
+
+    /// Audit rows dropped since the last successful write (W9).
+    pub fn dropped_audit_rows(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|state| state.dropped_audit_rows)
+            .unwrap_or(0)
+    }
+
+    /// Best-effort audit write (Swift: "audit failure must never break
+    /// the tool call"). Failures are counted in [`GateState::dropped_audit_rows`]
+    /// and surfaced as a marker row on the next successful write, so a
+    /// silent audit gap never looks like a clean trail.
+    fn audit_write(&self, tool: &str, app: &str, decision: &str, reason: &str) {
         let Some(path) = self.audit_path.as_deref() else {
+            // No-policy gate (no audit path): every row is dropped —
+            // count it instead of letting the invisibility be total.
+            if let Ok(mut state) = self.state.lock() {
+                state.dropped_audit_rows += 1;
+            }
             return;
         };
-        write_audit_line(path, tool, app, decision, reason);
+        if !write_audit_line(path, tool, app, decision, reason) {
+            if let Ok(mut state) = self.state.lock() {
+                state.dropped_audit_rows += 1;
+            }
+            return;
+        }
+        let dropped = self
+            .state
+            .lock()
+            .map(|mut state| std::mem::take(&mut state.dropped_audit_rows))
+            .unwrap_or(0);
+        if dropped > 0 {
+            let _ = write_audit_line(
+                path,
+                tool,
+                app,
+                "audit-dropped",
+                &format!("{dropped} audit rows could not be written"),
+            );
+        }
     }
 }
 
@@ -633,9 +824,10 @@ fn access_wire(access: ComputerUseAccess) -> &'static str {
 }
 
 /// Appends one audit record (Swift `CuaProxy.writeAudit`): sorted keys,
-/// string values scrubbed by [`redact`], one JSON line. Audit failures are
-/// swallowed — they must never break the tool call.
-fn write_audit_line(path: &Path, tool: &str, app: &str, decision: &str, reason: &str) {
+/// string values scrubbed by [`redact`], one JSON line. Returns whether
+/// the row landed (W9: callers count drops instead of swallowing them
+/// silently); audit failures still never break the tool call.
+fn write_audit_line(path: &Path, tool: &str, app: &str, decision: &str, reason: &str) -> bool {
     let entry = json!({
         "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         "tool": tool,
@@ -644,7 +836,7 @@ fn write_audit_line(path: &Path, tool: &str, app: &str, decision: &str, reason: 
         "reason": redact(reason),
     });
     let Ok(line) = serde_json::to_string(&entry) else {
-        return;
+        return false;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -654,10 +846,10 @@ fn write_audit_line(path: &Path, tool: &str, app: &str, decision: &str, reason: 
         .append(true)
         .open(path)
     else {
-        return;
+        return false;
     };
     use std::io::Write;
-    let _ = writeln!(file, "{line}");
+    writeln!(file, "{line}").is_ok()
 }
 
 #[cfg(test)]
@@ -884,6 +1076,60 @@ mod tests {
     // ── audit records ──
 
     #[test]
+    fn audit_write_failures_are_counted_not_swallowed() {
+        // W9: an unwritable audit path must not break the call, but the
+        // drop is now counted instead of invisible.
+        let gate = CuaGate::new(
+            policy(ComputerUseAccess::Allow, &[]),
+            Some(PathBuf::from("/proc/definitely/not/writable/cua-audit.jsonl")),
+        );
+        gate.audit_event("apps", "Safari", "allow", "test");
+        assert_eq!(gate.dropped_audit_rows(), 1);
+    }
+
+    #[test]
+    fn no_policy_gate_counts_audit_rows_as_dropped() {
+        // W9: the missing-env default (audit_path: None) used to drop
+        // every row silently. Drops are counted now.
+        let gate = CuaGate::new(policy(ComputerUseAccess::Allow, &[]), None);
+        gate.audit_event("apps", "Safari", "allow", "test");
+        gate.audit_event("apps", "Safari", "deny", "test");
+        assert_eq!(gate.dropped_audit_rows(), 2);
+    }
+
+    #[test]
+    fn audit_recovery_writes_a_dropped_marker_row() {
+        // W9: after drops, the next successful write surfaces how many
+        // rows were lost instead of looking like a clean trail.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("audit");
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let gate = CuaGate::new(
+            policy(ComputerUseAccess::Allow, &[]),
+            Some(dir.join("cua-audit.jsonl")),
+        );
+        gate.audit_event("apps", "Safari", "allow", "first");
+        gate.audit_event("apps", "Safari", "allow", "second");
+        assert_eq!(gate.dropped_audit_rows(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        gate.audit_event("apps", "Safari", "allow", "third");
+        assert_eq!(gate.dropped_audit_rows(), 0);
+        let contents = std::fs::read_to_string(dir.join("cua-audit.jsonl")).unwrap();
+        assert!(contents.contains("\"decision\":\"audit-dropped\""), "{contents}");
+        assert!(contents.contains("2 audit rows could not be written"), "{contents}");
+        assert!(contents.contains("\"reason\":\"third\""), "{contents}");
+    }
+
+    #[test]
     fn audit_jsonl_record_shape_and_redaction() {
         let dir = tempfile::tempdir().unwrap();
         let audit = dir.path().join("engine").join("cua-audit.jsonl");
@@ -1044,5 +1290,95 @@ mod tests {
             apps,
         })
         .is_ok());
+    }
+    // ── T7: bundle-id enrichment ──
+
+    fn fixture_app(root: &Path, name: &str, bundle_id: &str, display: &str) -> PathBuf {
+        let bundle = root.join(format!("{name}.app"));
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        std::fs::write(
+            contents.join("Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>{bundle_id}</string>
+    <key>CFBundleDisplayName</key>
+    <string>{display}</string>
+    <key>CFBundleName</key>
+    <string>{name}</string>
+</dict>
+</plist>
+"#
+            ),
+        )
+        .unwrap();
+        bundle
+    }
+
+    #[test]
+    fn bundle_path_launch_enriches_identifiers_from_info_plist() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = fixture_app(temp.path(), "Foo", "com.example.Foo", "Foo App");
+        let target = target_for_app(&bundle.to_string_lossy());
+        assert_eq!(target.label, "Foo");
+        assert!(target.identifiers.contains("com.example.foo"), "{:?}", target.identifiers);
+        assert!(target.identifiers.contains("foo app"), "{:?}", target.identifiers);
+        assert!(target.identifiers.contains("foo"), "{:?}", target.identifiers);
+    }
+
+    #[test]
+    fn installed_index_resolves_by_name_and_by_bundle_id() {
+        let temp = tempfile::tempdir().unwrap();
+        fixture_app(temp.path(), "Foo", "com.example.Foo", "Foo App");
+        let index = build_installed_index(&[temp.path().to_path_buf()]);
+        let by_name = index.get("foo").expect("index by name");
+        assert_eq!(by_name.label, "Foo");
+        assert!(by_name.identifiers.contains("com.example.foo"));
+        let by_id = index.get("com.example.foo").expect("index by bundle id");
+        assert_eq!(by_id.label, "Foo");
+    }
+
+    #[test]
+    fn deny_rule_keyed_by_bundle_id_blocks_a_name_launch() {
+        // T7 chain: a Deny rule written as a bundle id must block a launch
+        // spelled by display name — the identifier enrichment makes the
+        // rule keys and target identifiers intersect.
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = fixture_app(temp.path(), "Foo", "com.example.Foo", "Foo App");
+        let target = target_for_app(&bundle.to_string_lossy());
+        let policy = policy(
+            ComputerUseAccess::Allow,
+            &[("com.example.Foo", ComputerUseAccess::Deny)],
+        );
+        let decision = decide(Some(&target), &policy);
+        assert!(!decision.allowed, "bundle-id Deny rule must block the launch");
+        assert!(decision
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("com.example.Foo")),
+            "{:?}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn binary_plist_falls_back_to_name_variants_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("Bar.app");
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        std::fs::write(contents.join("Info.plist"), b"bplist00binary").unwrap();
+        let target = target_for_app(&bundle.to_string_lossy());
+        assert_eq!(target.label, "Bar");
+        assert!(target.identifiers.contains("bar"));
+        // No identifier came from the unparsed binary plist.
+        assert!(!target
+            .identifiers
+            .iter()
+            .any(|id| id.contains("com.example") || id.contains("binary")));
     }
 }
