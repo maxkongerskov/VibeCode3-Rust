@@ -136,6 +136,7 @@ export interface MemorySettings {
   enabled: boolean
   injectProjectMemory: boolean
   consolidate: boolean
+  dreamLlm?: boolean
 }
 
 export interface BrowserSettings {
@@ -926,7 +927,8 @@ export const PROTOCOL_SCHEMA = {
     "MemorySettings": {
       "enabled": "bool",
       "injectProjectMemory": "bool",
-      "consolidate": "bool"
+      "consolidate": "bool",
+      "dreamLlm?": "bool"
     },
     "BrowserSettings": {
       "enabled": "bool",

@@ -206,7 +206,8 @@
     "MemorySettings": {
       "enabled": "bool",
       "injectProjectMemory": "bool",
-      "consolidate": "bool"
+      "consolidate": "bool",
+      "dreamLlm?": "bool"
     },
     "BrowserSettings": {
       "enabled": "bool",

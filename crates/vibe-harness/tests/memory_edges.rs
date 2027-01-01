@@ -285,6 +285,7 @@ async fn end_turn_capture_failure_emits_visible_info_event() {
             enabled: true,
             inject_project_memory: true,
             consolidate: false,
+            dream_llm: None,
         }),
         Arc::new(ChannelSink(tx)),
     );
@@ -345,6 +346,7 @@ async fn corrupt_memory_index_is_reported_not_silently_treated_as_empty() {
             enabled: true,
             inject_project_memory: true,
             consolidate: false,
+            dream_llm: None,
         }),
         Arc::new(ChannelSink(tx)),
     );
@@ -391,6 +393,7 @@ async fn unreadable_skill_md_is_reported_not_silently_skipped() {
             enabled: true,
             inject_project_memory: false,
             consolidate: false,
+            dream_llm: None,
         }),
         Arc::new(ChannelSink(tx)),
     );
@@ -433,6 +436,7 @@ fn skill_toggle_for_undiscovered_skill_errors_loudly() {
             enabled: false,
             inject_project_memory: false,
             consolidate: false,
+            dream_llm: None,
         }),
         Arc::new(NoopEventSink),
     );
@@ -446,6 +450,7 @@ fn skill_toggle_for_undiscovered_skill_errors_loudly() {
             enabled: false,
             inject_project_memory: false,
             consolidate: false,
+            dream_llm: None,
         })
     };
     let error = session.update_settings(&patch).unwrap_err();
@@ -488,6 +493,7 @@ fn skill_toggle_for_non_managed_skill_errors_loudly() {
             enabled: false,
             inject_project_memory: false,
             consolidate: false,
+            dream_llm: None,
         })
     };
     let session = make_session(
@@ -516,6 +522,7 @@ fn skill_toggle_for_non_managed_skill_errors_loudly() {
             enabled: false,
             inject_project_memory: false,
             consolidate: false,
+            dream_llm: None,
         })
     };
     let error = session.update_settings(&patch).unwrap_err();

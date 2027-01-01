@@ -142,6 +142,7 @@ impl EnginePrefs {
                 enabled: false,
                 inject_project_memory: true,
                 consolidate: false,
+                dream_llm: None,
             },
             browser: BrowserSettings {
                 enabled: false,
@@ -262,6 +263,9 @@ struct TurnSnapshot {
     memory_inject: bool,
     memory_enabled: bool,
     dream_enabled: bool,
+    /// Opt-in LLM dream consolidation (Swift `dreamLLMEnabled` — a product
+    /// addition here: the shipped Swift never exposed a settings toggle).
+    dream_llm: bool,
     sandbox_on: bool,
     skills: Vec<DiscoveredSkill>,
     effort: Option<vibe_protocol::ThinkingEffort>,
@@ -1458,6 +1462,7 @@ impl HarnessSession {
             memory_inject: state.prefs.memory.inject_project_memory,
             memory_enabled: state.prefs.memory.enabled,
             dream_enabled: state.prefs.memory.consolidate,
+            dream_llm: state.prefs.memory.dream_llm.unwrap_or(false),
             sandbox_on,
             skills,
             effort: state.effort,
@@ -1961,7 +1966,30 @@ impl HarnessSession {
         // as an Info event naming what was lost, parity with the cited
         // Swift warning.
         if let Some(backend) = memory_backend.as_ref() {
-            if let Err(error) = backend.end_turn_capture(&self.id, &messages, snapshot.dream_enabled) {
+            // W1-adjacent feature: the opt-in LLM dream consolidator (Swift
+            // `LLMMemoryConsolidator`, resolver precedence: injected > flag >
+            // extractive). The gate is `dream_llm && dream_enabled`; the turn's
+            // backend + model and client are threaded in. Cancel uses the
+            // turn's token — a cancelled turn falls back to extractive.
+            let consolidator = if snapshot.dream_llm && snapshot.dream_enabled {
+                Some(crate::memory::DreamConsolidator::Llm {
+                    client: &self.client,
+                    backend: &snapshot.backend,
+                    model: &snapshot.model.id,
+                })
+            } else {
+                None
+            };
+            if let Err(error) = backend
+                .end_turn_capture(
+                    &self.id,
+                    &messages,
+                    snapshot.dream_enabled,
+                    consolidator.as_ref(),
+                    &cancel,
+                )
+                .await
+            {
                 let message = format!(
                     "Memory capture failed at end of turn; this turn's session log was not written and dream will not see it: {error}"
                 );

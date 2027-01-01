@@ -411,6 +411,8 @@ pub struct MemorySettings {
     pub inject_project_memory: bool,
     #[serde(rename = "consolidate")]
     pub consolidate: bool,
+    #[serde(rename = "dreamLlm")] #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream_llm: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

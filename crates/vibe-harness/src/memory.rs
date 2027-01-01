@@ -39,6 +39,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::conversation::ChatMessage;
 use crate::permissions::{path_confined, resolve_path};
@@ -1151,11 +1152,13 @@ impl MemoryBackend {
     /// End-of-turn capture (PC3): try flush on substantive turns so dream has
     /// fuel, then optionally dream. Default `min_hours` is 1 so extractive
     /// dream does not append to MEMORY.md on every micro-turn.
-    pub fn end_turn_capture(
+    pub async fn end_turn_capture(
         &self,
         session_id: &str,
         messages: &[ChatMessage],
         dream_enabled: bool,
+        consolidator: Option<&DreamConsolidator<'_>>,
+        cancel: &CancellationToken,
     ) -> std::io::Result<EndTurnCaptureResult> {
         self.end_turn_capture_with(
             session_id,
@@ -1164,10 +1167,13 @@ impl MemoryBackend {
             MemoryDream::DEFAULT_MIN_USER_CHARS,
             MemoryDream::DEFAULT_MIN_SESSIONS,
             MemoryDream::DEFAULT_MIN_HOURS,
+            consolidator,
+            cancel,
         )
+        .await
     }
 
-    pub fn end_turn_capture_with(
+    pub async fn end_turn_capture_with(
         &self,
         session_id: &str,
         messages: &[ChatMessage],
@@ -1175,6 +1181,8 @@ impl MemoryBackend {
         min_user_chars: usize,
         min_sessions: usize,
         min_hours: f64,
+        consolidator: Option<&DreamConsolidator<'_>>,
+        cancel: &CancellationToken,
     ) -> std::io::Result<EndTurnCaptureResult> {
         let flush_gate = Self::flush_decision_with(messages, min_user_chars);
         let mut did_flush = false;
@@ -1206,7 +1214,9 @@ impl MemoryBackend {
                 dream_reason: "dream_disabled".to_string(),
             });
         }
-        let dream = self.dream_if_needed_with(min_sessions, min_hours)?;
+        let dream = self
+            .dream_if_needed_with(min_sessions, min_hours, consolidator, cancel)
+            .await?;
         Ok(EndTurnCaptureResult {
             did_flush,
             did_dream: dream.did_run,
@@ -1217,14 +1227,26 @@ impl MemoryBackend {
 
     /// Swift `dreamIfNeeded` default `minHours: 0`; `end_turn_capture` passes
     /// its own default (1h) through.
-    pub fn dream_if_needed(&self) -> std::io::Result<DreamResult> {
-        self.dream_if_needed_with(MemoryDream::DEFAULT_MIN_SESSIONS, 0.0)
+    pub async fn dream_if_needed(
+        &self,
+        consolidator: Option<&DreamConsolidator<'_>>,
+        cancel: &CancellationToken,
+    ) -> std::io::Result<DreamResult> {
+        self.dream_if_needed_with(
+            MemoryDream::DEFAULT_MIN_SESSIONS,
+            0.0,
+            consolidator,
+            cancel,
+        )
+        .await
     }
 
-    pub fn dream_if_needed_with(
+    pub async fn dream_if_needed_with(
         &self,
         min_sessions: usize,
         min_hours: f64,
+        consolidator: Option<&DreamConsolidator<'_>>,
+        cancel: &CancellationToken,
     ) -> std::io::Result<DreamResult> {
         let logs = self.storage.list_session_logs();
         let session_count = logs.len();
@@ -1283,7 +1305,8 @@ impl MemoryBackend {
         let combined = format!("{existing}\n\n# Sessions\n{blob}");
         let prompt_input: String = combined.chars().take(32_000).collect();
 
-        let (consolidated, reason_tag) = run_consolidate(&prompt_input);
+        let (consolidated, reason_tag) =
+            run_consolidate(&prompt_input, consolidator, cancel).await;
 
         // W10: NO_REPLY is the exact return value meaning "no durable
         // signals". A substring check dropped real consolidations whose
@@ -1370,14 +1393,109 @@ impl MemoryBackend {
     }
 }
 
-/// Apply the optional consolidator with extractive fail-open. The LLM
-/// consolidator is **not ported** — only the extractive default runs, so the
-/// tag is always `extractive` (Swift's default dream path).
-fn run_consolidate(prompt_input: &str) -> (String, &'static str) {
-    (
-        MemoryDream::extractive_consolidate(prompt_input),
-        "extractive",
-    )
+/// The dream consolidator (Swift `MemoryConsolidating`): the extractive
+/// default, a test-injected closure, or one LLM chat completion.
+pub enum DreamConsolidator<'a> {
+    /// The extractive default — also the fail-open target for every
+    /// LLM failure (Swift `ExtractiveMemoryConsolidator`).
+    Extractive,
+    /// Test/host injection (Swift `ClosureMemoryConsolidator`).
+    Closure(&'a (dyn Fn(&str) -> Result<String, String> + Send + Sync)),
+    /// One short no-tools chat completion on the turn's backend + model
+    /// (Swift `LLMMemoryConsolidator`).
+    Llm {
+        client: &'a reqwest::Client,
+        backend: &'a vibe_protocol::BackendConfig,
+        model: &'a str,
+    },
+}
+
+/// Swift `LLMMemoryConsolidator.systemPrompt`, verbatim.
+pub const LLM_CONSOLIDATOR_SYSTEM_PROMPT: &str = "You consolidate project agent session notes into durable MEMORY.\nOutput ONLY concise markdown: decisions, constraints, open todos, files that matter.\nNo preamble. No tool calls. If nothing durable, reply exactly: NO_REPLY";
+
+/// Swift `LLMMemoryConsolidator` input clip: the first 24 000 characters
+/// of the (already 32 000-clipped) prompt input.
+const LLM_CONSOLIDATOR_MAX_INPUT_CHARS: usize = 24_000;
+
+/// One short no-tools chat completion (Swift `LLMMemoryConsolidator.consolidate`):
+/// temperature 0.2, max_tokens 600, top_p at the `ChatRequest::new` default
+/// (0.95, the Swift's own `SamplingParams` default), no tools, no reasoning
+/// replay. Only content deltas are accumulated (Swift ignores reasoning/
+/// toolCall/usage chunks). Any backend error propagates to the caller's
+/// extractive fail-open — it never aborts the turn.
+async fn llm_consolidate(
+    client: &reqwest::Client,
+    backend: &vibe_protocol::BackendConfig,
+    model: &str,
+    prompt_input: &str,
+    cancel: &CancellationToken,
+) -> Result<String, crate::backend::BackendError> {
+    let clipped: String = prompt_input
+        .chars()
+        .take(LLM_CONSOLIDATOR_MAX_INPUT_CHARS)
+        .collect();
+    let mut request = crate::backend::ChatRequest::new(
+        model,
+        LLM_CONSOLIDATOR_SYSTEM_PROMPT,
+        vec![ChatMessage::user(clipped)],
+        Vec::new(),
+    );
+    request.temperature = 0.2;
+    request.max_tokens = Some(600);
+    let completion =
+        crate::backend::stream_completion(client, backend, &request, cancel, &mut |_| {})
+            .await?;
+    Ok(completion.content.trim().to_string())
+}
+
+/// Apply the optional consolidator with extractive fail-open (Swift
+/// `MemoryBackend.runConsolidate`): no consolidator → extractive; an LLM/closure
+/// result that is empty or **contains** `NO_REPLY` (Swift's substring rule —
+/// the W10 exact-match stays at the `dream_if_needed` gate) → extractive with
+/// `llm_empty_extractive_fallback`; any error → extractive with
+/// `llm_error_extractive_fallback`. A model error never aborts the turn.
+async fn run_consolidate(
+    prompt_input: &str,
+    consolidator: Option<&DreamConsolidator<'_>>,
+    cancel: &CancellationToken,
+) -> (String, &'static str) {
+    let Some(consolidator) = consolidator else {
+        return (
+            MemoryDream::extractive_consolidate(prompt_input),
+            "extractive",
+        );
+    };
+    let llm_result: Result<String, ()> = match consolidator {
+        DreamConsolidator::Extractive => {
+            return (
+                MemoryDream::extractive_consolidate(prompt_input),
+                "extractive",
+            );
+        }
+        DreamConsolidator::Closure(consolidate) => consolidate(prompt_input).map_err(|_| ()),
+        DreamConsolidator::Llm {
+            client,
+            backend,
+            model,
+        } => {
+            llm_consolidate(client, backend, model, prompt_input, cancel)
+                .await
+                .map_err(|_| ())
+        }
+    };
+    match llm_result {
+        Ok(text) if !trim_full(&text).is_empty() && !text.contains("NO_REPLY") => {
+            (text, "llm")
+        }
+        Ok(_) => (
+            MemoryDream::extractive_consolidate(prompt_input),
+            "llm_empty_extractive_fallback",
+        ),
+        Err(()) => (
+            MemoryDream::extractive_consolidate(prompt_input),
+            "llm_error_extractive_fallback",
+        ),
+    }
 }
 
 fn role_raw(message: &ChatMessage) -> &'static str {
@@ -1812,8 +1930,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dream_consolidates_session_log() {
+    #[tokio::test]
+    async fn dream_consolidates_session_log() {
+        let cancel = CancellationToken::new();
         let (backend, _root) = make_backend("grok-2");
         backend
             .write_session_log(
@@ -1821,7 +1940,10 @@ mod tests {
                 "# Session\n- **user:** Should we use worktrees?\n- **assistant:** Decision: always use git worktrees for agent edits.",
             )
             .unwrap();
-        let ran = backend.dream_if_needed_with(1, 0.0).unwrap();
+        let ran = backend
+            .dream_if_needed_with(1, 0.0, None, &cancel)
+            .await
+            .unwrap();
         assert!(
             ran.did_run,
             "dream should run with one session log: {}",
@@ -1855,11 +1977,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn end_turn_capture_flushes_then_dream_consolidates() {
+    #[tokio::test]
+    async fn end_turn_capture_flushes_then_dream_consolidates() {
         let (backend, _root) = make_backend("grok-4");
         assert!(backend.storage.list_session_logs().is_empty());
-        let empty_dream = backend.dream_if_needed_with(1, 0.0).unwrap();
+        let cancel = CancellationToken::new();
+        let empty_dream = backend
+            .dream_if_needed_with(1, 0.0, None, &cancel)
+            .await
+            .unwrap();
         assert!(!empty_dream.did_run);
 
         let messages = vec![
@@ -1873,7 +1999,8 @@ mod tests {
             ),
         ];
         let ran = backend
-            .end_turn_capture_with("session-2", &messages, true, 16, 1, 0.0)
+            .end_turn_capture_with("session-2", &messages, true, 16, 1, 0.0, None, &cancel)
+            .await
             .unwrap();
         assert!(
             ran.did_flush && ran.did_dream,
@@ -1890,11 +2017,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn end_turn_capture_skips_trivial_user_only() {
+    #[tokio::test]
+    async fn end_turn_capture_skips_trivial_user_only() {
         let (backend, _root) = make_backend("grok-5");
+        let cancel = CancellationToken::new();
         backend
-            .end_turn_capture("session-3", &[message(Role::User, "hi")], true)
+            .end_turn_capture("session-3", &[message(Role::User, "hi")], true, None, &cancel)
+            .await
             .unwrap();
         assert!(backend.storage.list_session_logs().is_empty());
     }
@@ -1918,8 +2047,9 @@ mod tests {
         assert_eq!(logs.len(), 2, "expected unique session log files");
     }
 
-    #[test]
-    fn end_turn_capture_default_throttle_skips_immediate_second_dream() {
+    #[tokio::test]
+    async fn end_turn_capture_default_throttle_skips_immediate_second_dream() {
+        let cancel = CancellationToken::new();
         let (backend, _root) = make_backend("grok-7");
         let messages = vec![
             message(
@@ -1932,11 +2062,15 @@ mod tests {
             ),
         ];
         let first = backend
-            .end_turn_capture_with("s-a", &messages, true, 16, 1, 0.0)
+            .end_turn_capture_with("s-a", &messages, true, 16, 1, 0.0, None, &cancel)
+            .await
             .unwrap();
         assert!(first.did_dream);
         // Default min_hours = 1 must skip re-consolidation immediately.
-        let second = backend.end_turn_capture("s-b", &messages, true).unwrap();
+        let second = backend
+            .end_turn_capture("s-b", &messages, true, None, &cancel)
+            .await
+            .unwrap();
         assert!(
             !second.did_dream,
             "second dream should be throttled by min_hours default"
@@ -2008,15 +2142,18 @@ mod tests {
         assert_eq!(gate.reason, "ok");
     }
 
-    #[test]
-    fn end_turn_flush_without_dream_when_disabled() {
+    #[tokio::test]
+    async fn end_turn_flush_without_dream_when_disabled() {
+        let cancel = CancellationToken::new();
         let (backend, _root) = make_backend("pc3-1");
         let messages = vec![
             message(Role::User, "Please use worktrees for agent edits."),
             message(Role::Assistant, "Decision: always use git worktrees."),
         ];
+        let cancel = CancellationToken::new();
         let result = backend
-            .end_turn_capture_with("s-c", &messages, false, 16, 1, 0.0)
+            .end_turn_capture_with("s-c", &messages, false, 16, 1, 0.0, None, &cancel)
+            .await
             .unwrap();
         assert!(result.did_flush);
         assert_eq!(result.flush_reason, "ok");
@@ -2025,11 +2162,14 @@ mod tests {
         assert!(!backend.storage.list_session_logs().is_empty());
     }
 
-    #[test]
-    fn end_turn_skips_trivial_does_not_flush() {
+    #[tokio::test]
+    async fn end_turn_skips_trivial_does_not_flush() {
+        let cancel = CancellationToken::new();
         let (backend, _root) = make_backend("pc3-2");
+        let cancel = CancellationToken::new();
         let result = backend
-            .end_turn_capture_with("s-d", &[message(Role::User, "yo")], true, 16, 1, 0.0)
+            .end_turn_capture_with("s-d", &[message(Role::User, "yo")], true, 16, 1, 0.0, None, &cancel)
+            .await
             .unwrap();
         assert!(!result.did_flush);
         assert_eq!(result.flush_reason, "trivial_transcript");
@@ -2037,8 +2177,9 @@ mod tests {
         assert!(backend.storage.list_session_logs().is_empty());
     }
 
-    #[test]
-    fn end_turn_flush_then_dream_consolidates_extractive() {
+    #[tokio::test]
+    async fn end_turn_flush_then_dream_consolidates_extractive() {
+        let cancel = CancellationToken::new();
         let (backend, _root) = make_backend("pc3-3");
         let messages = vec![
             message(
@@ -2051,7 +2192,8 @@ mod tests {
             ),
         ];
         let result = backend
-            .end_turn_capture_with("s-e", &messages, true, 16, 1, 0.0)
+            .end_turn_capture_with("s-e", &messages, true, 16, 1, 0.0, None, &cancel)
+            .await
             .unwrap();
         assert!(result.did_flush);
         assert!(result.did_dream, "dream_reason={}", result.dream_reason);
@@ -2067,11 +2209,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dream_logs_too_thin_skips_without_appending_memory() {
+    #[tokio::test]
+    async fn dream_logs_too_thin_skips_without_appending_memory() {
+        let cancel = CancellationToken::new();
         let (backend, _root) = make_backend("pc3-4");
         backend.write_session_log("tiny", "x").unwrap();
-        let dream = backend.dream_if_needed_with(1, 0.0).unwrap();
+        let dream = backend
+            .dream_if_needed_with(1, 0.0, None, &cancel)
+            .await
+            .unwrap();
         assert!(!dream.did_run);
         assert_eq!(dream.dream_reason, "logs_too_thin");
         assert!(
@@ -2084,7 +2230,10 @@ mod tests {
         backend
             .write_session_log("fat", &"Decision: use worktrees for isolation.\n".repeat(8))
             .unwrap();
-        let later = backend.dream_if_needed_with(1, 1.0).unwrap();
+        let later = backend
+            .dream_if_needed_with(1, 1.0, None, &cancel)
+            .await
+            .unwrap();
         assert!(
             later.did_run,
             "thin skip must not lock out a later consolidation: {}",
@@ -2730,8 +2879,8 @@ mod tests {
 
     // ── W10: memory silent-degradation edges ──
 
-    #[test]
-    fn dream_consolidates_text_that_mentions_the_no_reply_sentinel() {
+    #[tokio::test]
+    async fn dream_consolidates_text_that_mentions_the_no_reply_sentinel() {
         let (backend, _root) = make_backend("no-reply");
         // A real decision line that merely *contains* the NO_REPLY token
         // (e.g. the user discussed the sentinel itself). The sentinel is
@@ -2744,7 +2893,11 @@ mod tests {
                 "- **user:** We decided to handle the NO_REPLY sentinel by exact match only.",
             )
             .unwrap();
-        let ran = backend.dream_if_needed_with(1, 0.0).unwrap();
+        let cancel = CancellationToken::new();
+        let ran = backend
+            .dream_if_needed_with(1, 0.0, None, &cancel)
+            .await
+            .unwrap();
         assert!(
             ran.did_run,
             "a real decision must consolidate even when the text mentions NO_REPLY: {}",
@@ -2762,8 +2915,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn dream_reports_failed_session_log_deletion_instead_of_silently_duping() {
+    #[tokio::test]
+    async fn dream_reports_failed_session_log_deletion_instead_of_silently_duping() {
         use std::os::unix::fs::PermissionsExt;
         let (backend, _root) = make_backend("delete-fail");
         backend
@@ -2774,7 +2927,8 @@ mod tests {
             .unwrap();
         let sessions_dir = backend.storage.sessions_dir();
         fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        let result = backend.dream_if_needed_with(1, 0.0);
+        let cancel = CancellationToken::new();
+        let result = backend.dream_if_needed_with(1, 0.0, None, &cancel).await;
         // Restore the directory before any assertion can fail so the
         // tempdir cleanup is able to remove it either way.
         fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o755)).unwrap();
