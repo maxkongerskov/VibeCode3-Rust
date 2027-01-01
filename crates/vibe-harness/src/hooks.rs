@@ -288,6 +288,10 @@ pub struct HookRun {
     /// Spawn failure or timeout note (AgentCore `CommandRunResult.failed`);
     /// fail-open, recorded here rather than swallowed.
     pub failure: Option<String>,
+    /// Either pipe exceeded the 64 KiB capture cap; the decision was read
+    /// from truncated output (T10). Recorded distinctly so an allow
+    /// produced past the cap is never indistinguishable from a clean one.
+    pub cap_overflow: bool,
 }
 
 /// Result of dispatching one event.
@@ -930,13 +934,13 @@ impl HookDispatcher {
             let stdout_fut = async {
                 match stdout_pipe {
                     Some(pipe) => read_capped(pipe).await,
-                    None => Vec::new(),
+                    None => (Vec::new(), false),
                 }
             };
             let stderr_fut = async {
                 match stderr_pipe {
                     Some(pipe) => read_capped(pipe).await,
-                    None => Vec::new(),
+                    None => (Vec::new(), false),
                 }
             };
             tokio::join!(stdout_fut, stderr_fut, child.wait())
@@ -959,8 +963,9 @@ impl HookDispatcher {
             Ok((stdout, stderr, status)) => {
                 let _ = writer.await;
                 run.exit_code = status.ok().and_then(|status| status.code());
-                run.stdout = String::from_utf8(stdout).unwrap_or_default();
-                run.stderr = String::from_utf8(stderr).unwrap_or_default();
+                run.cap_overflow = stdout.1 || stderr.1;
+                run.stdout = String::from_utf8(stdout.0).unwrap_or_default();
+                run.stderr = String::from_utf8(stderr.0).unwrap_or_default();
             }
         }
         run
@@ -1628,6 +1633,15 @@ fn interpret_pre_tool_output(
     tool_name: &str,
     errors: &mut Vec<String>,
 ) -> PreToolParsed {
+    if run.cap_overflow {
+        // T10: the decision was read from truncated output. Record the
+        // overflow distinctly so the allow is never indistinguishable from a
+        // clean one; the decision itself still follows the fail-open parity
+        // below (only an explicit deny or exit 2 blocks).
+        errors.push(format!(
+            "cap-overflow {hook_name}: hook output exceeded the 64 KiB capture cap; decision read from truncated output"
+        ));
+    }
     if let Some(failure) = &run.failure {
         errors.push(format!("command-fail {hook_name}: {failure}"));
         return PreToolParsed::allow();
@@ -1788,23 +1802,34 @@ fn interpret_stop_output(run: &HookRun, hook_name: &str, errors: &mut Vec<String
     StopParsed::allow()
 }
 
-/// Read a pipe capped at [`MAX_CAPTURE_BYTES`] (AgentCore `maxCaptureBytes`).
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) -> Vec<u8> {
+/// Read a pipe capped at [`MAX_CAPTURE_BYTES`]. Once the cap is reached the
+/// pipe keeps draining (discard) until EOF so a chatty child cannot block in
+/// `write()` and time out — the drain the AgentCore readability handlers
+/// provide. Returns the capped bytes plus whether the cap was exceeded: the
+/// decision may have been read from truncated output, so the caller records
+/// that distinctly instead of silently allowing (T10).
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) -> (Vec<u8>, bool) {
     let mut buffer: Vec<u8> = Vec::new();
+    let mut capped = false;
     let mut chunk = [0u8; 8192];
     loop {
-        if buffer.len() >= MAX_CAPTURE_BYTES {
-            break;
-        }
         match pipe.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let room = MAX_CAPTURE_BYTES - buffer.len();
-                buffer.extend_from_slice(&chunk[..read.min(room)]);
+                if buffer.len() >= MAX_CAPTURE_BYTES {
+                    // Past the cap: keep draining so the child never blocks.
+                    capped = true;
+                } else {
+                    let room = MAX_CAPTURE_BYTES - buffer.len();
+                    buffer.extend_from_slice(&chunk[..read.min(room)]);
+                    if read > room {
+                        capped = true;
+                    }
+                }
             }
         }
     }
-    buffer
+    (buffer, capped)
 }
 
 // ─────────────────────────────── tests ───────────────────────────────
@@ -2061,6 +2086,50 @@ mod tests {
     }
 
     // ── PreToolUse decisions ──
+
+    #[tokio::test]
+    async fn read_capped_drains_past_the_cap_and_flags_overflow() {
+        // T10: a chatty child must not block in write() once the buffer is
+        // full; the pipe keeps draining (discard) until EOF.
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let writer_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            writer
+                .write_all(&vec![b'x'; 100_000])
+                .await
+                .expect("writer completes without blocking");
+        });
+        let (bytes, capped) = read_capped(reader).await;
+        writer_task.await.expect("writer task joins");
+        assert_eq!(bytes.len(), MAX_CAPTURE_BYTES);
+        assert!(capped, "overflow past the cap must be flagged");
+    }
+
+    #[tokio::test]
+    async fn deny_json_past_the_capture_cap_is_recorded_not_silent() {
+        // T10: a deny decision written past the 64 KiB cap cannot be parsed
+        // (Swift parity keeps the allow), but the overflow must be recorded
+        // distinctly in errors — never an indistinguishable silent allow.
+        let dispatcher = HookDispatcher::from_value(pre_hook(
+            "python3 -c \"import sys; sys.stdout.write('x' * 100000); print('{\\\"decision\\\":\\\"deny\\\",\\\"reason\\\":\\\"past-the-cap\\\"}')\"",
+            None,
+        ));
+        let outcome = dispatcher
+            .dispatch(HookEvent::PreToolUse, Some("run_shell"), &json!({}))
+            .await;
+        // Parity: no deny decision was read (JSON was past the cap) → the
+        // call stays allowed, but the overflow must be visible in errors.
+        assert_eq!(outcome.decision, Some(HookDecision::Allow));
+        assert!(outcome.runs[0].cap_overflow);
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|e| e.contains("cap-overflow")),
+            "cap overflow must be surfaced in errors, got: {:?}",
+            outcome.errors
+        );
+    }
 
     #[tokio::test]
     async fn pre_tool_deny_json_decision() {
