@@ -442,6 +442,69 @@
   animation: vc-think-breathe 1.4s ease-in-out infinite;
 }
 
+/*
+ * Authentic Claude text shimmer (extracted from the desktop bundle): a gradient
+ * sweeps through the letters via background-clip:text — ink → transparent peak →
+ * ink, background-size 400%, position gliding 83%→17% with a held pause at each
+ * end (their cds-shimmer-text-shine, 3s linear infinite).
+ */
+@keyframes vc-shimmer-text {
+  0%,
+  15% {
+    background-position: 83.333% 0;
+    animation-timing-function: cubic-bezier(0.714, 0.121, 0.211, 0.888);
+  }
+  85%,
+  to {
+    background-position: 16.667% 0;
+  }
+}
+
+.vc-shimmer-text {
+  background-image: linear-gradient(
+    120deg,
+    var(--vc-shimmer-ink, var(--vc-ink-soft)) 37.5%,
+    transparent 50%,
+    var(--vc-shimmer-ink, var(--vc-ink-soft)) 62.5%
+  );
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  background-size: 400% 100%;
+  background-position: 83.333% 0;
+  background-repeat: no-repeat;
+  animation: vc-shimmer-text 3s linear infinite;
+}
+
+.vc-thinking--live .vc-thinking__label,
+.vc-work-card.is-active .vc-work-card__label,
+.vc-live-shimmer__label {
+  background-image: linear-gradient(
+    120deg,
+    var(--vc-shimmer-ink, var(--vc-think)) 37.5%,
+    transparent 50%,
+    var(--vc-shimmer-ink, var(--vc-think)) 62.5%
+  );
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  background-size: 400% 100%;
+  background-position: 83.333% 0;
+  background-repeat: no-repeat;
+  animation: vc-shimmer-text 3s linear infinite;
+}
+
+/* In-chat live activity row (no collapsible body of its own). */
+.vc-live-shimmer {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  margin-left: -6px;
+}
+
+.vc-live-shimmer__label {
+  font-size: calc(var(--vc-text-prose) * 0.95);
+}
+
 .vc-thinking__meta {
   font-family: var(--vc-font-mono);
   font-size: 11px;

@@ -846,6 +846,17 @@ export function DeskView({
           scrollTarget={scrollTarget}
           state={state.transcript}
           view={view}
+          liveLabel={
+            isInstrumentActive(state.instrument) && state.transcript.running
+              ? state.instrument.phase === 'thinking' || state.instrument.phase === 'sending'
+                ? 'Thinking'
+                : state.instrument.phase === 'running'
+                  ? (state.instrument.activeToolLabel ?? 'Working')
+                  : state.instrument.phase === 'compacting'
+                    ? 'Compacting context'
+                    : null
+              : null
+          }
           follow
           bottomInset={dockHeight}
           pendingComments={pendingComments}

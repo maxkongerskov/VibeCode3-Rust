@@ -153,6 +153,27 @@ describe('transcript block model', () => {
     expect(sealedHtml).not.toContain('vc-thinking__dots')
   })
 
+  it('shows an in-chat shimmer row while the turn works before any content streams', () => {
+    // The live turn with nothing to show yet (model thinking, no deltas): the
+    // shimmer lives IN the chat flow, not just the fixed stateline.
+    const working = { ...emptyTranscript(), running: true } as TranscriptState
+    const html = renderToStaticMarkup(
+      createElement(Transcript, { state: working, view: { verbose: 'standard', focus: false }, liveLabel: 'Thinking' })
+    )
+    expect(html).toContain('data-testid="live-shimmer"')
+    expect(html.replace(/<[^>]+>/g, '')).toContain('Thinking')
+    // Not running → no shimmer row.
+    const idle = renderToStaticMarkup(
+      createElement(Transcript, { state: emptyTranscript(), view: { verbose: 'standard', focus: false }, liveLabel: 'Thinking' })
+    )
+    expect(idle).not.toContain('live-shimmer')
+    // Running but no label (e.g. prose already streaming) → nothing extra.
+    const unlabeled = renderToStaticMarkup(
+      createElement(Transcript, { state: working, view: { verbose: 'standard', focus: false } })
+    )
+    expect(unlabeled).not.toContain('live-shimmer')
+  })
+
   it('builds a tool card from lifecycle + result events and measures its duration', () => {
     const state = replayFixture('tool-turn')
     const tools = state.blocks.filter((block): block is ToolBlock => block.kind === 'tool')

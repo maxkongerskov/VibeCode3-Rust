@@ -65,6 +65,8 @@ export interface PendingUserComment {
 }
 
 export interface TranscriptProps extends TranscriptActions {
+  /** While the turn runs, an in-chat activity line ("Thinking") — Claude-style live feed. */
+  liveLabel?: string | null
   state: TranscriptState
   view: ViewOptions
   /** Scroll a search hit's turn into view (nonce re-triggers the same turn). */
@@ -1172,6 +1174,7 @@ export function Transcript({
   state,
   view,
   empty,
+  liveLabel,
   modelName,
   onAnswer,
   onDecideApproval,
@@ -1219,6 +1222,14 @@ export function Transcript({
     return (
       <div className="vc-transcript vc-transcript--empty" data-testid="transcript" data-verbosity={verbosity} data-focus={view.focus ? 'on' : 'off'}>
         <div className="vc-transcript__inner">
+          {state.running && liveLabel ? (
+            <div className="vc-live-shimmer" data-testid="live-shimmer" role="status">
+              <span className="vc-thinking__dots" aria-hidden="true">
+                ···
+              </span>
+              <span className="vc-live-shimmer__label">{liveLabel}</span>
+            </div>
+          ) : null}
           <div className="vc-transcript__empty">{empty ?? 'Nothing here yet.'}</div>
         </div>
       </div>
@@ -1287,6 +1298,14 @@ export function Transcript({
             <PendingUserRow comment={comment} />
           </div>
         ))}
+        {state.running && liveLabel ? (
+          <div className="vc-live-shimmer" data-testid="live-shimmer" role="status">
+            <span className="vc-thinking__dots" aria-hidden="true">
+              ···
+            </span>
+            <span className="vc-live-shimmer__label">{liveLabel}</span>
+          </div>
+        ) : null}
       </div>
     </div>
   )
