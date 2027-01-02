@@ -1,12 +1,14 @@
 //! Auto-update IPC over `tauri-plugin-updater`: the `check_for_updates` and
 //! `install_update` Tauri commands plus honest, always-resolving status views.
 //!
-//! The endpoint is deliberately NOT hardcoded. Production builds read it from
-//! `plugins > updater > endpoints` in `tauri.conf.json` once a hosting
-//! location has been decided; the `VIBECODE3_UPDATE_ENDPOINT` environment
-//! variable (one `latest-mac.json` URL) overrides or supplies it at runtime
-//! so dev builds can exercise the whole flow against a local manifest. The
-//! update package itself is always minisign-verified against the
+//! Production builds read the endpoint from `plugins > updater > endpoints`
+//! in `tauri.conf.json`: GitHub Releases hosting (decision log §12 entry 18),
+//! `releases/latest/download/latest-mac.json`, published atomically per
+//! release by `scripts/publish-update.mjs --github-release`. The
+//! `VIBECODE3_UPDATE_ENDPOINT` environment variable (one `latest-mac.json`
+//! URL) overrides or supplies the endpoint at runtime so dev builds can
+//! exercise the whole flow against a local manifest. The update package
+//! itself is always minisign-verified against the
 //! `plugins > updater > pubkey` pinned in the config — the endpoint only
 //! decides where to look, never what is trusted.
 //!

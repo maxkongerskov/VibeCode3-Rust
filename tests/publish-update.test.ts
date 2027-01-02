@@ -2,8 +2,11 @@
 // static tauri-plugin-updater shape (top-level release fields + `platforms`
 // keyed by updater target) exactly, or installed clients will stop finding
 // updates. Pure helper tests — no build, no network.
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { buildUpdateManifest, classifySigningOutput, platformKeys, signingEnvironment } from '../scripts/publish-update.mjs'
+import { buildUpdateManifest, classifySigningOutput, githubReleaseUrls, parseGitHubRemote, platformKeys, releaseAssets, signingEnvironment } from '../scripts/publish-update.mjs'
 
 const signature = 'dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQ=='
 
@@ -133,5 +136,56 @@ describe('classifySigningOutput', () => {
   it('reports unknown rather than guessing', () => {
     expect(classifySigningOutput('code object is not signed at all')).toBe('unknown')
     expect(classifySigningOutput('')).toBe('unknown')
+  })
+})
+
+describe('parseGitHubRemote', () => {
+  it('parses https and ssh origin forms', () => {
+    expect(parseGitHubRemote('https://github.com/maxkongerskov/VibeCode3-Rust.git')).toEqual({
+      owner: 'maxkongerskov',
+      repo: 'VibeCode3-Rust'
+    })
+    expect(parseGitHubRemote('git@github.com:maxkongerskov/VibeCode3-Rust.git')).toEqual({
+      owner: 'maxkongerskov',
+      repo: 'VibeCode3-Rust'
+    })
+  })
+
+  it('parses URLs without a .git suffix or trailing slash', () => {
+    expect(parseGitHubRemote('https://github.com/maxkongerskov/VibeCode3-Rust')).toEqual({
+      owner: 'maxkongerskov',
+      repo: 'VibeCode3-Rust'
+    })
+  })
+
+  it('rejects non-GitHub remotes instead of deriving garbage URLs', () => {
+    expect(() => parseGitHubRemote('https://gitlab.com/a/b.git')).toThrow(/not a GitHub remote/)
+  })
+})
+
+describe('githubReleaseUrls', () => {
+  it('derives the per-release asset base and the stable latest endpoint', () => {
+    const urls = githubReleaseUrls({ owner: 'maxkongerskov', repo: 'VibeCode3-Rust', version: '0.2.0' })
+    expect(urls.baseUrl).toBe('https://github.com/maxkongerskov/VibeCode3-Rust/releases/download/v0.2.0')
+    expect(urls.endpoint).toBe('https://github.com/maxkongerskov/VibeCode3-Rust/releases/latest/download/latest-mac.json')
+  })
+})
+
+describe('releaseAssets', () => {
+  it('fails closed when a required artifact is missing from dist', () => {
+    const dist = mkdtempSync(join(tmpdir(), 'publish-test-'))
+    expect(() => releaseAssets({ dist, tarName: 'VibeCode3.app.tar.gz', dmgName: 'VibeCode3_0.2.0_aarch64.dmg' })).toThrow(/missing for upload/)
+  })
+
+  it('lists required artifacts and includes the optional manifest signature only when present', () => {
+    const dist = mkdtempSync(join(tmpdir(), 'publish-test-'))
+    for (const name of ['VibeCode3.app.tar.gz', 'VibeCode3.app.tar.gz.sig', 'VibeCode3_0.2.0_aarch64.dmg', 'latest-mac.json']) {
+      writeFileSync(join(dist, name), 'x')
+    }
+    const withoutSig = releaseAssets({ dist, tarName: 'VibeCode3.app.tar.gz', dmgName: 'VibeCode3_0.2.0_aarch64.dmg' })
+    expect(withoutSig).toEqual(['VibeCode3.app.tar.gz', 'VibeCode3.app.tar.gz.sig', 'VibeCode3_0.2.0_aarch64.dmg', 'latest-mac.json'])
+    writeFileSync(join(dist, 'latest-mac.json.sig'), 'sig')
+    const withSig = releaseAssets({ dist, tarName: 'VibeCode3.app.tar.gz', dmgName: 'VibeCode3_0.2.0_aarch64.dmg' })
+    expect(withSig).toContain('latest-mac.json.sig')
   })
 })

@@ -101,12 +101,15 @@ only decides *where to look*, the pinned public key decides *what installs*.
   `updater:progress` `{ downloadedBytes, contentLength }` while downloading.
 - `tauri.conf.json` → `plugins > updater`:
   - `pubkey` — the pinned minisign public key (below).
-  - `endpoints` — **empty on purpose**. Where updates live is a hosting
-    decision, not a code decision; set it here once decided, e.g.
-    `"endpoints": ["https://your.host/vibecode3/latest-mac.json"]`.
-- `VIBECODE3_UPDATE_ENDPOINT` — runtime override (dev/testing, or until the
-  config gains a production URL). One `latest-mac.json` URL, comma-separated
-  list allowed. Takes precedence over the config.
+  - `endpoints` — **GitHub Releases** (decision log §12 entry 18):
+    `https://github.com/maxkongerskov/VibeCode3-Rust/releases/latest/download/latest-mac.json`.
+    The `latest` URL always resolves to the newest *published* release's
+    asset, so publishing a release flips every installed client atomically.
+    Set `VIBECODE3_UPDATE_BASE_URL` to repoint the manifest's asset URLs at
+    other static hosting.
+- `VIBECODE3_UPDATE_ENDPOINT` — runtime override (dev/testing). One
+  `latest-mac.json` URL, comma-separated list allowed. Takes precedence over
+  the config.
 - `tauri.conf.json` → `bundle > createUpdaterArtifacts: true` — produces
   `target/release/bundle/macos/VibeCode3.app.tar.gz` (the artifact the updater
   installs; the DMG is for humans, not the updater).
@@ -174,15 +177,22 @@ export VIBECODE3_SIGN_IDENTITY="0EF5E5C4F619F8322BB10EE8255603A26AB18553"
 export APPLE_ID=… APPLE_PASSWORD=… APPLE_TEAM_ID=6LZ2DS9JPD
 export TAURI_SIGNING_PRIVATE_KEY=~/.tauri/vibecode3.key
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=          # empty is fine; export it anyway
-export VIBECODE3_UPDATE_BASE_URL="https://<where-you-host>/vibecode3/v<version>"
-npm run publish:update
+npm run publish:update -- --github-release
 ```
 
 The script builds (signing + notarizing via the bundler), copies
 `VibeCode3.app.tar.gz`, its `.sig` and the DMG into `dist/`, computes sha256s,
 writes `dist/latest-mac.json` — and, when a minisign key is present,
-signs the manifest itself (`dist/latest-mac.json.sig`). `--dry-run` publishes
-with a placeholder origin; `--skip-build` republishes existing artifacts.
+signs the manifest itself (`dist/latest-mac.json.sig`). With
+`--github-release` it then creates a **draft** GitHub release `v<version>` via
+the `gh` CLI, uploads all artifacts + `latest-mac.json` to it, and publishes
+the release as the final step — draft-first so the atomic flip at
+`releases/latest/download/latest-mac.json` can never expose a half-uploaded
+asset set. It refuses to touch an existing release tag (bump the version
+instead). `--dry-run` publishes nothing; `--skip-build` republishes existing
+artifacts; pass `VIBECODE3_UPDATE_BASE_URL` instead of `--github-release` for
+other static hosting. Remember the DMG is only *signed* by the bundler —
+notarize and staple it separately before uploading (above).
 
 Then upload `dist/` (artifacts + manifest) to your hosting and point
 `plugins > updater > endpoints` at the manifest URL.

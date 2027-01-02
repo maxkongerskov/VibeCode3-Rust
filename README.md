@@ -243,7 +243,7 @@ against the code at HEAD):
   The XcodeMCPBridge dynamic tools were **dropped by decision** (2027-01-02) — the direct
   `xcode_build`/`xcode_project_editor` pair is ported and always offered.
 - **Workspace/UI**: synchronous `putSessionSync` (async fallback is used), PDF text extraction
-  when `pdftotext` is absent (doc/rtf/html via macOS `textutil` works), code signing /
+  when `pdftotext` is absent (`brew install poppler` closes it; doc/rtf/html via macOS `textutil` works), code signing /
   notarization / update hosting — signing and the updater are now scaffolded (Developer ID
   signing via `VIBECODE3_SIGN_IDENTITY`, tauri-plugin-updater with minisign verification, DMG
   polish, `latest-mac.json` publish script; see [docs/PACKAGING.md](./docs/PACKAGING.md));

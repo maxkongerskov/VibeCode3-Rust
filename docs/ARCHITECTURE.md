@@ -585,6 +585,21 @@ Chronological, one entry per major decision, with the commit that landed it:
     gap — it leaves §11, and `tools.rs`'s note about the missing third availability case
     documents the seam if it is ever wanted back.
 
+18. **Ship-first triage: Wave 13/14 remainder deferred; updates hosted on GitHub
+    Releases** (2027-01-02, user accepted recommendation). With v0.1.1 shipped and
+    running, each remaining feature was re-tested against "does the user hit the gap
+    in daily use?" rather than parity completeness: custom markdown agents (feature 2),
+    `putSessionSync` + Rust PDF extraction (feature 3), and the W1 journal evidence
+    layer (feature 4) are all graceful-fallback parity polish, not bugs — deferred.
+    The PDF gap specifically is closed on the dev machine by `brew install poppler`
+    (`pdftotext` present), which beats porting a PDF text extractor. The one item with
+    daily value is the updater having somewhere to publish: GitHub Releases
+    (`releases/latest/download/latest-mac.json`, flipped atomically by publishing a
+    draft release). Endpoint wired in `tauri.conf.json`; publish path is
+    `scripts/publish-update.mjs --github-release` (dry-run tested; asset URLs are
+    per-release `releases/download/v<version>/…`). Wave 14's dead-path quarantine,
+    seam tests, and ACP flake stay open as background work, not release blockers.
+
 ## 13. Remaining work (was: parity roadmap)
 
 **Engine:** LSP backend for `find_symbol` (today: text-index only);
@@ -594,7 +609,9 @@ re-authorization (T3); checkpoint integrity + capture fail-closed (T13/T14).
 **Workspace/UI:** gateway cursor persistence; `run_git` timeouts; folder
 attachment picker; final-checkpoint-on-close strategy; export/copy polish.
 
-**Release engineering:** code signing, notarization, updater; app icon/branding pass;
+**Release engineering:** ~~code signing, notarization, updater~~ **done for macOS**
+(v0.1.1 Developer-ID signed, notarized, stapled — docs/PACKAGING.md; updater endpoint
+wired to GitHub Releases, §12 entry 18); app icon/branding pass;
 cross-platform (non-macOS) plan — WKWebView/sandbox-exec/textutil are macOS-only today.
 
 **Qualification:** LM Studio / Unsloth live runs (connection-refused receipts on file);

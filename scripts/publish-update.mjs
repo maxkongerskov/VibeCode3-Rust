@@ -8,12 +8,21 @@
 // and then publishes what the bundler produced.
 //
 // Usage:
-//   node scripts/publish-update.mjs [--build-only] [--skip-build] [--dry-run] [--notes <text>]
+//   node scripts/publish-update.mjs [--github-release] [--build-only] [--skip-build] [--dry-run] [--notes <text>]
+//
+// Hosting: --github-release publishes the artifacts as assets of a draft
+// GitHub release `v<version>` (created via the gh CLI), uploads
+// latest-mac.json with them, then publishes the release — so the update
+// endpoint `releases/latest/download/latest-mac.json` flips atomically from
+// the previous version to this one. VIBECODE3_UPDATE_BASE_URL overrides the
+// asset base for other static hosting.
 //
 // Environment:
-//   VIBECODE3_UPDATE_BASE_URL   required for a real publish: https origin the
-//                               artifacts are served from (you decide where).
-//                               --dry-run substitutes a placeholder origin.
+//   VIBECODE3_UPDATE_BASE_URL   optional: https origin the artifacts are
+//                               served from. With --github-release the
+//                               GitHub Releases URL is derived and this is
+//                               only needed for other hosting. --dry-run
+//                               substitutes a placeholder origin.
 //   VIBECODE3_SIGN_IDENTITY    Developer ID identity (name or SHA-1 hash);
 //                               mapped to APPLE_SIGNING_IDENTITY for the build.
 //                               Ad-hoc (unsigned) when absent — local only.
@@ -84,6 +93,40 @@ export function classifySigningOutput(codesignOutput) {
   return 'unknown'
 }
 
+/** Parses a git origin remote URL into { owner, repo } (https or ssh form). */
+export function parseGitHubRemote(url) {
+  const match = String(url).match(/github\.com[/:]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/)
+  if (!match) throw new Error(`not a GitHub remote URL: ${url}`)
+  return { owner: match[1], repo: match[2] }
+}
+
+/**
+ * URLs for GitHub-Releases-hosted updates. `baseUrl` is the per-release
+ * asset prefix the manifest's download URLs point at; `endpoint` is the
+ * stable `latest` URL the updater polls, which GitHub redirects to the
+ * newest published (non-draft, non-prerelease) release's asset — so
+ * publishing a release atomically flips every installed client's view.
+ */
+export function githubReleaseUrls({ owner, repo, version }) {
+  return {
+    baseUrl: `https://github.com/${owner}/${repo}/releases/download/v${version}`,
+    endpoint: `https://github.com/${owner}/${repo}/releases/latest/download/latest-mac.json`,
+  }
+}
+
+/**
+ * The asset set a release must carry. Fails closed: every required artifact
+ * must exist in dist (the earlier findArtifacts/manifest steps guarantee
+ * them); the optional manifest minisign signature is included when present.
+ */
+export function releaseAssets({ dist, tarName, dmgName, manifestName = 'latest-mac.json' }) {
+  const required = [tarName, `${tarName}.sig`, dmgName, manifestName]
+  const missing = required.filter((name) => !existsSync(join(dist, name)))
+  if (missing.length > 0) fail(`dist artifacts missing for upload: ${missing.join(', ')}`)
+  const optionalSig = `${manifestName}.sig`
+  return existsSync(join(dist, optionalSig)) ? [...required, optionalSig] : required
+}
+
 /** Maps this project's signing env into the vars the Tauri bundler reads. */
 export function signingEnvironment(env = process.env) {
   const buildEnv = { ...env }
@@ -124,6 +167,7 @@ function findArtifacts(version) {
 
 async function main() {
   const args = process.argv.slice(2)
+  const githubRelease = args.includes('--github-release')
   const buildOnly = args.includes('--build-only')
   const skipBuild = args.includes('--skip-build')
   const dryRun = args.includes('--dry-run')
@@ -156,9 +200,15 @@ async function main() {
   }
 
   const { dmg, arch, appTar, appTarSig } = findArtifacts(version)
-  const baseUrl = process.env.VIBECODE3_UPDATE_BASE_URL?.trim()
+  let ghRepo = null
+  if (githubRelease) {
+    const remoteUrl = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: repoRoot, encoding: 'utf8' }).trim()
+    ghRepo = parseGitHubRemote(remoteUrl)
+  }
+  const derived = githubRelease ? githubReleaseUrls({ ...ghRepo, version }) : null
+  const baseUrl = process.env.VIBECODE3_UPDATE_BASE_URL?.trim() || derived?.baseUrl || ''
   if (!baseUrl && !dryRun) {
-    fail('VIBECODE3_UPDATE_BASE_URL is not set — decide where updates are hosted and export it, or pass --dry-run')
+    fail('no hosting target: pass --github-release or set VIBECODE3_UPDATE_BASE_URL (or pass --dry-run)')
   }
   const origin = baseUrl || `https://updates.invalid/vibecode3/v${version}`
   if (!baseUrl) log('dry-run: manifest URLs use the placeholder origin ' + origin)
@@ -223,9 +273,49 @@ async function main() {
   log(`  updater artifact: ${tarName} (sha256 ${manifest.updaterArtifact.sha256})`)
   log(`  dmg: ${dmgName} (sha256 ${manifest.dmg.sha256})`)
   log(`  endpoint payload: ${origin}/latest-mac.json → platforms ${Object.keys(manifest.platforms).join(', ')}`)
+  if (derived) log(`  updater polls: ${derived.endpoint}`)
   if (manifest.signing !== 'developer-id') {
     log('reminder: build is not Developer ID signed — Gatekeeper will not open it on other Macs (see docs/PACKAGING.md)')
   }
+
+  if (githubRelease) {
+    publishGitHubRelease({ repo: ghRepo, version, dist, dryRun, notes })
+  }
+}
+
+/**
+ * Uploads the dist artifacts to a draft GitHub release `v<version>`, then
+ * publishes it. Draft-first ordering is the point: `releases/latest/…`
+ * resolves to the newest *published* release, so uploading latest-mac.json
+ * while the release is still a draft cannot hand a half-uploaded asset set
+ * to installed updaters; the flip to the new version happens in the single
+ * publish step.
+ */
+function publishGitHubRelease({ repo, version, dist, dryRun, notes }) {
+  const tag = `v${version}`
+  const slug = `${repo.owner}/${repo.repo}`
+  const gh = (ghArgs) => execFileSync('gh', ghArgs, { cwd: repoRoot, encoding: 'utf8' })
+  const assets = releaseAssets({ dist, tarName: 'VibeCode3.app.tar.gz', dmgName: findArtifacts(version).dmg.split('/').pop() })
+
+  if (dryRun) {
+    log(`dry-run: would create draft release ${tag} in ${slug} and upload: ${assets.join(', ')}`)
+    return
+  }
+
+  const existing = spawnSync('gh', ['release', 'view', tag, '--repo', slug], { encoding: 'utf8' })
+  if (existing.status === 0) {
+    fail(`release ${tag} already exists in ${slug} — delete it first or bump the version; overwriting a live release would strand installed updaters`)
+  }
+
+  log(`creating draft release ${tag} in ${slug}`)
+  gh(['release', 'create', tag, '--draft', '--title', `VibeCode3 ${version}`,
+    '--notes', notes || `VibeCode3 ${version}`, '--repo', slug])
+  for (const asset of assets) {
+    log(`  uploading ${asset}`)
+    gh(['release', 'upload', tag, join(dist, asset), '--repo', slug])
+  }
+  gh(['release', 'edit', tag, '--draft=false', '--repo', slug])
+  log(`release ${tag} published — updater clients now see this version`)
 }
 
 const invokedDirectly =

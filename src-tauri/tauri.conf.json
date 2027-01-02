@@ -56,7 +56,9 @@
   },
   "plugins": {
     "updater": {
-      "endpoints": [],
+      "endpoints": [
+        "https://github.com/maxkongerskov/VibeCode3-Rust/releases/latest/download/latest-mac.json"
+      ],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ1Nzc1NjA3OEFGRjE0MTkKUldRWkZQK0tCMVozMVFmcTNRYld3bFJXNHF1Ui9UazRRTHRtcGp1dHlaNTRvT2UvNkVVY2Z2UkEK"
     }
   }
