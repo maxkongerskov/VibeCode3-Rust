@@ -120,12 +120,14 @@ export interface ContextPopoverProps {
   nowMs?: number
   compacting?: boolean
   onCompact?(): void
+  /** Opens the raw context inspector (per-wire-message view). */
+  onInspect?(): void
 }
 
 /** Messages kept verbatim by the sidecar's manual compactor (keepRecent = 6). */
 const COMPACT_MIN_MESSAGES = 8
 
-export function ContextPopover({ view, id, nowMs, compacting = false, onCompact }: ContextPopoverProps) {
+export function ContextPopover({ view, id, nowMs, compacting = false, onCompact, onInspect }: ContextPopoverProps) {
   const windowTokens = view.windowTokens
   const hasUsage = view.usedTokens > 0
   const now = nowMs ?? Date.now()
@@ -236,6 +238,11 @@ export function ContextPopover({ view, id, nowMs, compacting = false, onCompact 
           </span>
         </div>
       ) : null}
+      {onInspect ? (
+        <button type="button" className="vc-context-inspect" data-testid="context-inspect" onClick={onInspect}>
+          Inspect raw context
+        </button>
+      ) : null}
     </div>
   )
 }
@@ -244,10 +251,12 @@ export interface ContextButtonProps {
   view: ContextView
   compacting?: boolean
   onCompact?(): void
+  /** Opens the raw context inspector. */
+  onInspect?(): void
 }
 
 /** The circular context trigger in the composer meta strip. */
-export function ContextButton({ view, compacting = false, onCompact }: ContextButtonProps) {
+export function ContextButton({ view, compacting = false, onCompact, onInspect }: ContextButtonProps) {
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLSpanElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
@@ -294,7 +303,7 @@ export function ContextButton({ view, compacting = false, onCompact }: ContextBu
         <ContextRing view={view} />
       </button>
       {open ? (
-        <ContextPopover id={popoverId} view={view} compacting={compacting} onCompact={onCompact} />
+        <ContextPopover id={popoverId} view={view} compacting={compacting} onCompact={onCompact} onInspect={onInspect} />
       ) : null}
     </span>
   )

@@ -1057,6 +1057,7 @@ export function DeskView({
             onOpenPermissions={onOpenPermissions}
             context={context}
             contextCompacting={state.contextCompacting}
+            engineHistory={state.engineHistory}
             onCompactContext={() => {
               void ctrl.compactContext()
             }}

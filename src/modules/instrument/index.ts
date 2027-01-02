@@ -45,6 +45,12 @@ export {
   type ContextView
 } from './context'
 export {
+  filterInspectorRows,
+  inspectorRows,
+  type InspectorRow,
+  type RawInspectorTab
+} from './inspector'
+export {
   InstrumentStage,
   snapshotScenario,
   type InstrumentFixture,

@@ -7,6 +7,7 @@ import { Chip, Icon, IconButton, type ChipItem, type IconName } from '@modules/d
 import { composerAttachmentLocation, type PermissionRule } from '@modules/protocol'
 import type { ContextView } from '@modules/instrument'
 import { ContextButton } from './ContextButton'
+import { RawInspector } from './RawInspector'
 import { PermissionsMenu } from './PermissionsMenu'
 import { PermissionMenu } from './PermissionMenu'
 import { JobsButton, type BackgroundJobView } from './JobsButton'
@@ -108,6 +109,8 @@ export interface ComposerProps {
   onOpenPermissions?(): void
   /** Context usage inspector below the card; omit to hide the circular button. */
   context?: ContextView | null
+  /** The session's exact engine ChatMessage history — the raw inspector reads it. */
+  engineHistory?: string | null
   /** True while a manual "Compact now" request is in flight. */
   contextCompacting?: boolean
   onCompactContext?(): void
@@ -196,6 +199,7 @@ export function Composer({
   onRulesChange,
   onOpenPermissions,
   context = null,
+  engineHistory = null,
   contextCompacting = false,
   onCompactContext,
   commands = [],
@@ -219,6 +223,7 @@ export function Composer({
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
   const [behaviorOpen, setBehaviorOpen] = useState(false)
+  const [inspectOpen, setInspectOpen] = useState(false)
   const behaviorRef = useRef<HTMLDivElement>(null)
   const behaviorId = useId()
   const [mentionDismissed, setMentionDismissed] = useState<string | null>(null)
@@ -689,7 +694,12 @@ export function Composer({
         </div>
         <div className="vc-composer__meta-permission">
           {context ? (
-            <ContextButton view={context} compacting={contextCompacting} onCompact={onCompactContext} />
+            <ContextButton
+              view={context}
+              compacting={contextCompacting}
+              onCompact={onCompactContext}
+              {...(engineHistory ? { onInspect: () => setInspectOpen(true) } : {})}
+            />
           ) : null}
           <PermissionMenu
             modes={modes}
@@ -718,6 +728,7 @@ export function Composer({
           ) : null}
         </div>
       ) : null}
+      <RawInspector open={inspectOpen} onClose={() => setInspectOpen(false)} history={engineHistory} />
     </div>
   )
 }

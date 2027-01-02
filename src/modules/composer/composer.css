@@ -1563,3 +1563,129 @@
   justify-content: flex-end;
   gap: 8px;
 }
+
+/* ── Raw context inspector (phase 3) ─────────────────────────────────────── */
+
+.vc-context-inspect {
+  width: 100%;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  color: var(--vc-muted);
+  font-size: 11.5px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.vc-context-inspect:hover {
+  color: var(--vc-ink-soft);
+}
+
+.vc-rawinspector__tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.vc-rawinspector__tab {
+  padding: 3px 10px;
+  border: none;
+  border-radius: 999px;
+  background: var(--vc-tool);
+  color: var(--vc-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.vc-rawinspector__tab.is-active {
+  background: var(--vc-hairline-strong, var(--vc-tool));
+  color: var(--vc-ink);
+}
+
+.vc-rawinspector__rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vc-rawinspector__row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.vc-rawinspector__row:hover {
+  background: var(--vc-tool);
+}
+
+.vc-rawinspector__row.is-selected {
+  background: var(--vc-hairline, var(--vc-tool));
+}
+
+.vc-rawinspector__pos {
+  flex: none;
+  font-family: var(--vc-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--vc-muted);
+}
+
+.vc-rawinspector__preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--vc-ink-soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vc-rawinspector__tokens {
+  flex: none;
+  font-family: var(--vc-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--vc-muted);
+}
+
+.vc-rawinspector__payload {
+  margin: 2px 0 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--vc-tool);
+}
+
+.vc-rawinspector__payload pre {
+  margin: 0;
+  max-height: 260px;
+  overflow: auto;
+  font-family: var(--vc-font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--vc-ink-soft);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.vc-rawinspector__copy {
+  margin-top: 6px;
+  padding: 3px 10px;
+  border: none;
+  border-radius: 6px;
+  background: var(--vc-hairline, var(--vc-tool));
+  color: var(--vc-ink);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.vc-rawinspector__empty {
+  padding: 14px 0;
+  color: var(--vc-muted);
+  font-size: 11.5px;
+}

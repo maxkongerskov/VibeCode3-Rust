@@ -4,7 +4,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Composer, ContextButton, ContextDonut, ContextPopover, ContextRing } from '@modules/composer'
+import { Composer, ContextButton, ContextDonut, ContextPopover, ContextRing, RawInspector, RawInspectorContent } from '@modules/composer'
 import {
   contextCategories,
   contextView,
@@ -214,6 +214,32 @@ describe('context surfaces (SSR)', () => {
     expect(html).toContain('Added over time')
     // One bar per request (the bars container shares the class prefix).
     expect(html.match(/vc-context-added__bar(?!s)/g)).toHaveLength(3)
+  })
+
+  it('offers the raw context inspector from the popover footer', () => {
+    const view = contextView(SOURCE, HISTORY)
+    const withoutInspect = renderToStaticMarkup(createElement(ContextPopover, { view }))
+    expect(withoutInspect).not.toContain('context-inspect')
+    const popover = renderToStaticMarkup(createElement(ContextPopover, { view, onInspect: () => undefined }))
+    expect(popover).toContain('data-testid="context-inspect"')
+  })
+
+  it('renders the raw inspector sheet with tabs, rows and the selected payload', () => {
+    // The Sheet is portal-based (no SSR); the content surface renders standalone.
+    const html = renderToStaticMarkup(
+      createElement(RawInspectorContent, { history: HISTORY, initialSelected: 1 })
+    )
+    expect(html).toContain('data-testid="raw-inspector"')
+    for (const tab of ['All', 'System', 'Tools', 'Messages']) expect(html).toContain(tab)
+    // Every wire row of the fixture, with its position and estimate.
+    expect(html).toContain('messages[0]')
+    expect(html).toContain('messages[2]')
+    // The selected row expands to the exact payload the model saw.
+    expect(html).toContain('messages[1]')
+    expect(html.replace(/<[^>]+>/g, '')).toContain('x'.repeat(40))
+    expect(html).toContain('Copy')
+    const closed = renderToStaticMarkup(createElement(RawInspector, { open: false, onClose: () => undefined, history: HISTORY }))
+    expect(closed).not.toContain('raw-inspector')
   })
 
   it('offers Compact now at the bottom of the popover once there is enough history', () => {

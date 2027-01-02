@@ -4,6 +4,7 @@
 
 import './composer.css'
 export { attachmentInput, attachmentTiles } from './attachments'
+export { RawInspector, RawInspectorContent, type RawInspectorProps } from './RawInspector'
 
 export {
   BUILTIN_COMMANDS,
