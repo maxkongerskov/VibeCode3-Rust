@@ -5,7 +5,7 @@ import { memo } from 'react'
 import { Icon } from '@modules/design-system'
 import { formatTokens } from '@modules/transcript'
 import {
-  formatContextPercent,
+  formatContextUsage,
   hudTotals,
   isInstrumentActive,
   stateLineView,
@@ -170,21 +170,22 @@ function formatCost(cost: number): string {
 }
 
 /**
- * Title-bar HUD pill: `Σ 12.4k ↑ 3.1k ↓ · 41 tok/s · ctx 38% · $0.42` — tabular, live while
- * streaming. Tokens are session totals; ctx is the latest call's prompt over the model window
- * (hidden when unknown); cost appears only when the model carries stated pricing.
+ * Title-bar HUD pill: `Σ 12.4k · 41 tok/s · ctx 38% · $0.42` — tabular, live while streaming.
+ * The context view is a percent against the stated window when known, else the latest prompt
+ * size; cost appears only when the model carries stated pricing. No ↑/↓ arrows — one simple
+ * context read instead.
  */
 export const HudPill = memo(function HudPill({ state, nowMs, compact = false, pricing, className }: HudPillProps) {
   const now = nowMs ?? Date.now()
   const totals = hudTotals(state)
   const rate = tokensPerSecond(state, now)
-  const context = formatContextPercent(state)
+  const context = formatContextUsage(state)
   const cost = pricing ? sessionCost(totals.prompt, totals.completion, pricing) : null
   const costText = cost === null ? null : formatCost(cost)
   const rateText = rate === null ? '— tok/s' : `${Math.round(rate)} tok/s`
   const aria = compact
     ? `Total tokens ${totals.total.toLocaleString('en-US')}`
-    : `Total ${totals.total.toLocaleString('en-US')} tokens, ${totals.prompt.toLocaleString('en-US')} in, ${totals.completion.toLocaleString('en-US')} out, ${rateText}${context ? `, context ${context}` : ''}${costText ? `, cost ${costText}` : ''}`
+    : `Total ${totals.total.toLocaleString('en-US')} tokens, ${rateText}${context ? `, context ${context}` : ''}${costText ? `, cost ${costText}` : ''}`
   return (
     <div
       className={cx('vc-hud', compact && 'vc-hud--compact', className)}
@@ -197,22 +198,10 @@ export const HudPill = memo(function HudPill({ state, nowMs, compact = false, pr
       <span className="vc-hud__seg" data-testid="hud-total">
         <span className="vc-hud__sigil">Σ</span>
         <TokenOdometer value={totals.total} />
+        {totals.provisional ? <span className="vc-hud__est" title="Estimated — the server has not reported usage yet">≈</span> : null}
       </span>
       {!compact ? (
         <>
-          <span className="vc-hud__seg vc-hud__seg--in" data-testid="hud-in">
-            <span className="vc-hud__arrow" aria-hidden="true">
-              ↑
-            </span>
-            <TokenOdometer value={totals.prompt} />
-          </span>
-          <span className="vc-hud__seg vc-hud__seg--out" data-testid="hud-out">
-            <span className="vc-hud__arrow" aria-hidden="true">
-              ↓
-            </span>
-            <TokenOdometer value={totals.completion} />
-            {totals.provisional ? <span className="vc-hud__est" title="Estimated — the server has not reported usage yet">≈</span> : null}
-          </span>
           <span className="vc-hud__rule" aria-hidden="true">
             ·
           </span>

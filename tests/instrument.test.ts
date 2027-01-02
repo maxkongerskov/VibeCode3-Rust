@@ -251,12 +251,15 @@ describe('fixture replay matches the recorded usage', () => {
     expect(formatContextPercent(snapshot.instrument)).toBe('1%')
   })
 
-  it('never invents a context window: no ctx figure when the model length is unknown', () => {
+  it('never invents a context window: percent hidden, raw tokens shown when unknown', () => {
     const snapshot = fullSnapshot(toolTurn, null)
     expect(contextFraction(snapshot.instrument)).toBeNull()
     expect(formatContextPercent(snapshot.instrument)).toBeNull()
     const html = renderToStaticMarkup(createElement(HudPill, { state: snapshot.instrument, nowMs: snapshot.nowMs }))
-    expect(html).not.toContain('hud-context')
+    // No window → never a percent (that would be invented); the measured prompt size is honest.
+    const text = html.replace(/<[^>]+>/g, '')
+    expect(text).toContain('ctx 80')
+    expect(text).not.toContain('%')
   })
 
   it('falls back to chars ÷ 4 only when the server reported no usage', () => {
@@ -294,20 +297,32 @@ describe('fixture replay matches the recorded usage', () => {
 })
 
 describe('instrument surfaces (SSR)', () => {
-  it('renders the HUD pill with Σ, ↑, ↓, tok/s and ctx', () => {
+  it('renders the HUD pill with Σ, tok/s and a simple context view (no ↑↓ arrows)', () => {
     const snapshot = fullSnapshot(toolTurn)
     const html = renderToStaticMarkup(createElement(HudPill, { state: snapshot.instrument, nowMs: snapshot.nowMs }))
     expect(html).toContain('data-testid="hud-pill"')
     const text = html.replace(/<[^>]+>/g, '')
     expect(text).toContain('Σ157')
-    expect(text).toContain('↑140')
-    expect(text).toContain('↓17')
+    expect(text).not.toContain('↑')
+    expect(text).not.toContain('↓')
+    expect(html).not.toContain('hud-in')
+    expect(html).not.toContain('hud-out')
     expect(text).toContain('6 tok/s')
     expect(text).toContain('ctx 1%')
     expect(html).not.toContain('≈')
     const compact = renderToStaticMarkup(createElement(HudPill, { state: snapshot.instrument, nowMs: snapshot.nowMs, compact: true }))
     expect(compact.replace(/<[^>]+>/g, '')).toContain('Σ157')
     expect(compact).not.toContain('tok/s')
+  })
+
+  it('shows ctx as raw tokens when the window is unknown rather than hiding it', () => {
+    let state = createInstrument()
+    state = applyInstrumentEvent(state, { type: 'usage', promptTokens: 421_000, completionTokens: 0 }, 0)
+    const html = renderToStaticMarkup(createElement(HudPill, { state }))
+    expect(html).toContain('data-testid="hud-context"')
+    const text = html.replace(/<[^>]+>/g, '')
+    expect(text).toContain('ctx 421.0k')
+    expect(text).not.toContain('%')
   })
 
   it('shows $ cost only when the session model is priced', () => {

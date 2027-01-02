@@ -10,6 +10,7 @@
 //        any ─contextCompacted→ Compacting ─→ previous state
 //        any ─finished→ Done · ─error→ Error · user cancel→ Interrupted
 import type { EventMessage } from '@modules/protocol'
+import { formatTokens } from '@modules/transcript'
 
 export type InstrumentPhase =
   | 'idle'
@@ -376,6 +377,17 @@ export function formatContextPercent(state: InstrumentState): string | null {
   const percent = Math.round(fraction * 100)
   if (percent === 0 && fraction > 0) return '<1%'
   return `${percent}%`
+}
+
+/**
+ * The HUD's simple context view: a percent against the stated window when known, otherwise
+ * the latest prompt size in raw tokens — hidden only when nothing is measured yet.
+ */
+export function formatContextUsage(state: InstrumentState): string | null {
+  const percent = formatContextPercent(state)
+  if (percent !== null) return percent
+  if (state.lastPromptTokens > 0) return formatTokens(state.lastPromptTokens)
+  return null
 }
 
 /* ── Formatting ─────────────────────────────────────────────────────────────── */

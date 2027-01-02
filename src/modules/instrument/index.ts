@@ -15,6 +15,7 @@ export {
   createInstrument,
   elapsedMs,
   formatContextPercent,
+  formatContextUsage,
   formatTimer,
   hudTotals,
   isInstrumentActive,
