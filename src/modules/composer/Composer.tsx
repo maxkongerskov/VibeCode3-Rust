@@ -429,6 +429,28 @@ export function Composer({
             {attachments.map((attachment) => {
               const folder = attachment.kind === 'folder'
               const location = folder && attachment.detail !== 'Excerpt' ? composerAttachmentLocation(attachment.path) : attachment.detail
+              // Per-type glyph: folders get the big tile mark, files split by
+              // extension into documents (pdf/doc) and plain code/text — the
+              // VibeCode2 paperclip-for-everything is retired.
+              const ext = attachment.name.split('.').pop()?.toLowerCase() ?? ''
+              const glyphClass = folder
+                ? 'vc-atticon--folder'
+                : attachment.kind === 'image'
+                  ? 'vc-atticon--image'
+                  : ['pdf', 'doc', 'docx', 'rtf', 'odt'].includes(ext)
+                    ? 'vc-atticon--pdf'
+                    : attachment.kind === 'file'
+                      ? 'vc-atticon--file'
+                      : 'vc-atticon--clip'
+              const glyphName = folder
+                ? null
+                : attachment.kind === 'image'
+                  ? ('image' as const)
+                  : glyphClass === 'vc-atticon--pdf'
+                    ? ('document' as const)
+                    : attachment.kind === 'file'
+                      ? ('file' as const)
+                      : ('paperclip' as const)
               return (
                 <span
                   className={`vc-attachment${folder ? ' vc-attachment--folder' : ''}`}
@@ -438,10 +460,10 @@ export function Composer({
                 >
                   {folder ? (
                     <span className="vc-attachment__icon" aria-hidden="true">
-                      <Icon name="folder" size={40} strokeWidth={0.66} />
+                      <Icon name="folder" size={40} strokeWidth={0.66} className="vc-atticon--folder" />
                     </span>
                   ) : (
-                    <Icon name={attachment.kind === 'file' ? 'file' : 'paperclip'} size={12} />
+                    <Icon name={glyphName!} size={12} className={`vc-attachment__glyph ${glyphClass}`} />
                   )}
                   <span className="vc-attachment__body">
                     <span className="vc-attachment__name">{attachment.name}</span>

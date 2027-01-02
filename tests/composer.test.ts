@@ -67,6 +67,22 @@ describe('contextLabel / modelDescription', () => {
     expect(markup).toContain('>Desktop<')
     expect(markup).toContain('aria-label="Remove Notes"')
   })
+
+  it('gives each attachment type its own glyph: folder, image, pdf and plain file', () => {
+    const markup = html({
+      attachments: [
+        { path: '/tmp/Notes', name: 'Notes', kind: 'folder' },
+        { path: '/tmp/photo.png', name: 'photo.png', kind: 'image' },
+        { path: '/tmp/report.pdf', name: 'report.pdf', kind: 'file' },
+        { path: '/tmp/main.ts', name: 'main.ts', kind: 'file' }
+      ]
+    })
+    // Distinct glyph classes, not a paperclip for everything.
+    expect(markup).toContain('vc-atticon--folder')
+    expect(markup).toContain('vc-atticon--image')
+    expect(markup).toContain('vc-atticon--pdf')
+    expect(markup).toContain('vc-atticon--file')
+  })
 })
 
 describe('Composer chips', () => {

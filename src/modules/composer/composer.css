@@ -1689,3 +1689,20 @@
   color: var(--vc-muted);
   font-size: 11.5px;
 }
+
+/* Per-type attachment glyphs — folder amber, images green, documents red-tinted. */
+.vc-attachment__glyph {
+  flex: none;
+}
+
+.vc-atticon--image {
+  color: var(--vc-att-image);
+}
+
+.vc-atticon--pdf {
+  color: var(--vc-att-doc);
+}
+
+.vc-atticon--folder {
+  color: var(--vc-muted);
+}

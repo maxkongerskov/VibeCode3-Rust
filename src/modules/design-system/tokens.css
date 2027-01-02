@@ -28,6 +28,9 @@
   --vc-tool: #52525B;
   /* Streaming indicator — neutral accent dots (light/dark tuned). */
   --vc-stream-dot: light-dark(#C15F3C, #B9573D);
+  /* Attachment glyph tints (folder uses --vc-muted; pdf/image get their own hue). */
+  --vc-att-image: light-dark(#3D8A50, #4a9d5f);
+  --vc-att-doc: light-dark(#B84A41, #cf5b52);
 
   /* Derived fills — quiet surfaces for state and hover, derived from the palette */
   --vc-surface-hover: light-dark(#F4F4F5, #242424);
