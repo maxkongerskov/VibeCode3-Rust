@@ -1100,9 +1100,9 @@ describe('DeskView (SSR)', () => {
     expect(markup).not.toContain('data-testid="checkpoints-toggle"')
     expect(markup).not.toContain('data-testid="problems-toggle"')
     expect(markup).not.toContain('data-testid="activity-toggle"')
-    // The single overflow affordance (menu opens on click; items: Review, Checkpoints).
+    // The square dock button opens the right context overview (Review/Checkpoints moved in).
     expect(markup).toContain('data-testid="desk-more"')
-    expect(markup).toContain('aria-label="More"')
+    expect(markup).toContain('aria-label="Context overview"')
     // Settings is a desk-bar gear — not buried in the sidebar footer.
     expect(markup).toContain('data-testid="desk-gear"')
   })

@@ -314,7 +314,7 @@ export function Composer({
 
   /** OpenCode gesture: non-plan modes exit to Build; from Build, shift+tab plans. */
   const cycleMode = (): void => {
-    onModesChange(setPermission(modes, modes.permission === 'plan' ? 'build' : 'build'))
+    onModesChange(setPermission(modes, modes.permission === 'plan' ? 'edit' : 'build'))
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -641,7 +641,7 @@ export function Composer({
                 ? 'Plan — read-only exploration (shift+tab to build)'
                 : modes.permission === 'full'
                   ? 'Bypass — every action allowed, sandbox off (set in Settings → Permissions)'
-                  : 'Build — run with your permission rules (shift+tab to plan)'
+                  : "Build — runs your allow-rules silently; ask/deny rules still gate (shift+tab to plan)"
             }
             onClick={cycleMode}
           >

@@ -32,6 +32,7 @@ import { windowBridge, type DeskProbedModel } from './bridge'
 import { discoverLocalProviderModels, providerKey, type LocalProviderModel } from './local-providers'
 import { windowWorkspace, type DiagnosticsReport } from './workspace-bridge'
 import { CheckpointsPanel } from './CheckpointsPanel'
+import { ContextSidebar, type SidebarTurn } from './ContextSidebar'
 
 export interface DeskWorktreeView {
   branch: string
@@ -209,8 +210,17 @@ export function DeskView({
     return () => observer.disconnect()
   }, [])
   const [checkpointsOpen, setCheckpointsOpen] = useState(false)
-  const [moreOpen, setMoreOpen] = useState(false)
-  const moreRef = useRef<HTMLDivElement>(null)
+  const [contextPanelOpen, setContextPanelOpen] = useState(false)
+  const sidebarTurns = useMemo<SidebarTurn[]>(() => {
+    const out: SidebarTurn[] = []
+    for (const block of state.transcript.blocks) {
+      if (block.kind === 'user') {
+        const label = block.content.replace(/\s+/g, ' ').trim().slice(0, 90)
+        if (label) out.push({ id: block.turnId, label })
+      }
+    }
+    return out
+  }, [state.transcript.blocks])
   const rootRef = useRef<string | null>(null)
   const backendRef = useRef(`${backend.kind}\0${backend.baseURL ?? ''}`)
   const modelRef = useRef(modelId)
@@ -527,22 +537,6 @@ export function DeskView({
     }
   }, [ctrl, state.status])
 
-  useEffect(() => {
-    if (!moreOpen) return
-    const onPointer = (event: PointerEvent): void => {
-      if (!moreRef.current?.contains(event.target as Node)) setMoreOpen(false)
-    }
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setMoreOpen(false)
-    }
-    document.addEventListener('pointerdown', onPointer)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('pointerdown', onPointer)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [moreOpen])
-
   // The shell's Settings sheet edits this desk's modes through a stable editor
   // handle; refs keep the closures honest as state moves.
   const deskStateRef = useRef(state)
@@ -806,7 +800,7 @@ export function DeskView({
             pricing={modelPricing?.[state.activeModelId ?? ''] ?? null}
           />
         ) : null}
-        <div className="vc-desk__more" ref={moreRef}>
+        <div className="vc-desk__more">
           <button
             type="button"
             className="vc-desk__more-toggle"
@@ -819,48 +813,18 @@ export function DeskView({
           </button>
           <button
             type="button"
-            className={`vc-desk__more-toggle${moreOpen ? ' is-active' : ''}`}
+            className={`vc-desk__more-toggle${contextPanelOpen ? ' is-active' : ''}`}
             data-testid="desk-more"
-            aria-label="More"
-            title="Review, checkpoints and more"
-            aria-haspopup="menu"
-            aria-expanded={moreOpen}
-            onClick={() => setMoreOpen((value) => !value)}
+            aria-label="Context overview"
+            title="Context overview and conversation index"
+            aria-expanded={contextPanelOpen}
+            onClick={() => setContextPanelOpen((value) => !value)}
           >
             <Icon name="menu" size={15} />
           </button>
-          {moreOpen ? (
-            <div className="vc-desk__more-menu" role="menu">
-              {worktree ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="more-review"
-                  onClick={() => {
-                    setMoreOpen(false)
-                    worktree.onReview()
-                  }}
-                >
-                  <Icon name="file" size={13} />
-                  Review changes
-                </button>
-              ) : null}
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="more-checkpoints"
-                onClick={() => {
-                  setMoreOpen(false)
-                  setCheckpointsOpen(true)
-                }}
-              >
-                <Icon name="clock" size={13} />
-                Checkpoints
-              </button>
-            </div>
-          ) : null}
         </div>
       </header>
+      <div className="vc-desk__body">
       <div
         className="vc-desk__main"
         style={
@@ -982,6 +946,17 @@ export function DeskView({
             {hint}
           </span>
         </div>
+      </div>
+      <ContextSidebar
+        open={contextPanelOpen}
+        view={context}
+        turns={sidebarTurns}
+        onJumpToTurn={(turnId) => {
+          document.querySelector(`[data-turn="${turnId}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+        }}
+        {...(worktree ? { onReview: () => worktree.onReview() } : {})}
+        {...(ready ? { onCheckpoints: () => setCheckpointsOpen(true) } : {})}
+      />
       </div>
       {checkpointsOpen ? (
         <CheckpointsPanel open controller={ctrl} onClose={() => setCheckpointsOpen(false)} />

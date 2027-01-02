@@ -850,26 +850,6 @@ export function Sidebar(props: SidebarProps) {
         )}
       </div>
 
-      <footer className="vc-sidebar__foot">
-        <button
-          type="button"
-          className="vc-sidebar__account"
-          data-testid="open-settings"
-          title="Open settings"
-          onClick={onOpenSettings}
-        >
-          <span className="vc-sidebar__avatar" aria-hidden="true">
-            V
-          </span>
-          <span className="vc-sidebar__account-text">
-            <span className="vc-sidebar__account-name">VibeCode3</span>
-            <span className="vc-sidebar__store" title={state.storePath}>
-              {state.persistent ? 'Personal workspace' : 'Store unavailable'}
-            </span>
-          </span>
-          <Icon name="settings" size={14} className="vc-sidebar__account-chev" />
-        </button>
-      </footer>
     </aside>
   )
 }

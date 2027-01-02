@@ -472,6 +472,13 @@ pub fn authorize(input: &PolicyInput<'_>) -> PolicyDecision {
         }
     }
 
+    // Allow rules are the OpenCode-model friction release: under Build/Edit an
+    // allowed tool runs without the mode's prompt. Deny rules and the plan gate
+    // and path confinement above all still apply.
+    if matching_rule(input.rules, RuleKind::Allow, tool, input.args).is_some() {
+        return PolicyDecision::Allow;
+    }
+
     if let Some(rule) = matching_rule(input.rules, RuleKind::Ask, tool, input.args) {
         if !full_access {
             let detail = rule
@@ -694,4 +701,34 @@ mod tests {
             PolicyDecision::Allow
         );
     }
+
+    #[test]
+    fn allow_rules_skip_mode_prompts_opencode_style() {
+        // OpenCode model: Build auto-runs; friction comes from ask/deny rules only.
+        // An allow rule for run_shell must silence the Edit-mode execute prompt.
+        let workspace = Path::new("/w");
+        let disabled: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let rules = [PermissionRule {
+            kind: RuleKind::Allow,
+            tool: Some("run_shell".into()),
+            command_contains: None,
+            rule_content: None,
+            command_prefix: None,
+            host: None,
+            domain: None,
+        }];
+        let input = PolicyInput {
+            tool: "run_shell",
+            permission: ToolPermissionKind::Executes,
+            args: &serde_json::json!({ "command": "ls" }),
+            mode: ExecutionMode::Edit,
+            workspace,
+            rules: &rules,
+            sandbox_on: true,
+            disabled_tools: &disabled,
+        };
+
+        assert!(matches!(authorize(&input), PolicyDecision::Allow));
+    }
+
 }

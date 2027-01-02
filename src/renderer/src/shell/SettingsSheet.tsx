@@ -91,8 +91,8 @@ export interface SettingsSheetProps {
   permissionRules?: import('@modules/protocol').PermissionRule[]
   onPermissionRulesChange?(rules: import('@modules/protocol').PermissionRule[]): void
   /** The active chat's current permission mode + writer (Bypass switch). */
-  activePermissionMode?: 'plan' | 'build' | 'ask' | 'approve' | 'auto' | 'full'
-  onSetPermissionMode?(mode: 'plan' | 'build' | 'ask' | 'approve' | 'auto' | 'full'): void
+  activePermissionMode?: import('@modules/modes').PermissionMode
+  onSetPermissionMode?(mode: import('@modules/modes').PermissionMode): void
   sandbox?: boolean
   onSandbox(enabled: boolean): void
   onAllowCloudProviders(enabled: boolean): void
