@@ -1224,9 +1224,6 @@ export function Transcript({
         <div className="vc-transcript__inner">
           {state.running && liveLabel ? (
             <div className="vc-live-shimmer" data-testid="live-shimmer" role="status">
-              <span className="vc-thinking__dots" aria-hidden="true">
-                ···
-              </span>
               <span className="vc-live-shimmer__label">{liveLabel}</span>
             </div>
           ) : null}
@@ -1300,9 +1297,6 @@ export function Transcript({
         ))}
         {state.running && liveLabel ? (
           <div className="vc-live-shimmer" data-testid="live-shimmer" role="status">
-            <span className="vc-thinking__dots" aria-hidden="true">
-              ···
-            </span>
             <span className="vc-live-shimmer__label">{liveLabel}</span>
           </div>
         ) : null}

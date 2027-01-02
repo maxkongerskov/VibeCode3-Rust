@@ -596,6 +596,16 @@ export function DeskView({
     })
   }
   const view = { ...viewOptions(state.modes), ...(transcriptDetail ? { verbose: transcriptDetail } : {}) }
+  // The in-chat live activity row replaces the fixed stateline while it shows.
+  const liveActivity = isInstrumentActive(state.instrument)
+    ? state.instrument.phase === 'thinking' || state.instrument.phase === 'sending'
+      ? 'Thinking'
+      : state.instrument.phase === 'running'
+        ? (state.instrument.activeToolLabel ?? 'Working')
+        : state.instrument.phase === 'compacting'
+          ? 'Compacting context'
+          : null
+    : null
   const { lastPromptTokens, contextLength, lastCompactedAtMs, promptTokens, cachedPromptTokens, promptSamples } =
     state.instrument
   const context = useMemo(
@@ -846,17 +856,7 @@ export function DeskView({
           scrollTarget={scrollTarget}
           state={state.transcript}
           view={view}
-          liveLabel={
-            isInstrumentActive(state.instrument) && state.transcript.running
-              ? state.instrument.phase === 'thinking' || state.instrument.phase === 'sending'
-                ? 'Thinking'
-                : state.instrument.phase === 'running'
-                  ? (state.instrument.activeToolLabel ?? 'Working')
-                  : state.instrument.phase === 'compacting'
-                    ? 'Compacting context'
-                    : null
-              : null
-          }
+          liveLabel={state.transcript.running ? liveActivity : null}
           follow
           bottomInset={dockHeight}
           pendingComments={pendingComments}
@@ -891,7 +891,7 @@ export function DeskView({
               {preparingAttachments ? 'Preparing attachments…' : attachmentNotice || state.lastError}
             </div>
           ) : null}
-          <StateLine state={state.instrument} nowMs={nowMs} />
+          {liveActivity ? null : <StateLine state={state.instrument} nowMs={nowMs} />}
           <Composer
             value={draft}
             onChange={setDraft}
