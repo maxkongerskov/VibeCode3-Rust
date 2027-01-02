@@ -794,7 +794,7 @@ export function DeskView({
             title="Settings — theme, transcript detail, models"
             onClick={() => onOpenSettings?.()}
           >
-            <Icon name="settings" size={15} />
+            <Icon name="gear" size={15} />
           </button>
           <button
             type="button"
