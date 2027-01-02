@@ -151,7 +151,11 @@ describe('chat render model', () => {
     expect(quiet.turns[0]!.items[0]).toMatchObject({ kind: 'block' })
     const standard = buildChatView(state, { verbose: 'standard', focus: false })
     expect(standard.turns[0]!.fileChanges).toHaveLength(1)
-    expect(summarizeToolRun(standard.turns[0]!.items[0]!.kind === 'tool-run' ? [standard.turns[0]!.items[0]!.tools[0]!] : [])).toMatchObject({
+    expect(summarizeToolRun(
+      standard.turns[0]!.items[0]!.kind === 'tool-run' || standard.turns[0]!.items[0]!.kind === 'work'
+        ? [standard.turns[0]!.items[0]!.tools[0]!]
+        : []
+    )).toMatchObject({
       text: 'Created notes.txt',
       additions: 2,
       deletions: 0

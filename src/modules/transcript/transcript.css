@@ -2351,7 +2351,7 @@
 }
 
 .vc-work-card__failed {
-  color: var(--vc-err, #d0453b);
+  color: var(--vc-err);
   font-size: 11.5px;
 }
 
