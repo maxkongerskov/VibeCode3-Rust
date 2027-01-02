@@ -199,6 +199,7 @@ function DeskHost({
       onSandboxChange={onSandboxChange}
       onCapabilitiesReady={onCapabilitiesReady}
       onOpenPermissions={onOpenPermissions}
+      onOpenSettings={onOpenSettings}
       onBlocked={onBlocked}
       onBrowseVisit={(event) =>
         controller.recordBrowseVisit({
