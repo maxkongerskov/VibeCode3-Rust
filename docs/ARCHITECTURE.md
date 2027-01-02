@@ -616,3 +616,51 @@ cross-platform (non-macOS) plan — WKWebView/sandbox-exec/textutil are macOS-on
 
 **Qualification:** LM Studio / Unsloth live runs (connection-refused receipts on file);
 cross-model matrix; long-context compaction soak; the flaky ACP startup poll.
+
+### Adoption queue (from the OpenCode architecture comparison, 2027-01-02, user-approved direction)
+
+Ordered by value/cost. **Wiring rule for every entry:** an item is not "done" when the
+mechanism exists — it is done when its integration test exists and failed before the
+change (the standing regression standard), and when the seams below are the ones it
+actually touches. No parallel/side path alongside an existing seam.
+
+1. **Drift gate — partially built, finish it.** `npm run protocol:check`
+   (`scripts/codegen-protocol.mjs --check`) already covers wire-type drift for
+   `src/modules/protocol/generated.ts` + `crates/vibe-protocol/src/generated.rs`.
+   Remaining: (a) verify it actually runs in CI, not just locally; (b) extend the
+   same `--check` pattern to the other generated/duplicated surfaces (task-tool
+   description vs catalog, capability table rows vs code). *Seams:*
+   `scripts/codegen-protocol.mjs`, CI workflow, §8. *Cost:* hours.
+2. **Skills system** (OpenCode: `SKILL.md` folders, description-based advertisement,
+   on-demand loading). *Seams:* discovery (project + home skill dirs, first-seen
+   wins — mirror the deferred markdown-agents discovery rules); a `skill` tool
+   registered through the existing `ToolAvailability` Core/Deferred assembly in
+   `tools.rs` so small models aren't drowned; loaded instructions enter the turn as
+   context, **never** as permission grants (§5 invariants hold — a skill is prose,
+   not authorization). *Gate:* advertisement-relevance + fail-closed tests.
+   *Cost:* a Wave-14-scale feature.
+3. **Headless drive** (OpenCode `opencode-drive` equivalent). Honest scope: drive
+   the **engine + protocol event stream** headless with synthetic turns and capture
+   the transcript/events — not wry pixel capture, which the qualification items
+   don't need. *Seams:* vibe-harness engine entry point already event-sourced via
+   `vibe_protocol::EventMessage`; ACP flake and compaction soak become harness tests
+   driven the same way. *Unblocks:* two Qualification ledger items.
+   *Cost:* medium.
+4. **`changes_since` revision log** for store→UI sync. *Seams:* vibe-workspace store
+   mutation API records touched keys under one flush; Tauri command layer emits
+   diffs instead of full refreshes; renderer views keep a revision and re-sync
+   everything once their revision falls out of the bounded log. *This* is the
+   principled replacement for the `putSessionSync` fallback (§12 entry 18 defers
+   the sync path; this supersedes it if built). *Gate:* staleness regression test —
+   mutate through one handle, assert a second view receives exactly the touched
+   keys. *Cost:* medium.
+5. **Markdown agents + permission frontmatter** — deferred (§12 entry 18) but the
+   spec should absorb OpenCode's per-agent `permissions:` allow/deny list when
+   un-deferred, mapped onto our fail-closed rules: our `resolveCustom` semantics win
+   on any conflict (deny adds nothing we don't already fail closed to; allows never
+   resurrect write/shell from an empty declaration). *Seams:* `subagents.rs`
+   dispatch, future `agents.rs`, §5.
+6. **Deviations ledger** — `docs/deviations/*.md`, one file per deliberate
+   difference from Swift, each citing Swift + Rust lines, with a canary test that
+   fails when a citation goes stale. §12 stays the narrative record; the ledger
+   makes the set enumerable and enforced. *Cost:* ~1 hour for the initial dozen.
