@@ -660,7 +660,10 @@ actually touches. No parallel/side path alongside an existing seam.
    on any conflict (deny adds nothing we don't already fail closed to; allows never
    resurrect write/shell from an empty declaration). *Seams:* `subagents.rs`
    dispatch, future `agents.rs`, §5.
-6. **Deviations ledger** — `docs/deviations/*.md`, one file per deliberate
-   difference from Swift, each citing Swift + Rust lines, with a canary test that
-   fails when a citation goes stale. §12 stays the narrative record; the ledger
-   makes the set enumerable and enforced. *Cost:* ~1 hour for the initial dozen.
+6. **Deviations ledger — done** (2027-01-02). `docs/deviations/*.md`, one file
+   per deliberate difference from the Swift/TS sources (15 entries), each
+   citing Swift + Rust/TS lines, enforced by the `check:deviations` canary in
+   `npm run check` and CI (fails when a citation goes stale). §12 stays the
+   narrative record. Building it resolved the consolidator-gate UNKNOWN:
+   Swift excludes raw mode (`!rawMode`) from the LLM consolidator and we do
+   not — filed as `llm-consolidator-raw-mode-gate.md`, decision pending.

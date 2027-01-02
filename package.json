@@ -24,7 +24,8 @@
     "verify": "node scripts/verify-bundle.mjs",
     "publish:update": "node scripts/publish-update.mjs",
     "test:js": "vitest run",
-    "check": "npm run protocol:check && npm run typecheck && npm run rust:test && npm run test:js"
+    "check": "npm run protocol:check && npm run check:deviations && npm run typecheck && npm run rust:test && npm run test:js",
+    "check:deviations": "node scripts/check-deviations.mjs"
   },
   "dependencies": {
     "@fontsource-variable/geist-mono": "6.0.1",

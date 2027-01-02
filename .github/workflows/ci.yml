@@ -42,6 +42,9 @@ jobs:
       - name: Protocol drift check
         run: npm run protocol:check
 
+      - name: Deviations ledger canary
+        run: npm run check:deviations
+
       - name: Typecheck
         run: npm run typecheck
 
