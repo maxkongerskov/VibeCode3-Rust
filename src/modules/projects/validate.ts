@@ -331,6 +331,14 @@ export function sanitizeSettings(raw: unknown): AppSettings | null {
   if (raw.sandbox !== undefined && typeof raw.sandbox !== 'boolean') return null
   if (raw.allowCloudProviders !== undefined && typeof raw.allowCloudProviders !== 'boolean') return null
   if (raw.experience !== undefined && raw.experience !== 'assistant' && raw.experience !== 'developer') return null
+  if (
+    raw.transcriptDetail !== undefined &&
+    raw.transcriptDetail !== 'quiet' &&
+    raw.transcriptDetail !== 'standard' &&
+    raw.transcriptDetail !== 'verbose'
+  ) {
+    return null
+  }
   const settings: AppSettings = {
     backend,
     theme: raw.theme as AppSettings['theme'],
@@ -346,6 +354,9 @@ export function sanitizeSettings(raw: unknown): AppSettings | null {
     settings.modelPricing = modelPricing
   }
   if (raw.experience === 'developer') settings.experience = 'developer'
+  if (raw.transcriptDetail !== undefined) {
+    settings.transcriptDetail = raw.transcriptDetail as AppSettings['transcriptDetail']
+  }
   return settings
 }
 

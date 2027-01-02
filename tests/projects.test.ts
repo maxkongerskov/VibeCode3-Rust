@@ -155,6 +155,13 @@ describe('projects validation', () => {
     expect(
       sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'dark', modelPricing: { 'glm-4.7': { input: 0, output: 2 } } })
     ).toMatchObject({ modelPricing: { 'glm-4.7': { input: 0, output: 2 } } })
+    // Transcript detail lives in Settings, not the composer.
+    expect(
+      sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'dark', transcriptDetail: 'quiet' })
+    ).toMatchObject({ transcriptDetail: 'quiet' })
+    expect(
+      sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'dark', transcriptDetail: 'loud' })
+    ).toBeNull()
     expect(sanitizeSettings({ backend: { kind: 'cloud' }, theme: 'dark' })).toBeNull()
     expect(sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'sepia' })).toBeNull()
     expect(sanitizeExportPath(undefined)).toBeUndefined()

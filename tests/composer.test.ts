@@ -94,8 +94,8 @@ describe('Composer chips', () => {
   it('shows the chip values for the current modes', () => {
     const modes: ModesState = { think: 'high', verbose: 'quiet', focus: true, permission: 'plan' }
     const markup = html({ modes })
-    expect(markup).toContain('aria-label="Verbose"')
-    expect(markup).toContain('>Quiet<')
+    // Verbosity is a Settings choice now — no Verbose chip on the composer.
+    expect(markup).not.toContain('aria-label="Verbose"')
     expect(markup).toContain('>Plan only<')
     expect(markup).toContain('aria-pressed="true"') // Focus chip is on
     expect(markup).toContain('>High<')

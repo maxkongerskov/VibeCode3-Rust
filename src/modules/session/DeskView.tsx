@@ -79,6 +79,8 @@ export interface DeskViewProps {
   modelContext?: Record<string, number>
   /** User-stated $/Mtok per model id; the HUD cost segment shows only when priced. */
   modelPricing?: Record<string, { input: number; output: number }>
+  /** Transcript detail from Settings — overrides per-chat modes. */
+  transcriptDetail?: 'quiet' | 'standard' | 'verbose'
   /** User compatibility overrides per model id. */
   modelCompatibility?: Record<string, ProviderCompatibility>
   /** Switch this chat to a model discovered on another local provider (shell wires reconnect). */
@@ -139,6 +141,7 @@ export function DeskView({
   engine,
   modelContext,
   modelPricing,
+  transcriptDetail,
   modelCompatibility,
   onSwitchProviderModel,
   sandbox = true,
@@ -592,7 +595,7 @@ export function DeskView({
       rules, engine, modelContext, modelCompatibility, sandbox
     })
   }
-  const view = viewOptions(state.modes)
+  const view = { ...viewOptions(state.modes), ...(transcriptDetail ? { verbose: transcriptDetail } : {}) }
   const { lastPromptTokens, contextLength, lastCompactedAtMs, promptTokens, cachedPromptTokens, promptSamples } =
     state.instrument
   const context = useMemo(

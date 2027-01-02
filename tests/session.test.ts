@@ -1061,10 +1061,26 @@ describe('DeskView (SSR)', () => {
     expect(markup).toContain('data-status="idle"')
     expect(markup).toContain('No session is open.')
     expect(markup).toContain('data-testid="composer"')
-    expect(markup).toContain('aria-label="Verbose"')
+    // Verbosity moved to Settings — the composer no longer adjusts the render.
+    expect(markup).not.toContain('aria-label="Verbose"')
+    // Default transcript detail is Standard (prose + cards).
+    expect(markup).toContain('data-verbosity="standard"')
     expect(markup).toContain('aria-label="Permission"')
     expect(markup).toContain('aria-label="Focus"')
     expect(markup).toContain('data-testid="desk-hint"')
+  })
+
+  it('takes transcript detail from settings, not per-chat modes', () => {
+    const markup = renderToStaticMarkup(
+      createElement(DeskView, {
+        projectRoot: PROJECT,
+        backend: CUSTOM,
+        bridge: null,
+        storage: null,
+        transcriptDetail: 'quiet'
+      })
+    )
+    expect(markup).toContain('data-verbosity="quiet"')
   })
 
   it('keeps the desk bar to title + HUD only: no Changes/History/Problems/Activity cluster', () => {

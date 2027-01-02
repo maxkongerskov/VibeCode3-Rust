@@ -76,6 +76,7 @@ interface DeskHostProps {
   engine: EngineSettings
   modelContext: Record<string, number>
   modelPricing?: WorkspaceSettings['modelPricing']
+  transcriptDetail?: WorkspaceSettings['transcriptDetail']
   modelCompatibility: WorkspaceSettings['modelCompatibility']
   sandbox: boolean
   onSandboxChange(enabled: boolean): void
@@ -111,6 +112,7 @@ function DeskHost({
   engine,
   modelContext,
   modelPricing,
+  transcriptDetail,
   modelCompatibility,
   sandbox,
   onSandboxChange,
@@ -187,6 +189,7 @@ function DeskHost({
       engine={engine}
       modelContext={modelContext}
       modelPricing={modelPricing}
+      transcriptDetail={transcriptDetail}
       modelCompatibility={modelCompatibility}
       onSwitchProviderModel={onSwitchProviderModel}
       sandbox={sandbox}
@@ -1322,6 +1325,7 @@ export function WorkspaceShell() {
             engine={engineSettingsFrom(engineSettings)}
             modelContext={ws.settings.modelContext}
             modelPricing={ws.settings.modelPricing}
+            transcriptDetail={ws.settings.transcriptDetail}
             modelCompatibility={ws.settings.modelCompatibility}
             sandbox={ws.settings.sandbox !== false}
             onSandboxChange={(enabled) => void controller.setSandbox(enabled)}
@@ -1433,6 +1437,7 @@ export function WorkspaceShell() {
         onBackendURL={changeBackendURL}
         onTheme={(theme: ThemeChoice) => void controller.setTheme(theme)}
         onFontScale={(scale) => void controller.setFontScale(scale)}
+        onTranscriptDetail={(detail) => void controller.setTranscriptDetail(detail)}
         onSandbox={(enabled) => void controller.setSandbox(enabled)}
         onAllowCloudProviders={changeCloudProviders}
         onExperience={(experience) => void controller.setExperience(experience)}

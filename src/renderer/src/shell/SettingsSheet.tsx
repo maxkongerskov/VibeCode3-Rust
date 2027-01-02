@@ -79,6 +79,8 @@ export interface SettingsSheetProps {
   onBackendURL(url: string): void
   onTheme(theme: ThemeChoice): void
   onFontScale(scale: WorkspaceFontScale): void
+  /** Transcript detail (quiet/standard/verbose) — a Settings choice for every chat. */
+  onTranscriptDetail(detail: 'quiet' | 'standard' | 'verbose'): void
   onSandbox(enabled: boolean): void
   onAllowCloudProviders(enabled: boolean): void
   onExperience?(experience: 'assistant' | 'developer'): void
@@ -98,6 +100,13 @@ const THEMES: { id: ThemeChoice; label: string; hint: string }[] = [
   { id: 'system', label: 'System', hint: 'Follow macOS' },
   { id: 'light', label: 'Light', hint: 'Paper' },
   { id: 'dark', label: 'Dark', hint: 'Lamplight' }
+]
+
+/** Transcript detail choices — the former Verbose chip, now a Settings decision. */
+const TRANSCRIPT_DETAILS: { id: 'quiet' | 'standard' | 'verbose'; label: string; hint: string }[] = [
+  { id: 'standard', label: 'Standard', hint: 'Prose and work cards — the clean read' },
+  { id: 'verbose', label: 'Verbose', hint: 'Full technical trail: JSON, outputs, timings' },
+  { id: 'quiet', label: 'Quiet', hint: 'One-line receipts only' }
 ]
 
 const FONT_SCALES: { id: WorkspaceFontScale; label: string; hint: string }[] = [
@@ -192,6 +201,7 @@ export function SettingsSheet({
   onBackendURL,
   onTheme,
   onFontScale,
+  onTranscriptDetail,
   onSandbox,
   onAllowCloudProviders,
   onExperience,
@@ -907,6 +917,26 @@ export function SettingsSheet({
             <p className="vc-settings__note">
               Both apply as soon as you choose them, to every chat on this Mac.
             </p>
+            <h3 className="vc-settings__heading">Transcript detail</h3>
+            <div
+              className="vc-settings__themes"
+              role="group"
+              aria-label="Transcript detail"
+            >
+              {TRANSCRIPT_DETAILS.map((detail) => (
+                <button
+                  key={detail.id}
+                  type="button"
+                  className={`vc-settings__theme${(settings.transcriptDetail ?? 'standard') === detail.id ? ' is-active' : ''}`}
+                  aria-pressed={(settings.transcriptDetail ?? 'standard') === detail.id}
+                  data-testid={`transcript-detail-${detail.id}`}
+                  onClick={() => onTranscriptDetail(detail.id)}
+                >
+                  <span className="vc-settings__theme-label">{detail.label}</span>
+                  <span className="vc-settings__theme-hint">{detail.hint}</span>
+                </button>
+              ))}
+            </div>
           </>
         )
       case 'shortcuts':

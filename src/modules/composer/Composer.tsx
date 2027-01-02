@@ -24,13 +24,10 @@ import { applyMention, matchingFiles, mentionQuery } from './mentions'
 import {
   THINK_CHIP_VALUES,
   THINK_LABELS,
-  VERBOSE_OPTIONS,
   effortForModel,
   setThink,
-  setVerbose,
   thinkOptionValues,
   toggleFocus,
-  verboseLabel,
   type ModesState,
   type ThinkingCapability
 } from '@modules/modes'
@@ -413,13 +410,6 @@ export function Composer({
     selected: level === effectiveThink,
     onSelect: () => onModesChange(setThink(modes, level))
   }))
-  const verboseItems: ChipItem[] = VERBOSE_OPTIONS.map((option) => ({
-    id: option.value,
-    label: option.label,
-    description: option.description,
-    selected: option.value === modes.verbose,
-    onSelect: () => onModesChange(setVerbose(modes, option.value))
-  }))
   const attachAffordance: IconName = 'paperclip'
 
   const onPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>): void => {
@@ -650,14 +640,6 @@ export function Composer({
                       tone={effectiveThink === 'off' ? 'default' : 'accent'}
                     />
                   ) : null}
-                  <Chip
-                    label="Verbose"
-                    value={verboseLabel(modes.verbose)}
-                    items={verboseItems}
-                    menuTitle="What the transcript shows"
-                    ariaLabel="Verbose"
-                    up
-                  />
                   <Chip
                     icon="focus"
                     label="Focus"

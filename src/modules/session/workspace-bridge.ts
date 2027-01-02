@@ -79,6 +79,8 @@ export interface WorkspaceSettings {
   modelContext: Record<string, number>
   /** $/Mtok the user vouches for, per model id — cost shows only when priced. */
   modelPricing?: Record<string, { input: number; output: number }>
+  /** Transcript detail (quiet/standard/verbose), set in Settings — never the composer. */
+  transcriptDetail?: 'quiet' | 'standard' | 'verbose'
   /** Compatibility overrides per model id; absent means auto defaults. */
   modelCompatibility?: Record<string, ProviderCompatibility>
   /** Seatbelt sandbox for the engine sidecar (default on). */

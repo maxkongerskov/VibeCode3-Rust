@@ -572,6 +572,12 @@ export class WorkspaceController {
     await this.putSettings(next)
   }
 
+  /** Transcript detail (quiet/standard/verbose) — a Settings choice, applied to every chat. */
+  async setTranscriptDetail(detail: 'quiet' | 'standard' | 'verbose'): Promise<void> {
+    if (this.state.settings.transcriptDetail === detail) return
+    await this.putSettings({ ...this.state.settings, transcriptDetail: detail })
+  }
+
   /** Compatibility override for one model id; null/empty removes it (auto defaults return). */
   async setModelCompatibility(
     modelId: string,

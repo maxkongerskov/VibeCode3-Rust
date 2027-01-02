@@ -100,6 +100,8 @@ export interface AppSettings {
   modelContext: Record<string, number>
   /** $/Mtok the user vouches for, per model id — the HUD shows cost only when priced. */
   modelPricing?: Record<string, { input: number; output: number }>
+  /** How much of the work trail the transcript shows: standard (prose + cards), verbose, quiet. */
+  transcriptDetail?: 'quiet' | 'standard' | 'verbose'
   /** User compatibility overrides per model id; absent means auto-detected defaults. */
   modelCompatibility?: Record<string, ProviderCompatibility>
   /** Seatbelt sandbox for the engine sidecar (default on). */
