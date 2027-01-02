@@ -19,6 +19,12 @@ export interface UpdateManifest {
 export function platformKeys(arch: string): string[]
 export function sha256File(path: string): string
 export function classifySigningOutput(codesignOutput: string): 'developer-id' | 'ad-hoc' | 'unknown'
+export function parseGitHubRemote(url: string): { owner: string; repo: string }
+export function githubReleaseUrls(options: { owner: string; repo: string; version: string }): {
+  baseUrl: string
+  endpoint: string
+}
+export function releaseAssets(options: { dist: string; tarName: string; dmgName: string; manifestName?: string }): string[]
 export function buildUpdateManifest(options: {
   version: string
   arch: string

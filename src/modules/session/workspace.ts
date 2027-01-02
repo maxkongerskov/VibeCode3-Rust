@@ -721,6 +721,15 @@ export class WorkspaceController {
     return { ok: true, session, ...(notice ? { notice } : {}) }
   }
 
+  /** A new chat bound to no project: its own ready-to-use folder under the
+   * store's scratch root, ignoring the active project and its isolation
+   * setting — scratch chats never mint worktrees. Added beyond VibeCode2
+   * parity (§12 entry 20): the store always supported unbound chats, but no
+   * product affordance created one while a project was active. */
+  async createScratchSession(): Promise<NewSessionResult> {
+    return this.createSession({ projectId: UNBOUND_PROJECT_ID })
+  }
+
   private replaceSession(next: WorkspaceSession): void {
     this.set({ sessions: sortSessions(this.state.sessions.map((session) => (session.id === next.id ? next : session))) })
   }

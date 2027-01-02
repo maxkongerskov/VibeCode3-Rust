@@ -31,6 +31,7 @@ export interface SidebarProps {
   onQuery(query: string): void
   binding: boolean
   onNewChat(): void
+  onNewScratchChat(): void
   onSelectSession(id: string, turnId?: string): void
   onBindProject(): void
   onRemoveProject(id: string): void
@@ -759,7 +760,7 @@ function ModelsList({
 }
 
 export function Sidebar(props: SidebarProps) {
-  const { state, section, onSection, query, onQuery, onOpenSettings, onNewChat, binding, onBindProject, searchResults, folded = false, onToggleFold } = props
+  const { state, section, onSection, query, onQuery, onOpenSettings, onNewChat, onNewScratchChat, binding, onBindProject, searchResults, folded = false, onToggleFold } = props
   return (
     <aside className="vc-sidebar" data-testid="sidebar" aria-label="Workspace" data-folded={folded ? 'true' : 'false'} data-drag-region>
       <div className="vc-sidebar__top">
@@ -775,16 +776,28 @@ export function Sidebar(props: SidebarProps) {
         </button>
       </div>
 
-      <button
-        type="button"
-        className="vc-sidebar__new"
-        data-testid="new-chat"
-        title="Start a new chat"
-        onClick={onNewChat}
-      >
-        <Icon name="plus" size={16} />
-        <span>New chat</span>
-      </button>
+      <div className="vc-sidebar__newrow">
+        <button
+          type="button"
+          className="vc-sidebar__new"
+          data-testid="new-chat"
+          title="Start a new chat"
+          onClick={onNewChat}
+        >
+          <Icon name="plus" size={16} />
+          <span>New chat</span>
+        </button>
+        <button
+          type="button"
+          className="vc-sidebar__scratch"
+          data-testid="new-scratch-chat"
+          title="New scratch chat — no project, gets its own folder"
+          aria-label="New scratch chat (no project)"
+          onClick={onNewScratchChat}
+        >
+          <Icon name="folder" size={16} />
+        </button>
+      </div>
 
       <div className="vc-sidebar__search">
         <Icon name="search" size={15} />

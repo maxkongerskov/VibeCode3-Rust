@@ -11,6 +11,7 @@ import type { BlockedEntry } from '@modules/permissions'
 import {
   DeskController,
   DeskView,
+  UNBOUND_PROJECT_ID,
   WorkspaceController,
   acpStopReasonForOutcome,
   approvalDecisionFromRemote,
@@ -21,6 +22,7 @@ import {
   loadAutomations,
   saveAutomations,
   type Automation,
+  type NewSessionInput,
   type ThemeChoice,
   type WorkspaceSettings,
   type WorkspaceEngineSettings,
@@ -888,9 +890,9 @@ export function WorkspaceShell() {
     }
   }, [binding, controller, notify])
 
-  const startChat = useCallback(async (): Promise<void> => {
+  const startChat = useCallback(async (input: NewSessionInput = {}): Promise<void> => {
     await controller.flush()
-    const result = await controller.createSession()
+    const result = await controller.createSession(input)
     if (!result.ok) {
       notify(result.error ?? 'Could not start a chat.', 'err')
       return
@@ -898,6 +900,12 @@ export function WorkspaceShell() {
     if (result.notice) notify(result.notice, 'warn')
     setSection('chats')
   }, [controller, notify])
+
+  // The scratch door: an unbound chat with its own ready-to-use folder under the
+  // store, ignoring the active project and its isolation setting (§12 entry 20).
+  const startScratchChat = useCallback((): void => {
+    void startChat({ projectId: UNBOUND_PROJECT_ID })
+  }, [startChat])
 
   const pickSession = useCallback(
     (id: string, turnId?: string): void => {
@@ -1180,6 +1188,13 @@ export function WorkspaceShell() {
       icon: 'plus',
       run: () => void startChat()
     },
+    {
+      id: 'new-scratch',
+      label: 'New scratch chat',
+      hint: 'no project — its own folder, ready to use',
+      icon: 'folder',
+      run: startScratchChat
+    },
     { id: 'bind', label: 'Bind project folder…', hint: 'folder picker', icon: 'folder-open', run: () => void bindProject() },
     ...(activeSession
       ? [
@@ -1254,6 +1269,7 @@ export function WorkspaceShell() {
         onToggleFold={() => setSidebarFolded((value) => !value)}
         binding={binding}
         onNewChat={() => void startChat()}
+        onNewScratchChat={startScratchChat}
         onSelectSession={pickSession}
         onBindProject={() => void bindProject()}
         onRemoveProject={(id) => void removeProject(id)}

@@ -611,6 +611,16 @@ Chronological, one entry per major decision, with the commit that landed it:
     occur here. Recorded in `docs/deviations/chat-mode-unported.md`; if chat
     mode is ever wanted, the flag and the gate term land together.
 
+20. **Explicit scratch chats** (2027-01-02, user-requested while testing).
+    The store always supported unbound chats — own folder under scratch, no
+    project binding — but neither VibeCode2 nor this port exposed a way to
+    create one while a project was active: "New chat" follows the active
+    project (auto-isolating in worktrees for git projects, entries 3/11),
+    which read as a bug when the user wanted a fresh no-folder chat. Added a
+    first-class `createScratchSession()` store method (never mints worktrees,
+    ignores the active project) with a sidebar button and ⌘K palette entry.
+    Addition beyond VibeCode2 parity, not a deviation of ported behavior.
+
 ## 13. Remaining work (was: parity roadmap)
 
 **Engine:** LSP backend for `find_symbol` (today: text-index only);

@@ -357,6 +357,28 @@ describe('WorkspaceController', () => {
     expect(controller.getSnapshot().projects).toHaveLength(1)
   })
 
+  it('createScratchSession ignores the active project and isolation, handing the chat its own scratch folder', async () => {
+    const bridge = new FakeWorkspace()
+    const controller = makeController(bridge)
+    await controller.load()
+    const project = (await controller.addProject(GIT_ROOT)).project!
+    // Git projects isolate by default, so a plain new chat would mint a
+    // worktree. The scratch door must bypass the active project entirely.
+    await controller.setProjectIsolation(project.id, true)
+    const scratch = await controller.createScratchSession()
+    expect(scratch.ok).toBe(true)
+    const session = scratch.session!
+    const id = session.id
+    expect(session).toMatchObject({
+      projectId: 'unbound',
+      projectRoot: `/tmp/vc2-store/scratch/${id}`,
+      workdir: `/tmp/vc2-store/scratch/${id}`,
+      worktree: null
+    })
+    expect(bridge.calls).not.toContain(`createWorktree ${project.id} ${id}`)
+    expect(controller.getSnapshot().activeProjectId).toBe('unbound')
+  })
+
   it('creates a chat on the active project with a worktree when isolation is on', async () => {
     const bridge = new FakeWorkspace()
     const controller = makeController(bridge)

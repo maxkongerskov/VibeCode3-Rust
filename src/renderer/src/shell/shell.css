@@ -71,6 +71,39 @@
   transition: background-color var(--vc-t-fast) var(--vc-ease);
 }
 
+.vc-sidebar__newrow {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  margin: 2px 12px 6px;
+}
+
+.vc-sidebar__newrow .vc-sidebar__new {
+  flex: 1;
+  margin: 0;
+}
+
+.vc-sidebar__scratch {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--vc-surface);
+  color: var(--vc-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--vc-t-fast) var(--vc-ease),
+    color var(--vc-t-fast) var(--vc-ease);
+}
+
+.vc-sidebar__scratch:hover {
+  background: var(--vc-surface-hover);
+  color: var(--vc-ink);
+}
+
 .vc-sidebar__new:hover:not(:disabled) {
   background: var(--vc-surface-hover);
 }
