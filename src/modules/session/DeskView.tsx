@@ -176,10 +176,6 @@ export function DeskView({
   const [preparingAttachments, setPreparingAttachments] = useState(false)
   const loadingAttachments = useRef(false)
   const [jobs, setJobs] = useState<BackgroundJobView[]>([])
-  const [activityOpen, setActivityOpen] = useState(false)
-  const activityRef = useRef<HTMLDivElement>(null)
-  const activityButtonRef = useRef<HTMLButtonElement>(null)
-  const [problemsOpen, setProblemsOpen] = useState(false)
   const dockRef = useRef<HTMLDivElement>(null)
   const [dockHeight, setDockHeight] = useState(0)
   const [composerMid, setComposerMid] = useState(27)
@@ -204,8 +200,6 @@ export function DeskView({
     return () => observer.disconnect()
   }, [])
   const [checkpointsOpen, setCheckpointsOpen] = useState(false)
-  const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null)
-  const [diagnosticsBusy, setDiagnosticsBusy] = useState(false)
   const rootRef = useRef<string | null>(null)
   const backendRef = useRef(`${backend.kind}\0${backend.baseURL ?? ''}`)
   const modelRef = useRef(modelId)
@@ -522,27 +516,6 @@ export function DeskView({
     }
   }, [ctrl, state.status])
 
-  useEffect(() => {
-    if (!activityOpen) return
-    const onPointer = (event: PointerEvent): void => {
-      if (!activityRef.current?.contains(event.target as Node) && !activityButtonRef.current?.contains(event.target as Node)) {
-        setActivityOpen(false)
-      }
-    }
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        setActivityOpen(false)
-        activityButtonRef.current?.focus()
-      }
-    }
-    document.addEventListener('pointerdown', onPointer)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('pointerdown', onPointer)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [activityOpen])
-
   const changeModes = (next: ModesState): void => {
     const prev = state.modes.permission
     if (next.permission !== prev) {
@@ -591,13 +564,6 @@ export function DeskView({
   const displayModel = model ? modelLabel(model) : undefined
   const isScratchFolder = /\/scratch(\/|$)/.test(projectRoot) || (mainCheckout != null && /\/scratch(\/|$)/.test(mainCheckout))
   const projectLabel = isScratchFolder ? 'No folder' : ((mainCheckout ?? projectRoot).split('/').filter(Boolean).pop() ?? 'Workspace')
-  const changedCount = useMemo(() => {
-    const paths = new Set<string>()
-    for (const block of state.transcript.blocks) {
-      if (block.kind === 'tool') for (const path of block.mutatedPaths ?? []) paths.add(path)
-    }
-    return paths.size
-  }, [state.transcript.blocks])
   const ready = state.status === 'ready'
   const lastBlock = state.transcript.blocks.at(-1)
   const interrupted = lastBlock?.kind === 'footer' && lastBlock.reason === 'interrupted'
@@ -649,18 +615,6 @@ export function DeskView({
   }
   const submit = (text: string): void => dispatch(text)
 
-  const refreshDiagnostics = (): void => {
-    const workspace = windowWorkspace()
-    const root = mainCheckout ?? projectRoot
-    if (!workspace?.runDiagnostics) return
-    setDiagnosticsBusy(true)
-    void workspace
-      .runDiagnostics(root)
-      .then((report) => setDiagnostics(report))
-      .catch(() => setDiagnostics({ ok: false, command: null, diagnostics: [], error: 'Diagnostics failed.', durationMs: 0 }))
-      .finally(() => setDiagnosticsBusy(false))
-  }
-
   const runCommand = (name: string, args: string): void => {
     if (name === 'compact') {
       void ctrl.compactContext(args)
@@ -672,6 +626,10 @@ export function DeskView({
     }
     if (name === 'undo' || name === 'rewind') {
       void ctrl.restoreCheckpoint(undefined, true)
+      return
+    }
+    if (name === 'checkpoints') {
+      setCheckpointsOpen(true)
       return
     }
     {
@@ -785,48 +743,6 @@ export function DeskView({
           </Badge>
         ) : null}
         <span className="vc-desk__spacer" />
-        <button
-          type="button"
-          className="vc-desk__changes"
-          data-testid="desk-changes"
-          title="Review changes"
-          onClick={() => {
-            if (worktree) worktree.onReview()
-            else setActivityOpen(true)
-          }}
-        >
-          <Icon name="file" size={13} />
-          <span>Changes</span>
-          {changedCount > 0 ? <small>{changedCount}</small> : null}
-        </button>
-        <button
-          type="button"
-          className={`vc-desk__action-toggle${checkpointsOpen ? ' is-active' : ''}`}
-          data-testid="checkpoints-toggle"
-          aria-pressed={checkpointsOpen}
-          title="Restore earlier versions of files"
-          onClick={() => setCheckpointsOpen(true)}
-        >
-          <Icon name="clock" size={13} />
-          <span>{experience === 'developer' ? 'Checkpoints' : 'History'}</span>
-        </button>
-        {experience === 'developer' ? (
-          <button
-            type="button"
-            className={`vc-desk__action-toggle${problemsOpen ? ' is-active' : ''}`}
-            data-testid="problems-toggle"
-            aria-pressed={problemsOpen}
-            title="TypeScript problems"
-            onClick={() => {
-              const next = !problemsOpen
-              setProblemsOpen(next)
-              if (next) refreshDiagnostics()
-            }}
-          >
-            <Icon name="shield" size={13} />
-            <span>Problems{diagnostics ? ` ${diagnostics.diagnostics.length}` : ''}</span>
-          </button>
-        ) : null}
         {ready ? (
           <HudPill
             state={state.instrument}
@@ -834,100 +750,6 @@ export function DeskView({
             compact={state.modes.focus}
             pricing={modelPricing?.[state.activeModelId ?? ''] ?? null}
           />
-        ) : null}
-        <button
-          ref={activityButtonRef}
-          type="button"
-          className={`vc-desk__activity-toggle${activityOpen ? ' is-active' : ''}`}
-          data-testid="activity-toggle"
-          aria-label="Activity"
-          title="Activity"
-          aria-haspopup="dialog"
-          aria-expanded={activityOpen}
-          aria-controls="vc-activity-panel"
-          onClick={() => setActivityOpen((value) => !value)}
-        >
-          <Icon name="menu" size={16} />
-        </button>
-        {activityOpen ? (
-          <div
-            ref={activityRef}
-            id="vc-activity-panel"
-            className="vc-activity-panel"
-            data-testid="activity-panel"
-            role="dialog"
-            aria-label="Activity"
-          >
-            <div className="vc-activity-panel__head">
-              <span className="vc-activity-panel__title">Activity</span>
-              <button
-                type="button"
-                className="vc-activity-panel__close"
-                aria-label="Close activity"
-                onClick={() => setActivityOpen(false)}
-              >
-                <Icon name="close" size={13} />
-              </button>
-            </div>
-            <div className="vc-activity-panel__section">
-              <span className="vc-activity-panel__label">Current run</span>
-              <div className="vc-activity-panel__row">
-                <span className={`vc-activity-panel__phase vc-activity-panel__phase--${state.instrument.phase}`}>
-                  {state.instrument.phase}
-                </span>
-                {state.instrument.activeToolLabel ? (
-                  <span className="vc-activity-panel__detail">{state.instrument.activeToolLabel}</span>
-                ) : null}
-              </div>
-              <div className="vc-activity-panel__stats">
-                <span>Σ {(state.instrument.promptTokens + state.instrument.completionTokens).toLocaleString('en-US')}</span>
-                <span>ctx {context.percent === null ? '—' : `${context.percent}%`}</span>
-                {displayModel ? <span>{displayModel}</span> : null}
-              </div>
-            </div>
-            <div className="vc-activity-panel__section">
-              <span className="vc-activity-panel__label">Background jobs</span>
-              {jobs.length === 0 ? (
-                <span className="vc-activity-panel__empty">No background jobs.</span>
-              ) : (
-                <div className="vc-activity-panel__jobs">
-                  {jobs.map((job) => (
-                    <div className="vc-activity-panel__job" key={job.id} data-testid="activity-job">
-                      <span className="vc-activity-panel__detail">{job.command || job.kind}</span>
-                      <span className="vc-activity-panel__job-meta">{job.status}</span>
-                      {job.status === 'running' ? (
-                        <button
-                          type="button"
-                          className="vc-activity-panel__stop"
-                          onClick={() => {
-                            void ctrl.killJob(job.id).then((ok) => {
-                              if (ok) void ctrl.listJobs().then(setJobs)
-                            })
-                          }}
-                        >
-                          Stop
-                        </button>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-            <div className="vc-activity-panel__section">
-              <span className="vc-activity-panel__label">Recent tools</span>
-              {state.transcript.blocks.filter((block) => block.kind === 'tool').slice(-5).reverse().map((block) =>
-                block.kind === 'tool' ? (
-                  <div className="vc-activity-panel__job" key={block.id}>
-                    <span className="vc-activity-panel__detail">{block.label}</span>
-                    <span className="vc-activity-panel__job-meta">{block.state}</span>
-                  </div>
-                ) : null
-              )}
-              {state.transcript.blocks.every((block) => block.kind !== 'tool') ? (
-                <span className="vc-activity-panel__empty">No tool activity yet.</span>
-              ) : null}
-            </div>
-          </div>
         ) : null}
       </header>
       <div
@@ -988,38 +810,6 @@ export function DeskView({
           }}
         />
         <div className="vc-desk__dock" ref={dockRef}>
-          {problemsOpen && experience === 'developer' ? (
-            <div className="vc-problems" data-testid="problems-panel">
-              <div className="vc-problems__head">
-                <span className="vc-problems__title">Problems</span>
-                <span className="vc-problems__meta">
-                  {diagnostics?.command ?? 'tsc --noEmit'}
-                  {diagnostics ? ` · ${diagnostics.durationMs} ms` : ''}
-                </span>
-                <button type="button" className="vc-problems__refresh" disabled={diagnosticsBusy} onClick={refreshDiagnostics}>
-                  {diagnosticsBusy ? 'Checking…' : 'Refresh'}
-                </button>
-                <button type="button" className="vc-problems__close" aria-label="Close problems" onClick={() => setProblemsOpen(false)}>
-                  <Icon name="close" size={13} />
-                </button>
-              </div>
-              {diagnostics?.error ? <div className="vc-problems__error">{diagnostics.error}</div> : null}
-              {diagnostics && diagnostics.diagnostics.length === 0 && !diagnostics.error ? (
-                <div className="vc-problems__clean">No TypeScript errors.</div>
-              ) : null}
-              {diagnostics && diagnostics.diagnostics.length > 0 ? (
-                <ul className="vc-problems__list">
-                  {diagnostics.diagnostics.map((item, index) => (
-                    <li key={`${item.file}:${item.line}:${item.column ?? 0}:${index}`} className={`vc-problem vc-problem--${item.severity}`}>
-                      <span className="vc-problem__loc">{item.file}:{item.line}{item.column ? `:${item.column}` : ''}</span>
-                      <span className="vc-problem__msg">{item.message}</span>
-                      <span className="vc-problem__code">{item.source}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-            </div>
-          ) : null}
           {state.lastError || attachmentNotice || preparingAttachments ? (
             <div className="vc-desk__notice" data-testid="desk-notice" role="status">
               {preparingAttachments ? 'Preparing attachments…' : attachmentNotice || state.lastError}

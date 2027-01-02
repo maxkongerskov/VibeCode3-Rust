@@ -27,6 +27,7 @@ export const BUILTIN_COMMANDS: readonly SlashCommand[] = [
   },
   { name: 'undo', description: 'Restore files from the last turn checkpoint', source: 'builtin' },
   { name: 'rewind', description: 'Alias of /undo — restore the last turn checkpoint', source: 'builtin' },
+  { name: 'checkpoints', description: 'Browse and restore earlier file versions', source: 'builtin' },
   { name: 'plan', description: 'Switch to Plan only (read-only)', source: 'builtin' },
   { name: 'ask', description: 'Switch to Ask for approval', source: 'builtin' },
   { name: 'approve', description: 'Switch to Approve for me', source: 'builtin' },

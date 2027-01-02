@@ -1066,6 +1066,24 @@ describe('DeskView (SSR)', () => {
     expect(markup).toContain('aria-label="Focus"')
     expect(markup).toContain('data-testid="desk-hint"')
   })
+
+  it('keeps the desk bar to title + HUD only: no Changes/History/Problems/Activity cluster', () => {
+    const markup = renderToStaticMarkup(
+      createElement(DeskView, {
+        projectRoot: PROJECT,
+        backend: CUSTOM,
+        bridge: null,
+        storage: null
+      })
+    )
+    // OpenCode-style header — the context chip is the only right-hand element.
+    expect(markup).not.toContain('data-testid="desk-changes"')
+    expect(markup).not.toContain('data-testid="checkpoints-toggle"')
+    expect(markup).not.toContain('data-testid="problems-toggle"')
+    expect(markup).not.toContain('data-testid="activity-toggle"')
+    // Checkpoints stay reachable through /checkpoints instead.
+    expect(markup).toContain('data-testid="composer"')
+  })
 })
 
 describe('thinking capability enrichment', () => {
