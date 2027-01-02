@@ -316,7 +316,7 @@ async fn non_streaming_json_fallback_completes_the_turn_with_the_assembled_messa
     );
     assert!(events.iter().any(|event| matches!(
         event,
-        EventMessage::Usage { prompt_tokens: 111, completion_tokens: 22 }
+        EventMessage::Usage { prompt_tokens: 111, completion_tokens: 22, .. }
     )));
     let assistant = events
         .iter()
@@ -466,6 +466,7 @@ async fn model_reported_usage_is_emitted_as_a_usage_event() {
             EventMessage::Usage {
                 prompt_tokens,
                 completion_tokens,
+                ..
             } => Some((*prompt_tokens, *completion_tokens)),
             _ => None,
         })

@@ -609,10 +609,15 @@ export function DeskView({
     })
   }
   const view = viewOptions(state.modes)
-  const { lastPromptTokens, contextLength, lastCompactedAtMs } = state.instrument
+  const { lastPromptTokens, contextLength, lastCompactedAtMs, promptTokens, cachedPromptTokens, promptSamples } =
+    state.instrument
   const context = useMemo(
-    () => contextView({ lastPromptTokens, contextLength, lastCompactedAtMs }, state.engineHistory),
-    [lastPromptTokens, contextLength, lastCompactedAtMs, state.engineHistory]
+    () =>
+      contextView(
+        { lastPromptTokens, contextLength, lastCompactedAtMs, promptTokens, cachedPromptTokens, promptSamples },
+        state.engineHistory
+      ),
+    [lastPromptTokens, contextLength, lastCompactedAtMs, promptTokens, cachedPromptTokens, promptSamples, state.engineHistory]
   )
 
   const dispatch = (text: string): void => {

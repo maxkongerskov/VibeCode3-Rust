@@ -16,6 +16,7 @@ import {
   HudPill,
   hudTotals,
   isInstrumentActive,
+  PROMPT_SAMPLE_CAP,
   requestCancel,
   snapshotScenario,
   StateLine,
@@ -293,6 +294,27 @@ describe('fixture replay matches the recorded usage', () => {
     expect(state.turnPromptTokens).toBe(42)
     expect(state.turnCompletionTokens).toBe(7)
     expect(state.lastPromptTokens).toBe(42)
+  })
+
+  it('records every reported prompt size and the cached-token split', () => {
+    let state = createInstrument()
+    state = applyInstrumentEvent(state, { type: 'usage', promptTokens: 4200, completionTokens: 96 }, 10)
+    state = applyInstrumentEvent(state, { type: 'usage', promptTokens: 4600, completionTokens: 40 }, 20)
+    expect(state.promptSamples).toEqual([4200, 4600])
+    // No cached figure yet — never invented.
+    expect(state.cachedPromptTokens).toBe(0)
+    state = applyInstrumentEvent(
+      state,
+      { type: 'usage', promptTokens: 5000, completionTokens: 10, cachedPromptTokens: 4000 },
+      30
+    )
+    expect(state.promptSamples).toEqual([4200, 4600, 5000])
+    expect(state.cachedPromptTokens).toBe(4000)
+    // The samples window is capped so a long session cannot grow without bound.
+    for (let index = 0; index < 260; index += 1) {
+      state = applyInstrumentEvent(state, { type: 'usage', promptTokens: 6000 + index, completionTokens: 1 }, 40)
+    }
+    expect(state.promptSamples).toHaveLength(PROMPT_SAMPLE_CAP)
   })
 })
 

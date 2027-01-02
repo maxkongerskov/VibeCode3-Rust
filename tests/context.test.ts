@@ -26,7 +26,14 @@ const HISTORY = JSON.stringify([
   { role: 'tool', content: 't'.repeat(12) }
 ])
 
-const SOURCE: ContextSource = { lastPromptTokens: 100, contextLength: 1000, lastCompactedAtMs: null }
+const SOURCE: ContextSource = {
+  lastPromptTokens: 100,
+  contextLength: 1000,
+  lastCompactedAtMs: null,
+  promptTokens: 0,
+  cachedPromptTokens: 0,
+  promptSamples: []
+}
 
 describe('context breakdown math', () => {
   it('estimates tokens with ceil(chars ÷ 4)', () => {
@@ -112,6 +119,28 @@ describe('context breakdown math', () => {
     expect(view.usedTokens).toBe(100)
   })
 
+  it('reports the cache hit rate and per-request deltas only when measured', () => {
+    // Nothing cached, no samples: both stay null/empty — never invented.
+    const plain = contextView(SOURCE, HISTORY)
+    expect(plain.cacheHit).toBeNull()
+    expect(plain.addedOverTime).toEqual([])
+    // Σ13,800 prompt across requests with 12,000 served from cache → 87%.
+    const cached = contextView(
+      {
+        ...SOURCE,
+        promptTokens: 13_800,
+        cachedPromptTokens: 12_000,
+        promptSamples: [4200, 4600, 5000]
+      },
+      HISTORY
+    )
+    expect(cached.cacheHit).toBeCloseTo(12_000 / 13_800, 5)
+    expect(cached.addedOverTime).toEqual([4200, 400, 400])
+    // A single request's delta is the whole prompt.
+    const first = contextView({ ...SOURCE, promptSamples: [8000] }, HISTORY)
+    expect(first.addedOverTime).toEqual([8000])
+  })
+
   it('formats counts and compacted ages for the popover', () => {
     expect(formatContextCount(41)).toBe('41')
     expect(formatContextCount(1234)).toBe('1.2K')
@@ -169,6 +198,22 @@ describe('context surfaces (SSR)', () => {
     expect(popover).toContain('100 tokens in the latest prompt')
     expect(popover).not.toContain('Free space')
     expect(popover).toContain('Set a context window for this model in Settings')
+  })
+
+  it('shows cache hit and the added-over-time histogram only when the backend reports them', () => {
+    // Unpriced-by-default: no cache row, no histogram when nothing was measured.
+    const plain = renderToStaticMarkup(createElement(ContextPopover, { view: contextView(SOURCE, HISTORY) }))
+    expect(plain).not.toContain('context-cache')
+    expect(plain).not.toContain('Added over time')
+    const view = contextView(
+      { ...SOURCE, promptTokens: 13_800, cachedPromptTokens: 12_000, promptSamples: [4200, 4600, 5000] },
+      HISTORY
+    )
+    const html = renderToStaticMarkup(createElement(ContextPopover, { view }))
+    expect(html).toContain('Cache hit 87%')
+    expect(html).toContain('Added over time')
+    // One bar per request (the bars container shares the class prefix).
+    expect(html.match(/vc-context-added__bar(?!s)/g)).toHaveLength(3)
   })
 
   it('offers Compact now at the bottom of the popover once there is enough history', () => {

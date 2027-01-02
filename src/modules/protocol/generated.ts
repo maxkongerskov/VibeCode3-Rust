@@ -597,6 +597,7 @@ export interface UsageEvent {
   type: 'usage'
   promptTokens: number
   completionTokens: number
+  cachedPromptTokens?: number
 }
 
 export interface HunkRecordedEvent {
@@ -1369,8 +1370,10 @@ export const PROTOCOL_SCHEMA = {
     "usage": {
       "fields": {
         "promptTokens": "int",
-        "completionTokens": "int"
-      }
+        "completionTokens": "int",
+        "cachedPromptTokens?": "int"
+      },
+      "note": "cachedPromptTokens: server-reported cached prompt tokens when the backend exposes them (OpenAI prompt_tokens_details.cached_tokens, Anthropic cache_read_input_tokens). Absent when unknown — the renderer never invents a cache rate."
     },
     "hunk.recorded": {
       "note": "Dead surface: never emitted. Hunk bookkeeping is internal to the editblock cascade; the VibeCode2 sidecar never emitted it either (see the note in the harness's write_file).",

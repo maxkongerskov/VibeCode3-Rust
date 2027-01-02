@@ -16,6 +16,7 @@ export {
   elapsedMs,
   formatContextPercent,
   formatContextUsage,
+  PROMPT_SAMPLE_CAP,
   formatTimer,
   hudTotals,
   isInstrumentActive,

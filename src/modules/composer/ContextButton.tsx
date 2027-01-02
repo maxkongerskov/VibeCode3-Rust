@@ -159,6 +159,29 @@ export function ContextPopover({ view, id, nowMs, compacting = false, onCompact 
       {windowTokens === null && hasUsage ? (
         <div className="vc-context-note">Set a context window for this model in Settings → Models to see the percentage.</div>
       ) : null}
+      {view.cacheHit !== null ? (
+        <div className="vc-context-cache" data-testid="context-cache">
+          Cache hit {Math.round(view.cacheHit * 100)}%
+        </div>
+      ) : null}
+      {view.addedOverTime.length > 1 ? (
+        <div className="vc-context-added">
+          <span className="vc-context-added__title">Added over time</span>
+          <div className="vc-context-added__bars" data-testid="context-added">
+            {(() => {
+              const peak = Math.max(...view.addedOverTime, 1)
+              return view.addedOverTime.map((added, index) => (
+                <span
+                  key={index}
+                  className="vc-context-added__bar"
+                  style={{ height: `${Math.max(6, Math.round((added / peak) * 100))}%` }}
+                  title={`#${index + 1}: +${formatContextCount(added)}`}
+                />
+              ))
+            })()}
+          </div>
+        </div>
+      ) : null}
       {view.categories.length > 0 || view.freeTokens !== null ? (
         <div className="vc-context-rows">
           {view.categories.map((category) => (

@@ -41,6 +41,9 @@ pub enum StreamDelta {
     Usage {
         prompt_tokens: i64,
         completion_tokens: i64,
+        /// Server-reported cached prompt tokens; 0 when the backend does not
+        /// expose them (the wire event then carries no cachedPromptTokens).
+        cached_prompt_tokens: i64,
     },
 }
 
@@ -561,7 +564,12 @@ fn parse_tool_call_delta(
     }
 }
 
-fn apply_usage(value: &Value, prompt: &mut Option<i64>, completion: &mut Option<i64>) {
+fn apply_usage(
+    value: &Value,
+    prompt: &mut Option<i64>,
+    completion: &mut Option<i64>,
+    cached: &mut Option<i64>,
+) {
     let usage = value.get("usage").unwrap_or(value);
     if let Some(tokens) = usage
         .get("prompt_tokens")
@@ -576,6 +584,18 @@ fn apply_usage(value: &Value, prompt: &mut Option<i64>, completion: &mut Option<
         .and_then(Value::as_i64)
     {
         *completion = Some(tokens);
+    }
+    // Cached prompt tokens, where the wire shape exposes them: OpenAI chat
+    // completions (prompt_tokens_details), Responses API (input_tokens_details)
+    // and Anthropic (cache_read_input_tokens — cache_creation is a write, not
+    // a hit). Absent stays None; the renderer never invents a cache rate.
+    if let Some(tokens) = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+        .or_else(|| usage.get("cache_read_input_tokens"))
+        .and_then(Value::as_i64)
+    {
+        *cached = Some(tokens);
     }
 }
 
@@ -667,7 +687,8 @@ fn parse_non_streaming_response(body: &Value) -> Result<(TurnCompletion, Vec<Str
     }
     let mut prompt_tokens = None;
     let mut completion_tokens = None;
-    apply_usage(body, &mut prompt_tokens, &mut completion_tokens);
+    let mut cached_prompt_tokens = None;
+    apply_usage(body, &mut prompt_tokens, &mut completion_tokens, &mut cached_prompt_tokens);
     let mut deltas = Vec::new();
     if !reasoning.is_empty() {
         deltas.push(StreamDelta::Reasoning(reasoning.clone()));
@@ -679,6 +700,7 @@ fn parse_non_streaming_response(body: &Value) -> Result<(TurnCompletion, Vec<Str
         deltas.push(StreamDelta::Usage {
             prompt_tokens: prompt,
             completion_tokens: completion,
+            cached_prompt_tokens: cached_prompt_tokens.unwrap_or(0),
         });
     }
     let finish_reason = choice
@@ -710,6 +732,7 @@ fn process_sse_line(
     finish_reason: &mut Option<String>,
     prompt_tokens: &mut Option<i64>,
     completion_tokens: &mut Option<i64>,
+    cached_prompt_tokens: &mut Option<i64>,
     done: &mut bool,
     on_delta: &mut (dyn FnMut(StreamDelta) + Send),
 ) -> Result<(), BackendError> {
@@ -730,7 +753,7 @@ fn process_sse_line(
         // rather than failing a whole turn on a malformed keepalive.
         return Ok(());
     };
-    apply_usage(&value, prompt_tokens, completion_tokens);
+    apply_usage(&value, prompt_tokens, completion_tokens, cached_prompt_tokens);
     let Some(choice) = value
         .get("choices")
         .and_then(Value::as_array)
@@ -836,6 +859,7 @@ async fn openai_compatible_completion(
         let mut finish_reason = None;
         let mut prompt_tokens = None;
         let mut completion_tokens = None;
+        let mut cached_prompt_tokens = None;
         let mut done = false;
         for line in text.lines() {
             process_sse_line(
@@ -846,6 +870,7 @@ async fn openai_compatible_completion(
                 &mut finish_reason,
                 &mut prompt_tokens,
                 &mut completion_tokens,
+                &mut cached_prompt_tokens,
                 &mut done,
                 on_delta,
             )?;
@@ -875,6 +900,7 @@ async fn openai_compatible_completion(
     let mut finish_reason = None;
     let mut prompt_tokens = None;
     let mut completion_tokens = None;
+    let mut cached_prompt_tokens: Option<i64> = None;
     let mut done = false;
 
     while !done {
@@ -899,6 +925,7 @@ async fn openai_compatible_completion(
                 &mut finish_reason,
                 &mut prompt_tokens,
                 &mut completion_tokens,
+                &mut cached_prompt_tokens,
                 &mut done,
                 on_delta,
             )?;
@@ -917,6 +944,7 @@ async fn openai_compatible_completion(
             &mut finish_reason,
             &mut prompt_tokens,
             &mut completion_tokens,
+            &mut cached_prompt_tokens,
             &mut done,
             on_delta,
         )?;
@@ -925,6 +953,7 @@ async fn openai_compatible_completion(
         on_delta(StreamDelta::Usage {
             prompt_tokens: prompt,
             completion_tokens: completion,
+            cached_prompt_tokens: cached_prompt_tokens.unwrap_or(0),
         });
     }
     let completion = TurnCompletion {
@@ -1241,6 +1270,7 @@ async fn anthropic_completion(
     let mut reasoning = String::new();
     let mut prompt_tokens: Option<i64> = None;
     let mut completion_tokens: Option<i64> = None;
+    let mut cached_prompt_tokens: Option<i64> = None;
     let mut stop_reason = "stop".to_string();
     let mut tool_blocks: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     {
@@ -1253,6 +1283,9 @@ async fn anthropic_completion(
                         let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_i64).unwrap_or(0);
                         let cache_write = usage.get("cache_creation_input_tokens").and_then(Value::as_i64).unwrap_or(0);
                         prompt_tokens = Some(input + cache_read + cache_write);
+                        if cache_read > 0 {
+                            cached_prompt_tokens = Some(cache_read);
+                        }
                         if let Some(output) = usage.get("output_tokens").and_then(Value::as_i64) {
                             completion_tokens = Some(output);
                         }
@@ -1295,6 +1328,9 @@ async fn anthropic_completion(
                         let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_i64).unwrap_or(0);
                         let cache_write = usage.get("cache_creation_input_tokens").and_then(Value::as_i64).unwrap_or(0);
                         prompt_tokens = Some(input + cache_read + cache_write);
+                        if cache_read > 0 {
+                            cached_prompt_tokens = Some(cache_read);
+                        }
                     }
                     Ok(false)
                 }
@@ -1362,7 +1398,11 @@ async fn anthropic_completion(
         read_provider_events(response, cancel, &mut on_json).await?;
     }
     if let (Some(prompt), Some(completion)) = (prompt_tokens, completion_tokens) {
-        on_delta(StreamDelta::Usage { prompt_tokens: prompt, completion_tokens: completion });
+        on_delta(StreamDelta::Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cached_prompt_tokens: cached_prompt_tokens.unwrap_or(0),
+        });
     }
     let tool_calls: Vec<ToolCallInvocation> = tool_blocks
         .into_values()
@@ -1564,6 +1604,7 @@ async fn openai_responses_completion(
     let mut reasoning = String::new();
     let mut prompt_tokens: Option<i64> = None;
     let mut completion_tokens: Option<i64> = None;
+    let mut cached_prompt_tokens: Option<i64> = None;
     let mut stop_reason = "stop".to_string();
     let mut emitted_text_delta = false;
     let mut emitted_tool = false;
@@ -1573,18 +1614,12 @@ async fn openai_responses_completion(
                                      reasoning: &mut String,
                                      prompt_tokens: &mut Option<i64>,
                                      completion_tokens: &mut Option<i64>,
+                                     cached_prompt_tokens: &mut Option<i64>,
                                      stop_reason: &mut String,
                                      emitted_tool: &mut bool,
                                      tools: &mut ResponsesToolState,
                                      on_delta: &mut (dyn FnMut(StreamDelta) + Send)| {
-        if let Some(usage) = event.get("usage") {
-            if let Some(input) = usage.get("input_tokens").and_then(Value::as_i64) {
-                *prompt_tokens = Some(input);
-            }
-            if let Some(output) = usage.get("output_tokens").and_then(Value::as_i64) {
-                *completion_tokens = Some(output);
-            }
-        }
+        apply_usage(event, prompt_tokens, completion_tokens, cached_prompt_tokens);
         if event.get("status").and_then(Value::as_str) == Some("incomplete") {
             *stop_reason = "length".into();
         }
@@ -1743,6 +1778,7 @@ async fn openai_responses_completion(
                         &mut reasoning,
                         &mut prompt_tokens,
                         &mut completion_tokens,
+                        &mut cached_prompt_tokens,
                         &mut stop_reason,
                         &mut emitted_tool,
                         &mut tools,
@@ -1759,7 +1795,11 @@ async fn openai_responses_completion(
         stop_reason = "tool_calls".into();
     }
     if let (Some(prompt), Some(completion)) = (prompt_tokens, completion_tokens) {
-        on_delta(StreamDelta::Usage { prompt_tokens: prompt, completion_tokens: completion });
+        on_delta(StreamDelta::Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cached_prompt_tokens: cached_prompt_tokens.unwrap_or(0),
+        });
     }
     Ok(TurnCompletion {
         content,
@@ -1906,9 +1946,10 @@ async fn google_completion(
             if let Some(usage) = chunk.get("usageMetadata") {
                 let input = usage.get("promptTokenCount").and_then(Value::as_i64).unwrap_or(0);
                 let output = usage.get("candidatesTokenCount").and_then(Value::as_i64).unwrap_or(0);
+                let cached = usage.get("cachedContentTokenCount").and_then(Value::as_i64).unwrap_or(0);
                 prompt_tokens = Some(input);
                 completion_tokens = Some(output);
-                on_delta(StreamDelta::Usage { prompt_tokens: input, completion_tokens: output });
+                on_delta(StreamDelta::Usage { prompt_tokens: input, completion_tokens: output, cached_prompt_tokens: cached });
             }
             if let Some(candidates) = chunk.get("candidates").and_then(Value::as_array) {
                 for candidate in candidates {
@@ -2059,6 +2100,59 @@ pub fn load_image_payload(path: &str) -> Result<ChatImagePayload, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_parsing_extracts_cached_tokens_from_every_wire_shape() {
+        // OpenAI chat completions: cached is a subset of prompt_tokens.
+        let openai = serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "prompt_tokens_details": { "cached_tokens": 92 }
+        });
+        let mut prompt = None;
+        let mut completion = None;
+        let mut cached = None;
+        apply_usage(&openai, &mut prompt, &mut completion, &mut cached);
+        assert_eq!((prompt, completion), (Some(100), Some(5)));
+        assert_eq!(cached, Some(92));
+
+        // Anthropic: cache_read is the served-from-cache figure; cache_creation
+        // is a write (a miss), not a hit.
+        let anthropic = serde_json::json!({
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 90,
+            "cache_creation_input_tokens": 7
+        });
+        let mut prompt = None;
+        let mut completion = None;
+        let mut cached = None;
+        apply_usage(&anthropic, &mut prompt, &mut completion, &mut cached);
+        assert_eq!((prompt, completion), (Some(10), Some(4)));
+        assert_eq!(cached, Some(90));
+
+        // Responses API: input_tokens_details.cached_tokens.
+        let responses = serde_json::json!({
+            "input_tokens": 100,
+            "output_tokens": 5,
+            "input_tokens_details": { "cached_tokens": 97 }
+        });
+        let mut prompt = None;
+        let mut completion = None;
+        let mut cached = None;
+        apply_usage(&responses, &mut prompt, &mut completion, &mut cached);
+        assert_eq!((prompt, completion), (Some(100), Some(5)));
+        assert_eq!(cached, Some(97));
+
+        // No cached field at all → None, never invented.
+        let bare = serde_json::json!({ "prompt_tokens": 12, "completion_tokens": 3 });
+        let mut prompt = None;
+        let mut completion = None;
+        let mut cached = None;
+        apply_usage(&bare, &mut prompt, &mut completion, &mut cached);
+        assert_eq!((prompt, completion), (Some(12), Some(3)));
+        assert_eq!(cached, None);
+    }
 
     #[test]
     fn omlx_default_matches_the_real_server_port() {

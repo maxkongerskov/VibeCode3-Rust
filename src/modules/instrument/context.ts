@@ -30,10 +30,17 @@ export interface ContextView {
   /** Messages the model currently sees (post-compaction boundary). */
   messageCount: number
   lastCompactedAtMs: number | null
+  /** Cached ÷ total prompt tokens across the session; null when never reported. */
+  cacheHit: number | null
+  /** Tokens added per request (sample[i] − sample[i−1]), oldest first. */
+  addedOverTime: number[]
 }
 
 /** The only instrument fields the context inspector reads. */
-export type ContextSource = Pick<InstrumentState, 'lastPromptTokens' | 'contextLength' | 'lastCompactedAtMs'>
+export type ContextSource = Pick<
+  InstrumentState,
+  'lastPromptTokens' | 'contextLength' | 'lastCompactedAtMs' | 'promptTokens' | 'cachedPromptTokens' | 'promptSamples'
+>
 
 /** Rough token estimate (ceil(chars ÷ 4)), matching AgentCore's TokenEstimator. */
 export function estimateTokens(text: string | null | undefined): number {
@@ -200,6 +207,17 @@ export function contextView(source: ContextSource, engineHistory?: string | null
   const fraction = windowTokens !== null ? usedTokens / windowTokens : null
   const percent = fraction === null ? null : Math.round(fraction * 100)
   const freeTokens = windowTokens !== null ? Math.max(0, windowTokens - usedTokens) : null
+  // Cache hit: cached ÷ total prompt tokens, only when the server reported cached tokens.
+  const cacheHit =
+    source.cachedPromptTokens > 0 && source.promptTokens > 0
+      ? Math.min(1, source.cachedPromptTokens / source.promptTokens)
+      : null
+  const addedOverTime: number[] = []
+  let previousSample = 0
+  for (const sample of source.promptSamples) {
+    addedOverTime.push(Math.max(0, sample - previousSample))
+    previousSample = sample
+  }
   return {
     usedTokens,
     windowTokens,
@@ -209,7 +227,9 @@ export function contextView(source: ContextSource, engineHistory?: string | null
     freeTokens,
     estimated,
     messageCount: contextMessageCount(engineHistory),
-    lastCompactedAtMs: source.lastCompactedAtMs
+    lastCompactedAtMs: source.lastCompactedAtMs,
+    cacheHit,
+    addedOverTime
   }
 }
 

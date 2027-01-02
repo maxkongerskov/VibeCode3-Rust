@@ -695,6 +695,41 @@
   line-height: 1.4;
 }
 
+/* Cache hit — shown only when the backend reports cached prompt tokens. */
+.vc-context-cache {
+  margin-top: 10px;
+  color: var(--vc-ink-soft);
+  font-family: var(--vc-font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* "Added over time" — one bar per request, tallest = peak addition. */
+.vc-context-added {
+  margin-top: 10px;
+}
+
+.vc-context-added__title {
+  display: block;
+  color: var(--vc-muted);
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.vc-context-added__bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 36px;
+}
+
+.vc-context-added__bar {
+  flex: 1 1 0;
+  min-width: 2px;
+  background: var(--vc-tool);
+  border-radius: 1.5px;
+}
+
 .vc-context-popover__foot {
   display: flex;
   flex-direction: column;

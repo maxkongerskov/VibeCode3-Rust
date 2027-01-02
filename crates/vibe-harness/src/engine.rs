@@ -2254,10 +2254,12 @@ impl HarnessSession {
                     StreamDelta::Usage {
                         prompt_tokens,
                         completion_tokens,
+                        cached_prompt_tokens,
                     } => {
                         self.emit(EventMessage::Usage {
                             prompt_tokens,
                             completion_tokens,
+                            cached_prompt_tokens: (cached_prompt_tokens > 0).then_some(cached_prompt_tokens),
                         });
                     }
                 };

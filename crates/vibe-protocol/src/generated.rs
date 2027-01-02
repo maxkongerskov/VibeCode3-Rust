@@ -1018,6 +1018,8 @@ pub enum EventMessage {
         prompt_tokens: i64,
         #[serde(rename = "completionTokens")]
         completion_tokens: i64,
+        #[serde(rename = "cachedPromptTokens")] #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_prompt_tokens: Option<i64>,
     },
     #[serde(rename = "hunk.recorded")]
     HunkRecorded {

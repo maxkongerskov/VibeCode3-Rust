@@ -12,6 +12,12 @@
 import type { EventMessage } from '@modules/protocol'
 import { formatTokens } from '@modules/transcript'
 
+/**
+ * How many reported prompt sizes the session keeps for the popover's "added over time"
+ * histogram. Old samples fall off the front — a bounded window, not unbounded history.
+ */
+export const PROMPT_SAMPLE_CAP = 180
+
 export type InstrumentPhase =
   | 'idle'
   | 'sending'
@@ -46,6 +52,10 @@ export interface InstrumentState {
   sawUsage: boolean
   /** Latest reported prompt tokens — the context meter reads this. */
   lastPromptTokens: number
+  /** Every reported prompt size, oldest first — the popover's "added over time" bars. */
+  promptSamples: number[]
+  /** Session total of server-reported cached prompt tokens (0 when never reported). */
+  cachedPromptTokens: number
   contextLength: number | null
   model: string | null
   /** Arrival stamp of the latest context.compacted event (context inspector footer). */
@@ -77,6 +87,8 @@ export function createInstrument(context: InstrumentContext = {}): InstrumentSta
     provisionalTokens: 0,
     sawUsage: false,
     lastPromptTokens: 0,
+    promptSamples: [],
+    cachedPromptTokens: 0,
     contextLength: context.contextLength ?? null,
     model: context.model ?? null,
     lastCompactedAtMs: null,
@@ -220,6 +232,12 @@ export function applyInstrumentEvent(state: InstrumentState, event: EventMessage
     }
 
     case 'usage': {
+      const samples = [...state.promptSamples, event.promptTokens]
+      if (samples.length > PROMPT_SAMPLE_CAP) samples.splice(0, samples.length - PROMPT_SAMPLE_CAP)
+      const cached =
+        typeof event.cachedPromptTokens === 'number' && Number.isFinite(event.cachedPromptTokens) && event.cachedPromptTokens >= 0
+          ? state.cachedPromptTokens + event.cachedPromptTokens
+          : state.cachedPromptTokens
       return {
         ...state,
         promptTokens: state.promptTokens + event.promptTokens,
@@ -228,7 +246,9 @@ export function applyInstrumentEvent(state: InstrumentState, event: EventMessage
         turnCompletionTokens: state.turnCompletionTokens + event.completionTokens,
         provisionalTokens: 0,
         sawUsage: true,
-        lastPromptTokens: event.promptTokens
+        lastPromptTokens: event.promptTokens,
+        promptSamples: samples,
+        cachedPromptTokens: cached
       }
     }
 
