@@ -312,11 +312,16 @@ export function Composer({
     onSubmit(trimmed)
   }
 
+  /** OpenCode gesture: non-plan modes exit to Build; from Build, shift+tab plans. */
+  const cycleMode = (): void => {
+    onModesChange(setPermission(modes, modes.permission === 'plan' ? 'build' : 'build'))
+  }
+
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     // OpenCode gesture: shift+tab cycles the working mode (Build ⇄ Plan).
     if (event.key === 'Tab' && event.shiftKey && !slashItems.length) {
       event.preventDefault()
-      onModesChange(setPermission(modes, modes.permission === 'plan' ? 'build' : 'plan'))
+      cycleMode()
       return
     }
     if (slashItems.length > 0) {
@@ -638,7 +643,7 @@ export function Composer({
                   ? 'Bypass — every action allowed, sandbox off (set in Settings → Permissions)'
                   : 'Build — run with your permission rules (shift+tab to plan)'
             }
-            onClick={() => onModesChange(setPermission(modes, modes.permission === 'plan' ? 'build' : 'plan'))}
+            onClick={cycleMode}
           >
             <Icon name={modes.permission === 'plan' ? 'eye' : modes.permission === 'full' ? 'warning' : 'terminal'} size={13} />
             <span>{modes.permission === 'plan' ? 'Plan' : modes.permission === 'full' ? 'Bypass' : 'Build'}</span>
