@@ -85,6 +85,8 @@ export interface DeskViewProps {
   modelCompatibility?: Record<string, ProviderCompatibility>
   /** Switch this chat to a model discovered on another local provider (shell wires reconnect). */
   onSwitchProviderModel?(backend: BackendConfig, modelId: string): void | Promise<void>
+  /** Opens the workspace settings sheet from the desk-bar gear. */
+  onOpenSettings?(): void
   /** Effective sandbox setting for this chat (Settings or permission menu). */
   sandbox?: boolean
   /** Toggle the sandbox from the input-card permission menu (persisted by shell). */
@@ -142,6 +144,7 @@ export function DeskView({
   modelContext,
   modelPricing,
   transcriptDetail,
+  onOpenSettings,
   modelCompatibility,
   onSwitchProviderModel,
   sandbox = true,
@@ -785,6 +788,16 @@ export function DeskView({
         <div className="vc-desk__more" ref={moreRef}>
           <button
             type="button"
+            className="vc-desk__more-toggle"
+            data-testid="desk-gear"
+            aria-label="Settings"
+            title="Settings — theme, transcript detail, models"
+            onClick={() => onOpenSettings?.()}
+          >
+            <Icon name="settings" size={15} />
+          </button>
+          <button
+            type="button"
             className={`vc-desk__more-toggle${moreOpen ? ' is-active' : ''}`}
             data-testid="desk-more"
             aria-label="More"
@@ -891,7 +904,7 @@ export function DeskView({
               {preparingAttachments ? 'Preparing attachments…' : attachmentNotice || state.lastError}
             </div>
           ) : null}
-          {liveActivity ? null : <StateLine state={state.instrument} nowMs={nowMs} />}
+          {liveActivity ? null : state.instrument.phase === 'waiting' ? <StateLine state={state.instrument} nowMs={nowMs} /> : null}
           <Composer
             value={draft}
             onChange={setDraft}

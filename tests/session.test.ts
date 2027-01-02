@@ -1100,6 +1100,8 @@ describe('DeskView (SSR)', () => {
     // The single overflow affordance (menu opens on click; items: Review, Checkpoints).
     expect(markup).toContain('data-testid="desk-more"')
     expect(markup).toContain('aria-label="More"')
+    // Settings is a desk-bar gear — not buried in the sidebar footer.
+    expect(markup).toContain('data-testid="desk-gear"')
   })
 })
 

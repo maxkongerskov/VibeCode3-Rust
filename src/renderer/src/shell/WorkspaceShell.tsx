@@ -89,6 +89,8 @@ interface DeskHostProps {
   onCreateAutomation?(prompt: string): void
   /** Bumped when the user explicitly switches the open chat's provider. */
   providerEpoch: number
+  /** Opens the workspace settings sheet from the desk-bar gear. */
+  onOpenSettings?(): void
   /** Switch this chat to a model discovered on another local provider. */
   onSwitchProviderModel?(backend: BackendConfig, modelId: string): void | Promise<void>
 }
@@ -123,7 +125,8 @@ function DeskHost({
   onForkTurn,
   onCreateAutomation,
   onSwitchProviderModel,
-  providerEpoch
+  providerEpoch,
+  onOpenSettings
 }: DeskHostProps) {
   // Freeze the connect inputs the chat was opened with. The desk checkpoints its active
   // model (and resolved backend) back into the session record; feeding those store
@@ -1335,6 +1338,7 @@ export function WorkspaceShell() {
             onOpenPermissions={() => setPermissionsOpen(true)}
             onBlocked={recordBlocked}
             providerEpoch={providerEpoch}
+            onOpenSettings={() => setSettingsOpen(true)}
             onSwitchProviderModel={(nextBackend, nextModelId) =>
               switchSessionProviderModel(activeSession.id, nextBackend, nextModelId)
             }
