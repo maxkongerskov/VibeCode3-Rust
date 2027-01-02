@@ -7,7 +7,6 @@ import { describe, expect, it } from 'vitest'
 import {
   Composer,
   composerModelDescription,
-  PermissionMenu,
   contextLabel,
   modelDescription,
   type ComposerModel,
@@ -106,28 +105,20 @@ describe('Composer chips', () => {
     const modes: ModesState = { think: 'high', verbose: 'quiet', focus: true, permission: 'plan' }
     const markup = html({ modes })
     expect(markup).not.toContain('aria-label="Verbose"')
-    expect(markup).toContain('>Plan only<')
+    expect(markup).toContain('vc-mode-pill--plan')
   })
 
-  it('labels the safety control and flags Bypass permissions', () => {
-    const marked = html({ modes: { ...DEFAULT_MODES, permission: 'full' } })
-    expect(marked).toContain('>Bypass permissions<')
-    expect(marked).toContain('vc-chip--warn')
-  })
-
-  it('shows only the current permission state and chevron on the chip', () => {
-    const markup = renderToStaticMarkup(
-      createElement(PermissionMenu, {
-        modes: DEFAULT_MODES,
-        onModesChange: () => undefined,
-        sandbox: true,
-        onSandboxChange: () => undefined
-      })
-    )
-    expect(markup).toContain('Approve for me')
-    expect(markup).toContain('vc-chip__chevron')
-    expect(markup).not.toContain('vc-chip__label')
-    expect(markup).not.toContain('>Permission<')
+  it('shows a Build/Plan mode pill — Bypass only when set in Settings', () => {
+    expect(html()).toContain('data-testid="mode-toggle"')
+    expect(html().replace(/<[^>]+>/g, '')).toContain('Build')
+    const planning = html({ modes: { ...DEFAULT_MODES, permission: 'plan' } })
+    expect(planning).toContain('vc-mode-pill--plan')
+    expect(planning.replace(/<[^>]+>/g, '')).toContain('Plan')
+    const bypassed = html({ modes: { ...DEFAULT_MODES, permission: 'full' } })
+    expect(bypassed).toContain('vc-mode-pill--bypass')
+    expect(bypassed.replace(/<[^>]+>/g, '')).toContain('Bypass')
+    // No permission popover anywhere on the card.
+    expect(html()).not.toContain('data-testid="permission-menu"')
   })
 
   it('does not render the Model chip when the stage hides it', () => {
@@ -156,58 +147,6 @@ describe('basic permission groups', () => {
 })
 
 
-describe('Unsloth-style permission menu', () => {
-  it('renders the Permissions header, sandbox state toggle and all mode rows', () => {
-    const markup = renderToStaticMarkup(
-      createElement(PermissionMenu, {
-        modes: { ...DEFAULT_MODES, permission: 'ask' },
-        onModesChange: () => undefined,
-        sandbox: true,
-        onSandboxChange: () => undefined,
-        defaultOpen: true
-      })
-    )
-    expect(markup).toContain('data-testid="permission-menu"')
-    expect(markup).toContain('Permissions')
-    expect(markup).toContain('data-testid="permission-sandbox"')
-    expect(markup).toContain('Enabled')
-    expect(markup).toContain('Ask for approval')
-    expect(markup).toContain('Ask before using tools or the internet')
-    expect(markup).toContain('Approve for me')
-    expect(markup).toContain('Only ask for actions that look risky')
-    expect(markup).toContain('Run automatically')
-    expect(markup).toContain('Never ask. MCP runs outside the sandbox')
-    expect(markup).toContain('Bypass permissions')
-    expect(markup).toContain('Skip approvals and turn the sandbox off')
-    expect(markup).toContain('Plan only')
-    expect(markup).toContain('vc-permission-row--full')
-  })
-
-  it('shows Sandbox Disabled under Bypass permissions even when the stored sandbox prop is true', () => {
-    const markup = renderToStaticMarkup(
-      createElement(PermissionMenu, {
-        modes: { ...DEFAULT_MODES, permission: 'full' },
-        onModesChange: () => undefined,
-        sandbox: true,
-        onSandboxChange: () => undefined,
-        defaultOpen: true
-      })
-    )
-    expect(markup).toContain('data-enabled="false"')
-    expect(markup).toContain('Disabled')
-    expect(markup).toContain('Bypass permissions is on')
-    // Sandbox toggle is disabled only when the shell did not supply a handler.
-    const noHandler = renderToStaticMarkup(
-      createElement(PermissionMenu, {
-        modes: { ...DEFAULT_MODES, permission: 'ask' },
-        onModesChange: () => undefined,
-        sandbox: true,
-        defaultOpen: true
-      })
-    )
-    expect(noHandler).toContain('disabled')
-  })
-})
 
 describe('Composer actions and readouts', () => {
   it('turns the send button into a stop square while busy', () => {

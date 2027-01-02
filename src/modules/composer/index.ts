@@ -49,5 +49,4 @@ export {
   type ContextPopoverProps,
   type ContextRingProps
 } from './ContextButton'
-export { PermissionMenu, type PermissionMenuProps } from './PermissionMenu'
 export { JobsButton, type BackgroundJobView, type JobsButtonProps } from './JobsButton'

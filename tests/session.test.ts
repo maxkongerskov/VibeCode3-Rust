@@ -1065,9 +1065,11 @@ describe('DeskView (SSR)', () => {
     expect(markup).not.toContain('aria-label="Verbose"')
     // Default transcript detail is Standard (prose + cards).
     expect(markup).toContain('data-verbosity="standard"')
-    expect(markup).toContain('aria-label="Permission"')
-    // Behavior (Think/Focus) moved to Settings; the composer keeps only Permission.
+    // Behavior (Think/Focus) moved to Settings; the five-way permission chip is
+    // gone — an OpenCode-style Build/Plan mode pill instead.
+    expect(markup).not.toContain('aria-label="Permission"')
     expect(markup).not.toContain('aria-label="Focus"')
+    expect(markup).toContain('data-testid="mode-toggle"')
     expect(markup).toContain('data-testid="desk-hint"')
   })
 

@@ -36,6 +36,7 @@ export {
   BASIC_PERMISSION_GROUPS,
   BASIC_PERMISSION_OPTIONS,
   basicGroupState,
+  seedBasicRules,
   setBasicGroup,
   type BasicPermissionGroup
 } from './basic'

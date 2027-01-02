@@ -7,7 +7,8 @@ import { Button, Icon, useToast } from '@modules/design-system'
 import { isInstrumentActive } from '@modules/instrument'
 import { shortWorktreeBranch } from '@modules/composer'
 import type { BackendConfig, BackendKind, EngineReport, EngineSettings, PermissionRule } from '@modules/protocol'
-import type { BlockedEntry } from '@modules/permissions'
+import { seedBasicRules, type BlockedEntry } from '@modules/permissions'
+import { setPermission, type ModesState } from '@modules/modes'
 import {
   DeskController,
   DeskView,
@@ -91,6 +92,8 @@ interface DeskHostProps {
   providerEpoch: number
   /** Opens the workspace settings sheet from the desk-bar gear. */
   onOpenSettings?(): void
+  /** Registers the live chat's modes editor so Settings can edit modes (Bypass). */
+  onRegisterModesEditor?(editor: { get(): import('@modules/modes').ModesState; set(next: import('@modules/modes').ModesState): void } | null): void
   /** Switch this chat to a model discovered on another local provider. */
   onSwitchProviderModel?(backend: BackendConfig, modelId: string): void | Promise<void>
 }
@@ -126,7 +129,8 @@ function DeskHost({
   onCreateAutomation,
   onSwitchProviderModel,
   providerEpoch,
-  onOpenSettings
+  onOpenSettings,
+  onRegisterModesEditor
 }: DeskHostProps) {
   // Freeze the connect inputs the chat was opened with. The desk checkpoints its active
   // model (and resolved backend) back into the session record; feeding those store
@@ -200,6 +204,7 @@ function DeskHost({
       onCapabilitiesReady={onCapabilitiesReady}
       onOpenPermissions={onOpenPermissions}
       onOpenSettings={onOpenSettings}
+      onRegisterModesEditor={onRegisterModesEditor}
       onBlocked={onBlocked}
       onBrowseVisit={(event) =>
         controller.recordBrowseVisit({
@@ -234,6 +239,10 @@ export function WorkspaceShell() {
   const executeAutomationRef = useRef<(task: Automation, runId?: string) => Promise<void>>(async () => undefined)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  // The active chat registers a modes editor so Settings can flip Bypass; the tick
+  // forces the sheet to re-read current modes after each write.
+  const modesEditorRef = useRef<{ get(): ModesState; set(next: ModesState): void } | null>(null)
+  const [modesTick, setModesTick] = useState(0)
   const [reviewSessionId, setReviewSessionId] = useState<string | null>(null)
   const [permissionsOpen, setPermissionsOpen] = useState(false)
   const [restore, setRestore] = useState<Restore | null>(null)
@@ -1065,6 +1074,7 @@ export function WorkspaceShell() {
   const rulesRoot = activeSession?.projectRoot ?? activeProject?.root ?? ''
   const projectRules = rulesRoot ? ws.permissionRules[rulesRoot] ?? [] : []
 
+
   const saveRules = useCallback(
     async (root: string, next: PermissionRule[]): Promise<void> => {
       const ok = await controller.setPermissionRules(root, next)
@@ -1072,6 +1082,14 @@ export function WorkspaceShell() {
     },
     [controller, notify]
   )
+
+  // Seed a fresh project once: reads/writes/web allowed (sandboxed + confined by
+  // the engine anyway), shell asks once — the one axis that reaches outside.
+  useEffect(() => {
+    if (!ws.loaded || !rulesRoot) return
+    if (Object.prototype.hasOwnProperty.call(ws.permissionRules, rulesRoot)) return
+    void saveRules(rulesRoot, seedBasicRules())
+  }, [ws.loaded, rulesRoot, ws.permissionRules, saveRules])
 
   const engineSettings = (rulesRoot ? ws.engineSettings[rulesRoot] : null) ?? defaultEngineSettings()
 
@@ -1340,6 +1358,10 @@ export function WorkspaceShell() {
             onBlocked={recordBlocked}
             providerEpoch={providerEpoch}
             onOpenSettings={() => setSettingsOpen(true)}
+            onRegisterModesEditor={(editor) => {
+              modesEditorRef.current = editor
+              setModesTick((tick) => tick + 1)
+            }}
             onSwitchProviderModel={(nextBackend, nextModelId) =>
               switchSessionProviderModel(activeSession.id, nextBackend, nextModelId)
             }
@@ -1425,6 +1447,7 @@ export function WorkspaceShell() {
       />
       <SettingsSheet
         open={settingsOpen}
+        key={`settings-${modesTick}`}
         initialGroup={settingsInitialGroup}
         onClose={() => {
           setSettingsOpen(false)
@@ -1445,6 +1468,12 @@ export function WorkspaceShell() {
         onTranscriptDetail={(detail) => void controller.setTranscriptDetail(detail)}
         permissionRules={projectRules}
         onPermissionRulesChange={(next) => void saveRules(rulesRoot, next)}
+        activePermissionMode={modesEditorRef.current?.get().permission}
+        onSetPermissionMode={(mode) => {
+          const editor = modesEditorRef.current
+          if (editor) editor.set(setPermission(editor.get(), mode))
+        }}
+        sandbox={ws.settings.sandbox !== false}
         onSandbox={(enabled) => void controller.setSandbox(enabled)}
         onAllowCloudProviders={changeCloudProviders}
         onExperience={(experience) => void controller.setExperience(experience)}

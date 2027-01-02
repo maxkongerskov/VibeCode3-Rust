@@ -8,7 +8,6 @@ import { composerAttachmentLocation, type PermissionRule } from '@modules/protoc
 import type { ContextView } from '@modules/instrument'
 import { ContextButton } from './ContextButton'
 import { RawInspector } from './RawInspector'
-import { PermissionMenu } from './PermissionMenu'
 import { JobsButton, type BackgroundJobView } from './JobsButton'
 import {
   BUILTIN_COMMANDS,
@@ -24,6 +23,7 @@ import {
   THINK_CHIP_VALUES,
   THINK_LABELS,
   effortForModel,
+  setPermission,
   setThink,
   thinkOptionValues,
   toggleFocus,
@@ -95,9 +95,6 @@ export interface ComposerProps {
   onTestConnection?(): void
   /** Session worktree chip (Phase 6): clicking it opens the review sheet. */
   worktree?: ComposerWorktree | null
-  /** Input-card permission menu (Unsloth-style). */
-  sandbox?: boolean
-  onSandboxChange?(enabled: boolean): void
   /** Context usage inspector below the card; omit to hide the circular button. */
   context?: ContextView | null
   /** The session's exact engine ChatMessage history — the raw inspector reads it. */
@@ -183,8 +180,6 @@ export function Composer({
   connection = null,
   onTestConnection,
   worktree = null,
-  sandbox = true,
-  onSandboxChange,
   context = null,
   engineHistory = null,
   contextCompacting = false,
@@ -318,6 +313,12 @@ export function Composer({
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    // OpenCode gesture: shift+tab cycles the working mode (Build ⇄ Plan).
+    if (event.key === 'Tab' && event.shiftKey && !slashItems.length) {
+      event.preventDefault()
+      onModesChange(setPermission(modes, modes.permission === 'plan' ? 'build' : 'plan'))
+      return
+    }
     if (slashItems.length > 0) {
       if (event.key === 'ArrowDown') {
         event.preventDefault()
@@ -619,12 +620,29 @@ export function Composer({
               {...(engineHistory ? { onInspect: () => setInspectOpen(true) } : {})}
             />
           ) : null}
-          <PermissionMenu
-            modes={modes}
-            onModesChange={onModesChange}
-            sandbox={sandbox}
-            {...(onSandboxChange ? { onSandboxChange } : {})}
-          />
+          <button
+            type="button"
+            className={`vc-mode-pill${modes.permission === 'plan' ? ' vc-mode-pill--plan' : ''}${modes.permission === 'full' ? ' vc-mode-pill--bypass' : ''}`}
+            data-testid="mode-toggle"
+            aria-label={
+              modes.permission === 'plan'
+                ? 'Working mode: Plan (read-only)'
+                : modes.permission === 'full'
+                  ? 'Working mode: Bypass permissions'
+                  : 'Working mode: Build'
+            }
+            title={
+              modes.permission === 'plan'
+                ? 'Plan — read-only exploration (shift+tab to build)'
+                : modes.permission === 'full'
+                  ? 'Bypass — every action allowed, sandbox off (set in Settings → Permissions)'
+                  : 'Build — run with your permission rules (shift+tab to plan)'
+            }
+            onClick={() => onModesChange(setPermission(modes, modes.permission === 'plan' ? 'build' : 'plan'))}
+          >
+            <Icon name={modes.permission === 'plan' ? 'eye' : modes.permission === 'full' ? 'warning' : 'terminal'} size={13} />
+            <span>{modes.permission === 'plan' ? 'Plan' : modes.permission === 'full' ? 'Bypass' : 'Build'}</span>
+          </button>
         </div>
       </div>
       {showModel && connection ? (

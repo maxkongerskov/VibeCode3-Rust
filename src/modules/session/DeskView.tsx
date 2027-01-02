@@ -85,6 +85,8 @@ export interface DeskViewProps {
   modelCompatibility?: Record<string, ProviderCompatibility>
   /** Switch this chat to a model discovered on another local provider (shell wires reconnect). */
   onSwitchProviderModel?(backend: BackendConfig, modelId: string): void | Promise<void>
+  /** Lets the shell's Settings edit this live chat's modes (Bypass switch, effort). */
+  onRegisterModesEditor?(editor: { get(): ModesState; set(next: ModesState): void } | null): void
   /** Opens the workspace settings sheet from the desk-bar gear. */
   onOpenSettings?(): void
   /** Effective sandbox setting for this chat (Settings or permission menu). */
@@ -145,6 +147,7 @@ export function DeskView({
   modelPricing,
   transcriptDetail,
   onOpenSettings,
+  onRegisterModesEditor,
   modelCompatibility,
   onSwitchProviderModel,
   sandbox = true,
@@ -540,6 +543,20 @@ export function DeskView({
     }
   }, [moreOpen])
 
+  // The shell's Settings sheet edits this desk's modes through a stable editor
+  // handle; refs keep the closures honest as state moves.
+  const deskStateRef = useRef(state)
+  deskStateRef.current = state
+  const changeModesRef = useRef<(next: ModesState) => void>(() => undefined)
+  useEffect(() => {
+    if (!onRegisterModesEditor) return
+    onRegisterModesEditor({
+      get: () => deskStateRef.current.modes,
+      set: (next) => changeModesRef.current(next)
+    })
+    return () => onRegisterModesEditor(null)
+  }, [onRegisterModesEditor])
+
   const changeModes = (next: ModesState): void => {
     const prev = state.modes.permission
     if (next.permission !== prev) {
@@ -559,6 +576,7 @@ export function DeskView({
     }
     ctrl.updateModes(next)
   }
+  changeModesRef.current = changeModes
 
   const changeSandbox = (enabled: boolean): void => {
     if (enabled) {
@@ -916,8 +934,6 @@ export function DeskView({
             }}
             modes={state.modes}
             onModesChange={changeModes}
-            sandbox={sandbox}
-            {...(onSandboxChange ? { onSandboxChange: changeSandbox } : {})}
             capability={capability}
             models={composerModels}
             activeModelId={state.activeModelId}

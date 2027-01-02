@@ -57,3 +57,19 @@ export function setBasicGroup(rules: PermissionRule[], group: BasicPermissionGro
   )
   return [...kept, ...group.tools.map((tool) => ({ kind, tool }))]
 }
+/**
+ * Seeded defaults for a fresh project: everything the sandbox + path-confinement
+ * already guards runs free; shell — the one axis that reaches outside — asks once.
+ * Users flip groups in Settings; this only fills a project with no rules at all.
+ */
+export function seedBasicRules(): PermissionRule[] {
+  const byGroup = new Map<string, PermissionRuleKind>([
+    ['read', 'allow'],
+    ['edit', 'allow'],
+    ['shell', 'ask'],
+    ['web', 'allow']
+  ])
+  return BASIC_PERMISSION_GROUPS.flatMap((group) =>
+    group.tools.map((tool) => ({ kind: byGroup.get(group.id) ?? 'ask', tool }))
+  )
+}

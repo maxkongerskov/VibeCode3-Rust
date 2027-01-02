@@ -14,7 +14,7 @@ export type Verbosity = 'quiet' | 'standard' | 'verbose'
  *   full    — Bypass permissions (never ask; sandbox off; full computer access)
  * `plan` stays as an extra read-only mode. Legacy stored values migrate on load.
  */
-export type PermissionMode = 'plan' | 'ask' | 'approve' | 'auto' | 'full'
+export type PermissionMode = 'plan' | 'build' | 'ask' | 'approve' | 'auto' | 'full'
 
 export interface ModesState {
   think: ThinkEffort

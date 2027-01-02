@@ -90,6 +90,10 @@ export interface SettingsSheetProps {
   /** This project's whole-tool permission defaults + their writer (active project only). */
   permissionRules?: import('@modules/protocol').PermissionRule[]
   onPermissionRulesChange?(rules: import('@modules/protocol').PermissionRule[]): void
+  /** The active chat's current permission mode + writer (Bypass switch). */
+  activePermissionMode?: 'plan' | 'build' | 'ask' | 'approve' | 'auto' | 'full'
+  onSetPermissionMode?(mode: 'plan' | 'build' | 'ask' | 'approve' | 'auto' | 'full'): void
+  sandbox?: boolean
   onSandbox(enabled: boolean): void
   onAllowCloudProviders(enabled: boolean): void
   onExperience?(experience: 'assistant' | 'developer'): void
@@ -248,6 +252,9 @@ export function SettingsSheet({
   onTranscriptDetail,
   permissionRules,
   onPermissionRulesChange,
+  activePermissionMode,
+  onSetPermissionMode,
+  sandbox,
   onSandbox,
   onAllowCloudProviders,
   onExperience,
@@ -901,6 +908,21 @@ export function SettingsSheet({
                 <BasicPermissionGroups rules={permissionRules} onChange={onPermissionRulesChange} />
               </>
             ) : null}
+            <h3 className="vc-settings__heading">Working mode</h3>
+            {activePermissionMode && onSetPermissionMode ? (
+              <Switch
+                checked={activePermissionMode === 'full'}
+                label="Bypass permission prompts"
+                hint="Allow every action, everywhere — the sandbox goes off too. Rules are ignored while on."
+                onChange={(on) => onSetPermissionMode(on ? 'full' : 'build')}
+              />
+            ) : null}
+            <Switch
+              checked={sandbox ?? true}
+              label="Seatbelt sandbox"
+              hint="Run shell and scripts inside the macOS sandbox, confined to the project. Off only under Bypass."
+              onChange={(on) => onSandbox(on)}
+            />
             <div className="vc-engine__toprow">
               <Button
                 size="sm"
