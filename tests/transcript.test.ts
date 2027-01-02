@@ -402,9 +402,8 @@ describe('transcript renderer (SSR)', () => {
       290
     )
     const html = render(state, { verbose: 'standard', focus: false })
-    expect(html).toContain('data-testid="tool-activity"')
-    expect(html).toContain('data-count="2"')
-    expect(html).toContain('vc-tool-group__summary')
+    expect(html).toContain('data-testid="work-card"')
+    expect(html).toContain('vc-work-card__summary')
     expect(html).toContain('Ran 2 commands')
     expect((html.match(/class="vc-tool /g) ?? []).length).toBe(2)
     expect(html).not.toContain('vc-tool__args')

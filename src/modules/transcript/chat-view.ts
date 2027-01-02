@@ -17,6 +17,7 @@ import { deriveAllTurnFileChanges, type FileChangeSummary } from './file-changes
 export type ChatItem =
   | { kind: 'block'; key: string; block: TranscriptBlock }
   | { kind: 'tool-run'; key: string; tools: ToolBlock[]; members: TranscriptBlock[] }
+  | { kind: 'work'; key: string; tools: ToolBlock[]; members: TranscriptBlock[] }
   | { kind: 'computer-run'; key: string; tools: ToolBlock[] }
 
 export interface ChatTurn {
@@ -172,9 +173,9 @@ export function buildChatView(state: TranscriptState, view: ViewOptions): ChatVi
         members: [...existing.members, ...item.members]
       }
     }
-    // Claude-style settle policy (Standard): a finished turn's thinking and tool
-    // machinery vanishes — only prose, file-change cards and footers remain. The
-    // live turn keeps everything; Verbose always shows the full trail.
+    // Claude-style live card: the working turn's folded tool run renders as ONE
+    // collapsible work card (shimmer header, thin rows inside). Settled turns drop
+    // it entirely; Verbose keeps the plain trail.
     const settledBody =
       verbosity === 'standard' && !liveTurn
         ? body.filter(
@@ -182,7 +183,13 @@ export function buildChatView(state: TranscriptState, view: ViewOptions): ChatVi
               !(item.kind === 'tool-run' || item.kind === 'computer-run') &&
               !(item.kind === 'block' && item.block.kind === 'thinking')
           )
-        : body
+        : verbosity === 'standard' && liveTurn
+          ? body.map((item) =>
+              item.kind === 'tool-run'
+                ? { kind: 'work' as const, key: item.key, tools: item.tools, members: item.members }
+                : item
+            )
+          : body
     turns.push({
       id: turnId,
       key: `turn-${turnId}-${start}`,

@@ -393,6 +393,35 @@ const ToolCardView = memo(function ToolCardView({ block, verbosity }: { block: T
 })
 
 /** A run of consecutive tool calls folds into one quiet Claude-style activity line. */
+/**
+ * Claude-style work card: ONE collapsible for the live turn's activity. The header is
+ * the shimmer row (`··· <activity> ›`); inside, each member keeps its own thin line and
+ * expandable chevron — thoughts, tool cards in wire order.
+ */
+const WorkCardView = memo(function WorkCardView({ tools, rows }: { tools: ToolBlock[]; rows: ReactNode }) {
+  const summary = summarizeToolRun(tools)
+  return (
+    <details
+      className={`vc-work-card${summary.active ? ' is-active' : ''}${summary.failures > 0 ? ' has-failure' : ''}`}
+      data-testid="work-card"
+      data-block="work"
+      data-state={summary.active ? 'running' : summary.failures > 0 ? 'failed' : 'done'}
+    >
+      <summary className="vc-work-card__summary">
+        {summary.active ? (
+          <span className="vc-thinking__dots" aria-hidden="true">
+            ···
+          </span>
+        ) : null}
+        <span className="vc-work-card__label">{summary.active ? summary.text || 'Working' : summary.text}</span>
+        {summary.failures > 0 ? <span className="vc-work-card__failed">· {summary.failures} failed</span> : null}
+        <Icon name="chevron-right" size={13} className="vc-work-card__chev" />
+      </summary>
+      <div className="vc-work-card__rows">{rows}</div>
+    </details>
+  )
+})
+
 const ToolActivityView = memo(function ToolActivityView({
   tools,
   rows
@@ -1210,6 +1239,17 @@ export function Transcript({
             {turn.items.map((item) => {
               if (item.kind === 'block') {
                 return <Fragment key={item.key}>{renderBlock(item.block, verbosity, actions, modelName)}</Fragment>
+              }
+              if (item.kind === 'work') {
+                return (
+                  <WorkCardView
+                    key={item.key}
+                    tools={item.tools}
+                    rows={item.members.map((member) => (
+                      <Fragment key={member.id}>{renderBlock(member, verbosity, actions, modelName)}</Fragment>
+                    ))}
+                  />
+                )
               }
               if (item.kind === 'tool-run') {
                 return (

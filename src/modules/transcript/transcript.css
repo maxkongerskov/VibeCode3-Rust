@@ -2314,3 +2314,59 @@
 .vc-filecard__diff .vc-diff {
   border-radius: 8px;
 }
+
+/* ── Claude-style work card: one collapsible per live turn's activity ─────── */
+
+.vc-work-card {
+  margin: var(--vc-space-2) 0;
+}
+
+.vc-work-card__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  margin-left: -6px;
+  border-radius: 7px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--vc-ink-soft);
+  font-size: calc(var(--vc-text-prose) * 0.95);
+}
+
+.vc-work-card__summary::-webkit-details-marker {
+  display: none;
+}
+
+.vc-work-card__summary:hover {
+  background: var(--vc-tool);
+}
+
+.vc-work-card__label {
+  animation: vc-think-breathe 1.8s ease-in-out infinite;
+}
+
+.vc-work-card:not(.is-active) .vc-work-card__label {
+  animation: none;
+}
+
+.vc-work-card__failed {
+  color: var(--vc-err, #d0453b);
+  font-size: 11.5px;
+}
+
+.vc-work-card__chev {
+  color: var(--vc-muted);
+  transition: transform var(--vc-t-fast) var(--vc-ease);
+}
+
+.vc-work-card[open] .vc-work-card__chev {
+  transform: rotate(90deg);
+}
+
+.vc-work-card__rows {
+  margin-top: var(--vc-space-1);
+  padding-left: var(--vc-space-3);
+  border-left: 1px solid var(--vc-hairline, color-mix(in srgb, currentColor 12%, transparent));
+  animation: vc-fade-in var(--vc-t-slow) var(--vc-ease);
+}
