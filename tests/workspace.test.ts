@@ -379,6 +379,42 @@ describe('WorkspaceController', () => {
     expect(controller.getSnapshot().activeProjectId).toBe('unbound')
   })
 
+  it('selecting a chat never reorders it — checkpoint syncs compare by content, not identity', async () => {
+    const bridge = new FakeWorkspace()
+    const controller = makeController(bridge)
+    await controller.load()
+    const first = (await controller.createSession()).session!
+    const second = (await controller.createSession()).session!
+    // Real activity in the first chat legitimately moves it to the top.
+    controller.noteDeskState(first.id, {
+      transcript: { ...emptyTranscript(), blocks: textBlocks('hello', 'hi there') },
+      modes: controller.getSnapshot().sessions.find((s) => s.id === first.id)!.modes,
+      backend: { kind: 'ollama' },
+      activeModelId: null,
+      status: 'ready'
+    })
+    await controller.flush()
+    expect(controller.getSnapshot().sessions[0]?.id).toBe(first.id)
+    // Now the user clicks the other chat: the shell restores it (priming the
+    // checkpoint cache from the stored conversation) and the desk syncs its
+    // content-identical transcript. Selection is not activity — no write, no bump.
+    const stored = await controller.getConversation(second.id)
+    controller.primeDeskCheckpoint(second.id, Array.isArray(stored?.blocks) ? (stored!.blocks as unknown[]) : [])
+    const orderBefore = controller.getSnapshot().sessions.map((session) => session.id)
+    const updatedAtBefore = second.updatedAt
+    controller.noteDeskState(second.id, {
+      transcript: { ...emptyTranscript(), blocks: [] },
+      modes: second.modes,
+      backend: { kind: 'ollama' },
+      activeModelId: null,
+      status: 'ready'
+    })
+    await controller.flush()
+    expect(controller.getSnapshot().sessions.map((session) => session.id)).toEqual(orderBefore)
+    const after = controller.getSnapshot().sessions.find((session) => session.id === second.id)!
+    expect(after.updatedAt).toBe(updatedAtBefore)
+  })
+
   it('creates a chat on the active project with a worktree when isolation is on', async () => {
     const bridge = new FakeWorkspace()
     const controller = makeController(bridge)

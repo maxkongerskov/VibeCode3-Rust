@@ -271,6 +271,9 @@ export class WorkspaceController {
   private readonly running = new Map<string, boolean>()
   private readonly engineHistory = new Map<string, string>()
   private readonly lastBlocks = new Map<string, unknown[]>()
+  /** Serialized checkpoint content per session — lets a fresh array with identical
+   * transcript content stay "unchanged" (selection must not reorder the sidebar). */
+  private readonly lastBlocksJson = new Map<string, string>()
   private readonly lastHistory = new Map<string, string | undefined>()
   /** Last local provider, restored when cloud providers are switched back off. */
   private lastLocalBackend: BackendConfig | null = null
@@ -968,6 +971,7 @@ export class WorkspaceController {
     this.running.delete(sessionId)
     this.engineHistory.delete(sessionId)
     this.lastBlocks.delete(sessionId)
+    this.lastBlocksJson.delete(sessionId)
     this.lastHistory.delete(sessionId)
     if (bridge) await bridge.deleteSession(sessionId).catch(() => false)
     const sessions = this.state.sessions.filter((session) => session.id !== sessionId)
@@ -1165,6 +1169,15 @@ export class WorkspaceController {
     }
   }
 
+  /** Prime the checkpoint cache from a stored conversation (the shell loads it on
+   * every chat switch) so the desk's first sync after selecting a chat compares by
+   * content, not array identity — clicking a chat must never reorder the sidebar. */
+  primeDeskCheckpoint(sessionId: string, blocks: unknown[]): void {
+    if (this.lastBlocks.has(sessionId)) return
+    this.lastBlocks.set(sessionId, blocks as TranscriptBlock[])
+    this.lastBlocksJson.set(sessionId, JSON.stringify(blocks))
+  }
+
   private queueFlush(sessionId: string): Promise<void> {
     const run = this.flushChain.then(
       () => this.flushSession(sessionId),
@@ -1189,13 +1202,34 @@ export class WorkspaceController {
     const history = this.engineHistory.get(sessionId)
     const queue = note.queue ?? record.queued ?? []
     const queueChanged = JSON.stringify(queue) !== JSON.stringify(record.queued ?? [])
+    const lastBlocksRef = this.lastBlocks.get(sessionId)
+    let blocksChanged: boolean
+    if (blocks === lastBlocksRef) {
+      blocksChanged = false
+    } else {
+      // Reference differs: compare by content before declaring activity. The desk
+      // rebuilds its transcript array on reconnect/switch with identical content,
+      // and that must not count as a checkpoint (let alone bump `updatedAt` — the
+      // sidebar sorts by it, so clicking a chat would otherwise jump to the top).
+      const serialized = JSON.stringify(blocks)
+      const baseline =
+        this.lastBlocksJson.get(sessionId) ??
+        (lastBlocksRef !== undefined ? JSON.stringify(lastBlocksRef) : null)
+      if (baseline !== null && serialized === baseline) {
+        blocksChanged = false
+        this.lastBlocks.set(sessionId, blocks)
+      } else {
+        this.lastBlocksJson.set(sessionId, serialized)
+        blocksChanged = true
+      }
+    }
     const changed =
       !sameModes(record.modes, note.modes) ||
       preview !== record.preview ||
       turns !== record.turns ||
       modelId !== record.modelId ||
       !sameBackend(record.backend, backend) ||
-      blocks !== this.lastBlocks.get(sessionId) ||
+      blocksChanged ||
       history !== this.lastHistory.get(sessionId) ||
       queueChanged
     if (!changed) return null
@@ -1210,6 +1244,7 @@ export class WorkspaceController {
       ...(queue.length > 0 ? { queued: queue } : { queued: undefined })
     }
     this.lastBlocks.set(sessionId, blocks)
+    this.lastBlocksJson.set(sessionId, JSON.stringify(blocks))
     this.lastHistory.set(sessionId, history)
     return {
       record: next,

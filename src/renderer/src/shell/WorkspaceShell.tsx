@@ -829,10 +829,12 @@ export function WorkspaceShell() {
     setRestore(null)
     void controller.getConversation(id).then((conversation) => {
       if (cancelled) return
+      const restoredBlocks = Array.isArray(conversation?.blocks) ? (conversation.blocks as unknown[]) : []
+      controller.primeDeskCheckpoint(id, restoredBlocks)
       const history = conversation?.engineMessages
       setRestore({
         sessionId: id,
-        blocks: Array.isArray(conversation?.blocks) ? (conversation.blocks as unknown[]) : [],
+        blocks: restoredBlocks,
         ...(typeof history === 'string' && history.length > 0 ? { history } : {})
       })
     })

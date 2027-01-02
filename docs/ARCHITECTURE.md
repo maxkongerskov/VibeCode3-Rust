@@ -621,6 +621,16 @@ Chronological, one entry per major decision, with the commit that landed it:
     ignores the active project) with a sidebar button and ⌘K palette entry.
     Addition beyond VibeCode2 parity, not a deviation of ported behavior.
 
+21. **Selection is not activity** (2027-01-02, user-reported). Clicking a chat
+    in the sidebar jumped it to the top: the desk checkpoint's change
+    detection compared transcript blocks by array *identity*, so the fresh
+    (content-identical) array a desk rebuilds on switch counted as a change,
+    bumped `updatedAt`, and the recency sort reordered the list. Fixed by
+    comparing content (cached serialization) plus priming the cache from the
+    stored conversation on switch — selecting a chat can no longer write, let
+    alone reorder. Real activity (turns, previews, queue, model/backend) still
+    bumps recency. Applies to VibeCode2 parity code; bug, not deviation.
+
 ## 13. Remaining work (was: parity roadmap)
 
 **Engine:** LSP backend for `find_symbol` (today: text-index only);
