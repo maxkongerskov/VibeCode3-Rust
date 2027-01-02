@@ -70,35 +70,27 @@ describe('contextLabel / modelDescription', () => {
 })
 
 describe('Composer chips', () => {
-  it('offers a labeled Behavior control grouped into Response — no rules surface', () => {
+  it('keeps the composer clean: no Behavior menu, no rules surface — Settings owns those', () => {
     const markup = html()
-    expect(markup).toContain('data-testid="composer-behavior"')
-    expect(markup).toContain('aria-label="Agent behavior"')
-    expect(markup).toContain('>Behavior<')
-    expect(markup).toContain('>Response<')
-    // Tools and rules live in Settings, never on the composer.
+    expect(markup).not.toContain('data-testid="composer-behavior"')
+    expect(markup).not.toContain('aria-label="Agent behavior"')
+    // Tools, rules and agent behavior live in Settings, never on the composer.
     expect(markup).not.toContain('>Guardrails<')
     expect(markup).not.toContain('aria-label="Rules"')
     expect(markup).not.toContain('data-testid="composer-more"')
   })
 
-  it('renders Think only for recognised thinking models, with the chip short value', () => {
+  it('no longer renders Think or Focus chips — Settings owns them', () => {
     const thinking = html()
-    expect(thinking).toContain('aria-label="Think"')
-    expect(thinking).toContain('>Med<')
-
-    const plain = html({ capability: null })
-    expect(plain).not.toContain('aria-label="Think"')
+    expect(thinking).not.toContain('aria-label="Think"')
+    expect(thinking).not.toContain('aria-label="Focus"')
   })
 
-  it('shows the chip values for the current modes', () => {
+  it('shows the permission-mode value for the current modes', () => {
     const modes: ModesState = { think: 'high', verbose: 'quiet', focus: true, permission: 'plan' }
     const markup = html({ modes })
-    // Verbosity is a Settings choice now — no Verbose chip on the composer.
     expect(markup).not.toContain('aria-label="Verbose"')
     expect(markup).toContain('>Plan only<')
-    expect(markup).toContain('aria-pressed="true"') // Focus chip is on
-    expect(markup).toContain('>High<')
   })
 
   it('labels the safety control and flags Bypass permissions', () => {

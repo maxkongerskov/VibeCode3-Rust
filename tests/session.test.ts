@@ -1066,7 +1066,8 @@ describe('DeskView (SSR)', () => {
     // Default transcript detail is Standard (prose + cards).
     expect(markup).toContain('data-verbosity="standard"')
     expect(markup).toContain('aria-label="Permission"')
-    expect(markup).toContain('aria-label="Focus"')
+    // Behavior (Think/Focus) moved to Settings; the composer keeps only Permission.
+    expect(markup).not.toContain('aria-label="Focus"')
     expect(markup).toContain('data-testid="desk-hint"')
   })
 
