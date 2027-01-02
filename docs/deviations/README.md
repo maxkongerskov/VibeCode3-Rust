@@ -57,3 +57,4 @@ false ledger is worse than none.
 | `put-session-sync-absent.md` | `putSessionSync` absent; async fallback only | Documented |
 | `cua-gate-in-process.md` | CUA proxy is an in-process gate, not re-exec | Documented |
 | `chat-mode-unported.md` | Chat mode (Swift rawMode) unported by decision; gate term unreachable | Decision §12.19 |
+| `omlx-default-port.md` | oMLX default port 8000; Swift's 8080 was stale upstream | Documented (user hit it live) |

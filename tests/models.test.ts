@@ -35,7 +35,7 @@ describe('backend catalog', () => {
       ['unslothStudio', 'http://127.0.0.1:8888/v1'],
       ['lmStudio', 'http://127.0.0.1:1234/v1'],
       ['exo', 'http://127.0.0.1:52415/v1'],
-      ['omlx', 'http://127.0.0.1:8080/v1'],
+      ['omlx', 'http://127.0.0.1:8000/v1'],
       ['custom', undefined]
     ])
     expect(BACKENDS).toHaveLength(6 + CLOUD_PROVIDERS.length)
@@ -44,6 +44,14 @@ describe('backend catalog', () => {
 
   it('keeps the renderer copy in step with main’s BACKENDS table', () => {
     expect(BACKEND_CHOICES).toEqual(BACKENDS)
+  })
+
+  it('defaults oMLX to its real zero-config port, not Swift\'s stale 8080', () => {
+    // oMLX itself serves on 8000 out of the box (verified live 2027-01-02);
+    // VibeCoder's AppSettings.omlxPort defaulted to 8080. Deliberate deviation
+    // from Swift — see docs/deviations/omlx-default-port.md.
+    expect(BACKENDS.find((backend) => backend.kind === 'omlx')?.baseURL).toBe('http://127.0.0.1:8000/v1')
+    expect(BACKEND_CHOICES.find((backend) => backend.kind === 'omlx')?.baseURL).toBe('http://127.0.0.1:8000/v1')
   })
 })
 

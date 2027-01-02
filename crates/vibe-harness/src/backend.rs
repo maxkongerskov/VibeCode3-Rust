@@ -119,7 +119,7 @@ pub fn provider_default_url(kind: BackendKind) -> Option<&'static str> {
         BackendKind::UnslothStudio => Some("http://127.0.0.1:8888/v1"),
         BackendKind::LmStudio => Some("http://127.0.0.1:1234/v1"),
         BackendKind::Exo => Some("http://127.0.0.1:52415/v1"),
-        BackendKind::Omlx => Some("http://127.0.0.1:8080/v1"),
+        BackendKind::Omlx => Some("http://127.0.0.1:8000/v1"),
         BackendKind::Custom => Some("http://127.0.0.1:1234/v1"),
         BackendKind::Openrouter => Some("https://openrouter.ai/api/v1"),
         BackendKind::Openai => Some("https://api.openai.com/v1"),
@@ -2059,6 +2059,17 @@ pub fn load_image_payload(path: &str) -> Result<ChatImagePayload, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omlx_default_matches_the_real_server_port() {
+        // VibeCoder's AppSettings.omlxPort defaulted to 8080, but oMLX ships a
+        // zero-config default of 8000 (verified live). Deliberate deviation from
+        // Swift — see docs/deviations/omlx-default-port.md.
+        assert_eq!(
+            provider_default_url(BackendKind::Omlx),
+            Some("http://127.0.0.1:8000/v1")
+        );
+    }
 
     #[test]
     fn validates_local_and_cloud_endpoints() {

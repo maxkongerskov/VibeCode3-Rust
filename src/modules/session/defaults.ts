@@ -16,7 +16,7 @@ export const BACKEND_CHOICES: BackendChoice[] = [
   { kind: 'unslothStudio', label: 'Unsloth Studio', baseURL: 'http://127.0.0.1:8888/v1' },
   { kind: 'lmStudio', label: 'LM Studio', baseURL: 'http://127.0.0.1:1234/v1' },
   { kind: 'exo', label: 'EXO', baseURL: 'http://127.0.0.1:52415/v1' },
-  { kind: 'omlx', label: 'oMLX', baseURL: 'http://127.0.0.1:8080/v1' },
+  { kind: 'omlx', label: 'oMLX', baseURL: 'http://127.0.0.1:8000/v1' },
   { kind: 'custom', label: 'Custom' },
   ...CLOUD_PROVIDERS.map((provider) => ({
     kind: provider.kind,
