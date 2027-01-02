@@ -548,14 +548,17 @@ export function DeskView({
   const deskStateRef = useRef(state)
   deskStateRef.current = state
   const changeModesRef = useRef<(next: ModesState) => void>(() => undefined)
+  // Mount-once: the shell passes a fresh arrow per render; registering on its
+  // identity would loop (register → tick → render → register…).
+  const registerRef = useRef(onRegisterModesEditor)
+  registerRef.current = onRegisterModesEditor
   useEffect(() => {
-    if (!onRegisterModesEditor) return
-    onRegisterModesEditor({
+    registerRef.current?.({
       get: () => deskStateRef.current.modes,
       set: (next) => changeModesRef.current(next)
     })
-    return () => onRegisterModesEditor(null)
-  }, [onRegisterModesEditor])
+    return () => registerRef.current?.(null)
+  }, [])
 
   const changeModes = (next: ModesState): void => {
     const prev = state.modes.permission
