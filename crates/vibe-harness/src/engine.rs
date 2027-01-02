@@ -1969,7 +1969,11 @@ impl HarnessSession {
             // W1-adjacent feature: the opt-in LLM dream consolidator (Swift
             // `LLMMemoryConsolidator`, resolver precedence: injected > flag >
             // extractive). The gate is `dream_llm && dream_enabled`; the turn's
-            // backend + model and client are threaded in. Cancel uses the
+            // backend + model and client are threaded in. Swift additionally
+            // gates on `!rawMode` (chat mode: empty system prompt, web_search+read_file
+            // only) — unported by user decision; that state cannot occur here.
+            // See docs/deviations/chat-mode-unported.md — the flag and this
+            // gate term land together if chat mode is ever wanted. Cancel uses the
             // turn's token — a cancelled turn falls back to extractive.
             let consolidator = if snapshot.dream_llm && snapshot.dream_enabled {
                 Some(crate::memory::DreamConsolidator::Llm {

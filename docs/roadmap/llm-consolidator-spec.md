@@ -302,10 +302,13 @@ Consequences:
    `dreamLLMEnabled`). It must be threaded
    `protocol/v0/protocol.json` → generated `MemorySettings` →
    `EnginePrefs` → `TurnSnapshot`. Gate exactly as Swift:
-   `dream_llm_enabled && dream_enabled && !raw_mode`. **UNKNOWN:** Rust
-   has no `rawMode` equivalent in `TurnSnapshot`; decide whether the
-   gate is just `dream_llm && dream_enabled` (likely) — do not invent a
-   raw-mode gate.
+   `dream_llm_enabled && dream_enabled && !raw_mode`. **RESOLVED
+   2027-01-02:** chat mode was dropped by user decision — nothing in
+   AgentCore ever set `rawMode` and VibeCode2's renderer never exposed a
+   toggle, so the state is unreachable surface (§12 entry 19,
+   docs/deviations/chat-mode-unported.md). The gate is just
+   `dream_llm && dream_enabled`; do not invent a raw-mode gate — the term
+   lands with the flag if chat mode is ever wanted.
 5. **NO_REPLY decision.** Keep Rust's W10 exact-match at the final
    `dream_if_needed` gate, but reproduce Swift's substring rule inside
    `run_consolidate` for the LLM result (empty / contains `NO_REPLY` →

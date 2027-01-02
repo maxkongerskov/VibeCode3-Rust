@@ -56,4 +56,4 @@ false ledger is worse than none.
 | `acp-journal-json-not-sqlite.md` | ACP journal is atomic JSON, not SQLite | Documented (§12.11) |
 | `put-session-sync-absent.md` | `putSessionSync` absent; async fallback only | Documented |
 | `cua-gate-in-process.md` | CUA proxy is an in-process gate, not re-exec | Documented |
-| `llm-consolidator-raw-mode-gate.md` | Swift skips the LLM consolidator in raw mode; we don't | **Discovered 2027-01-02 — decision pending** |
+| `chat-mode-unported.md` | Chat mode (Swift rawMode) unported by decision; gate term unreachable | Decision §12.19 |

@@ -600,6 +600,17 @@ Chronological, one entry per major decision, with the commit that landed it:
     per-release `releases/download/v<version>/…`). Wave 14's dead-path quarantine,
     seam tests, and ACP flake stay open as background work, not release blockers.
 
+19. **Chat mode (`rawMode`): dropped by user decision** (2027-01-02). Swift's
+    AgentLoop has a chat mode — empty system prompt, only `web_search` +
+    `read_file`, no harness machinery — excluded from the LLM consolidator
+    via `!rawMode`. Nothing in AgentCore ever sets it and VibeCode2's
+    renderer never exposed a toggle, so the state is unreachable surface in
+    the source itself. The port carries no raw-mode concept anywhere; the
+    consolidator gate is `dream_llm && dream_enabled`, and building the
+    deviations ledger verified the Swift term guards a state that cannot
+    occur here. Recorded in `docs/deviations/chat-mode-unported.md`; if chat
+    mode is ever wanted, the flag and the gate term land together.
+
 ## 13. Remaining work (was: parity roadmap)
 
 **Engine:** LSP backend for `find_symbol` (today: text-index only);
@@ -666,4 +677,5 @@ actually touches. No parallel/side path alongside an existing seam.
    `npm run check` and CI (fails when a citation goes stale). §12 stays the
    narrative record. Building it resolved the consolidator-gate UNKNOWN:
    Swift excludes raw mode (`!rawMode`) from the LLM consolidator and we do
-   not — filed as `llm-consolidator-raw-mode-gate.md`, decision pending.
+   not — resolved by decision: chat mode is dropped entirely (§12 entry 19,
+   `chat-mode-unported.md`).
