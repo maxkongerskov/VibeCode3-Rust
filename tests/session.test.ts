@@ -1076,13 +1076,14 @@ describe('DeskView (SSR)', () => {
         storage: null
       })
     )
-    // OpenCode-style header — the context chip is the only right-hand element.
+    // OpenCode-style header — the context chip plus one overflow door, nothing else.
     expect(markup).not.toContain('data-testid="desk-changes"')
     expect(markup).not.toContain('data-testid="checkpoints-toggle"')
     expect(markup).not.toContain('data-testid="problems-toggle"')
     expect(markup).not.toContain('data-testid="activity-toggle"')
-    // Checkpoints stay reachable through /checkpoints instead.
-    expect(markup).toContain('data-testid="composer"')
+    // The single overflow affordance (menu opens on click; items: Review, Checkpoints).
+    expect(markup).toContain('data-testid="desk-more"')
+    expect(markup).toContain('aria-label="More"')
   })
 })
 

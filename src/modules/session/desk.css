@@ -1,0 +1,59 @@
+
+/* Overflow door — the single affordance on the OpenCode-style bar. */
+.vc-desk__more {
+  position: relative;
+  display: flex;
+}
+
+.vc-desk__more-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vc-muted);
+  cursor: pointer;
+}
+
+.vc-desk__more-toggle:hover,
+.vc-desk__more-toggle.is-active {
+  background: var(--vc-tool);
+  color: var(--vc-ink);
+}
+
+.vc-desk__more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--vc-panel, var(--vc-tool));
+  box-shadow: 0 8px 28px rgb(0 0 0 / 22%);
+}
+
+.vc-desk__more-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--vc-ink-soft);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.vc-desk__more-menu button:hover {
+  background: var(--vc-tool);
+  color: var(--vc-ink);
+}

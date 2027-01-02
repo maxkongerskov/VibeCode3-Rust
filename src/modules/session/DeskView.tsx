@@ -200,6 +200,8 @@ export function DeskView({
     return () => observer.disconnect()
   }, [])
   const [checkpointsOpen, setCheckpointsOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreRef = useRef<HTMLDivElement>(null)
   const rootRef = useRef<string | null>(null)
   const backendRef = useRef(`${backend.kind}\0${backend.baseURL ?? ''}`)
   const modelRef = useRef(modelId)
@@ -516,6 +518,22 @@ export function DeskView({
     }
   }, [ctrl, state.status])
 
+  useEffect(() => {
+    if (!moreOpen) return
+    const onPointer = (event: PointerEvent): void => {
+      if (!moreRef.current?.contains(event.target as Node)) setMoreOpen(false)
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setMoreOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointer)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onPointer)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [moreOpen])
+
   const changeModes = (next: ModesState): void => {
     const prev = state.modes.permission
     if (next.permission !== prev) {
@@ -751,6 +769,50 @@ export function DeskView({
             pricing={modelPricing?.[state.activeModelId ?? ''] ?? null}
           />
         ) : null}
+        <div className="vc-desk__more" ref={moreRef}>
+          <button
+            type="button"
+            className={`vc-desk__more-toggle${moreOpen ? ' is-active' : ''}`}
+            data-testid="desk-more"
+            aria-label="More"
+            title="Review, checkpoints and more"
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            onClick={() => setMoreOpen((value) => !value)}
+          >
+            <Icon name="menu" size={15} />
+          </button>
+          {moreOpen ? (
+            <div className="vc-desk__more-menu" role="menu">
+              {worktree ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="more-review"
+                  onClick={() => {
+                    setMoreOpen(false)
+                    worktree.onReview()
+                  }}
+                >
+                  <Icon name="file" size={13} />
+                  Review changes
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="more-checkpoints"
+                onClick={() => {
+                  setMoreOpen(false)
+                  setCheckpointsOpen(true)
+                }}
+              >
+                <Icon name="clock" size={13} />
+                Checkpoints
+              </button>
+            </div>
+          ) : null}
+        </div>
       </header>
       <div
         className="vc-desk__main"
