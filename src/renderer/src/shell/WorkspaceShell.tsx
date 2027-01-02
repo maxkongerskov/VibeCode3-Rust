@@ -1443,6 +1443,8 @@ export function WorkspaceShell() {
         onTheme={(theme: ThemeChoice) => void controller.setTheme(theme)}
         onFontScale={(scale) => void controller.setFontScale(scale)}
         onTranscriptDetail={(detail) => void controller.setTranscriptDetail(detail)}
+        permissionRules={projectRules}
+        onPermissionRulesChange={(next) => void saveRules(rulesRoot, next)}
         onSandbox={(enabled) => void controller.setSandbox(enabled)}
         onAllowCloudProviders={changeCloudProviders}
         onExperience={(experience) => void controller.setExperience(experience)}

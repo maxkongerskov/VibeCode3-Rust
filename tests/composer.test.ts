@@ -8,14 +8,12 @@ import {
   Composer,
   composerModelDescription,
   PermissionMenu,
-  PermissionsMenu,
-  basicGroupState,
   contextLabel,
   modelDescription,
-  setBasicGroup,
   type ComposerModel,
   type ComposerProps
 } from '@modules/composer'
+import { basicGroupState, setBasicGroup } from '@modules/permissions'
 import { DEFAULT_MODES, detectThinking, type ModesState } from '@modules/modes'
 
 const html = (props: Partial<ComposerProps> = {}): string =>
@@ -72,13 +70,15 @@ describe('contextLabel / modelDescription', () => {
 })
 
 describe('Composer chips', () => {
-  it('offers a labeled Behavior control grouped into Response and Guardrails', () => {
-    const markup = html({ onRulesChange: () => undefined, rules: [], ruleCount: 0 })
+  it('offers a labeled Behavior control grouped into Response — no rules surface', () => {
+    const markup = html()
     expect(markup).toContain('data-testid="composer-behavior"')
     expect(markup).toContain('aria-label="Agent behavior"')
     expect(markup).toContain('>Behavior<')
     expect(markup).toContain('>Response<')
-    expect(markup).toContain('>Guardrails<')
+    // Tools and rules live in Settings, never on the composer.
+    expect(markup).not.toContain('>Guardrails<')
+    expect(markup).not.toContain('aria-label="Rules"')
     expect(markup).not.toContain('data-testid="composer-more"')
   })
 
@@ -128,7 +128,7 @@ describe('Composer chips', () => {
   })
 })
 
-describe('basic permissions popover', () => {
+describe('basic permission groups', () => {
   const shell = { id: 'shell', label: 'Run shell', tools: ['run_shell'] }
 
   it('sets and reads whole-tool permission groups while preserving custom rules', () => {
@@ -144,20 +144,6 @@ describe('basic permissions popover', () => {
     const asked = setBasicGroup(denied, shell, 'ask')
     expect(asked).toEqual([custom, { kind: 'ask', tool: 'run_shell' }])
     expect(basicGroupState(asked, shell)).toBe('ask')
-  })
-
-  it('renders a Rules chip that opens a small popover instead of the full sheet', () => {
-    const markup = renderToStaticMarkup(
-      createElement(PermissionsMenu, {
-        rules: [],
-        onChange: () => undefined,
-        onOpenPermissions: () => undefined
-      })
-    )
-    expect(markup).toContain('aria-label="Rules"')
-    expect(markup).toContain('aria-haspopup="dialog"')
-    expect(markup).toContain('aria-expanded="false"')
-    expect(markup).not.toContain('permissions-sheet')
   })
 })
 

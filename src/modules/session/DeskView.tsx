@@ -930,10 +930,6 @@ export function DeskView({
               refreshLocalModels()
             }}
             worktree={worktree}
-            rules={rules ?? state.rules}
-            ruleCount={(rules ?? state.rules).length}
-            onRulesChange={changeRules}
-            onOpenPermissions={onOpenPermissions}
             context={context}
             contextCompacting={state.contextCompacting}
             engineHistory={state.engineHistory}

@@ -8,7 +8,6 @@ import { composerAttachmentLocation, type PermissionRule } from '@modules/protoc
 import type { ContextView } from '@modules/instrument'
 import { ContextButton } from './ContextButton'
 import { RawInspector } from './RawInspector'
-import { PermissionsMenu } from './PermissionsMenu'
 import { PermissionMenu } from './PermissionMenu'
 import { JobsButton, type BackgroundJobView } from './JobsButton'
 import {
@@ -99,11 +98,6 @@ export interface ComposerProps {
   /** Input-card permission menu (Unsloth-style). */
   sandbox?: boolean
   onSandboxChange?(enabled: boolean): void
-  /** Permission-rules chip (Phase 7): basic popover; count from the store. */
-  ruleCount?: number
-  rules?: PermissionRule[]
-  onRulesChange?(rules: PermissionRule[]): void
-  onOpenPermissions?(): void
   /** Context usage inspector below the card; omit to hide the circular button. */
   context?: ContextView | null
   /** The session's exact engine ChatMessage history — the raw inspector reads it. */
@@ -191,10 +185,6 @@ export function Composer({
   worktree = null,
   sandbox = true,
   onSandboxChange,
-  ruleCount = 0,
-  rules = [],
-  onRulesChange,
-  onOpenPermissions,
   context = null,
   engineHistory = null,
   contextCompacting = false,
@@ -596,82 +586,6 @@ export function Composer({
               disabled={models.length === 0}
             />
           ) : null}
-          <div className="vc-composer__behavior-wrap" ref={behaviorRef}>
-            <button
-              type="button"
-              className="vc-composer__behavior-toggle"
-              data-testid="composer-behavior"
-              aria-label="Agent behavior"
-              aria-haspopup="dialog"
-              aria-expanded={behaviorOpen}
-              aria-controls={behaviorId}
-              title="Agent behavior"
-              onClick={() => setBehaviorOpen((value) => !value)}
-            >
-              <Icon name="sliders" size={15} />
-              <span>Behavior</span>
-              {modes.verbose !== 'standard' || modes.focus ? (
-                <span className="vc-composer__behavior-dot" aria-hidden="true" />
-              ) : null}
-            </button>
-            <div
-              id={behaviorId}
-              className="vc-composer__behavior-panel"
-              role="dialog"
-              aria-label="Agent behavior"
-              data-testid="composer-behavior-panel"
-              hidden={!behaviorOpen}
-            >
-              <div className="vc-composer__behavior-head">
-                <span className="vc-composer__behavior-title">Behavior</span>
-                <span className="vc-composer__behavior-sub">How the agent replies and acts</span>
-              </div>
-              <div className="vc-composer__behavior-section">
-                <span className="vc-composer__behavior-section-title">Response</span>
-                <div className="vc-composer__behavior-row">
-                  {capability && thinkLevels.length > 0 ? (
-                    <Chip
-                      label="Think"
-                      value={THINK_CHIP_VALUES[effectiveThink]}
-                      items={thinkItems}
-                      menuTitle={`${capability.label} effort`}
-                      ariaLabel="Think"
-                      up
-                      tone={effectiveThink === 'off' ? 'default' : 'accent'}
-                    />
-                  ) : null}
-                  <Chip
-                    icon="focus"
-                    label="Focus"
-                    active={modes.focus}
-                    onClick={() => onModesChange(toggleFocus(modes))}
-                    ariaLabel="Focus"
-                  />
-                </div>
-              </div>
-              <div className="vc-composer__behavior-section">
-                <span className="vc-composer__behavior-section-title">Guardrails</span>
-                <div className="vc-composer__behavior-row">
-                  {onRulesChange ? (
-                    <PermissionsMenu
-                      rules={rules}
-                      ruleCount={ruleCount}
-                      onChange={onRulesChange}
-                      {...(onOpenPermissions ? { onOpenPermissions } : {})}
-                    />
-                  ) : onOpenPermissions ? (
-                    <Chip
-                      icon="shield"
-                      label="Rules"
-                      value={ruleCount > 0 ? `${ruleCount}` : 'None'}
-                      onClick={onOpenPermissions}
-                      ariaLabel="Rules"
-                    />
-                  ) : null}
-                </div>
-              </div>
-            </div>
-          </div>
           <JobsButton jobs={jobs} {...(onKillJob ? { onKill: onKillJob } : {})} />
         </div>
         <div className="vc-composer__meta-permission">

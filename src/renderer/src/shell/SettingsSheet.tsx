@@ -11,6 +11,12 @@ import {
 } from '@modules/protocol'
 import { Badge, Button, Sheet, Switch, useToast } from '@modules/design-system'
 import {
+  BASIC_PERMISSION_GROUPS,
+  BASIC_PERMISSION_OPTIONS,
+  basicGroupState,
+  setBasicGroup
+} from '@modules/permissions'
+import {
   BACKEND_CHOICES,
   BACKEND_KEY_HINT,
   CUSTOM_BASE_URL_DEFAULT,
@@ -81,6 +87,9 @@ export interface SettingsSheetProps {
   onFontScale(scale: WorkspaceFontScale): void
   /** Transcript detail (quiet/standard/verbose) — a Settings choice for every chat. */
   onTranscriptDetail(detail: 'quiet' | 'standard' | 'verbose'): void
+  /** This project's whole-tool permission defaults + their writer (active project only). */
+  permissionRules?: import('@modules/protocol').PermissionRule[]
+  onPermissionRulesChange?(rules: import('@modules/protocol').PermissionRule[]): void
   onSandbox(enabled: boolean): void
   onAllowCloudProviders(enabled: boolean): void
   onExperience?(experience: 'assistant' | 'developer'): void
@@ -94,6 +103,41 @@ export interface SettingsSheetProps {
   onModelCompatibility?(modelId: string, compatibility: ProviderCompatibility | null): void
   onOpenPermissions(): void
   onClearBrowse(projectRoot: string): void
+}
+
+/** The four whole-tool permission groups — portal-free so SSR tests render it directly. */
+export function BasicPermissionGroups({
+  rules,
+  onChange
+}: {
+  rules: import('@modules/protocol').PermissionRule[]
+  onChange(rules: import('@modules/protocol').PermissionRule[]): void
+}) {
+  return (
+    <div className="vc-settings__basic-perms">
+      {BASIC_PERMISSION_GROUPS.map((group) => {
+        const current = basicGroupState(rules, group)
+        return (
+          <div className="vc-settings__basic-perm" data-testid={`basic-permission-${group.id}`} key={group.id}>
+            <span className="vc-settings__basic-perm-label">{group.label}</span>
+            <div role="group" aria-label={`${group.label} default`}>
+              {BASIC_PERMISSION_OPTIONS.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  className={`vc-settings__perm-choice${current === option.id ? ' is-active' : ''}`}
+                  aria-pressed={current === option.id}
+                  onClick={() => onChange(setBasicGroup(rules, group, option.id))}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
 }
 
 const THEMES: { id: ThemeChoice; label: string; hint: string }[] = [
@@ -202,6 +246,8 @@ export function SettingsSheet({
   onTheme,
   onFontScale,
   onTranscriptDetail,
+  permissionRules,
+  onPermissionRulesChange,
   onSandbox,
   onAllowCloudProviders,
   onExperience,
@@ -849,6 +895,12 @@ export function SettingsSheet({
               project&apos;s <code>.vibecoder/permissions.json</code>, and the
               engine enforces them — this desk only writes them.
             </p>
+            {permissionRules && onPermissionRulesChange ? (
+              <>
+                <h3 className="vc-settings__heading">Basic permissions</h3>
+                <BasicPermissionGroups rules={permissionRules} onChange={onPermissionRulesChange} />
+              </>
+            ) : null}
             <div className="vc-engine__toprow">
               <Button
                 size="sm"

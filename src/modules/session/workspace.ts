@@ -213,6 +213,24 @@ export function applyTheme(theme: ThemeChoice): void {
   const root = document.documentElement
   if (theme === 'system') delete root.dataset.theme
   else root.dataset.theme = theme
+  syncWindowBackground(theme)
+}
+
+/**
+ * The native window's background must match the resolved surface or every live
+ * resize flashes the stale color (WKWebView paints white by default). Best-effort:
+ * outside Tauri (tests, plain browser) this is a no-op.
+ */
+function syncWindowBackground(theme: ThemeChoice): void {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+  const dark =
+    theme === 'dark' ||
+    (theme !== 'light' && window.matchMedia?.('(prefers-color-scheme: dark)').matches === true)
+  void import('@tauri-apps/api/window')
+    .then(({ getCurrentWindow }) =>
+      getCurrentWindow().setBackgroundColor(dark ? { red: 0.122, green: 0.122, blue: 0.122, alpha: 1 } : { red: 1, green: 1, blue: 1, alpha: 1 })
+    )
+    .catch(() => undefined)
 }
 
 /**

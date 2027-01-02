@@ -2462,3 +2462,42 @@
   color: var(--vc-ink-soft);
   font-size: 11px;
 }
+
+/* Whole-tool permission groups (Settings → Permissions). */
+.vc-settings__basic-perms {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vc-settings__basic-perm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.vc-settings__basic-perm-label {
+  color: var(--vc-ink);
+  font-size: 12.5px;
+}
+
+.vc-settings__perm-choice {
+  padding: 3px 10px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--vc-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.vc-settings__perm-choice:hover {
+  background: var(--vc-tool);
+  color: var(--vc-ink);
+}
+
+.vc-settings__perm-choice.is-active {
+  background: var(--vc-tool);
+  color: var(--vc-ink);
+}
