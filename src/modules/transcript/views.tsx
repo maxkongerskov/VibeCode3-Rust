@@ -290,7 +290,13 @@ const ThinkingBlockView = memo(function ThinkingBlockView({ block, verbosity }: 
   return (
     <details className={`vc-thinking${block.streaming ? ' vc-thinking--live' : ' vc-thinking--sealed'}`} data-block="thinking" data-streaming={block.streaming} open={verbosity === 'verbose'}>
       <summary className="vc-thinking__summary">
-        <Icon name="bolt" size={13} className="vc-thinking__glyph" />
+        {block.streaming ? (
+          <span className="vc-thinking__dots" aria-hidden="true">
+            ···
+          </span>
+        ) : (
+          <Icon name="bolt" size={13} className="vc-thinking__glyph" />
+        )}
         <span className="vc-thinking__label">{label}</span>
         {block.streaming && liveClock ? (
           <span className="vc-thinking__meta" data-testid="thinking-elapsed">

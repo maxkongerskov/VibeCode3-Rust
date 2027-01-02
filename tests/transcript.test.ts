@@ -127,6 +127,32 @@ describe('transcript block model', () => {
     expect(state.blocks.at(-1)?.kind).toBe('footer')
   })
 
+  it('shows the Claude-style shimmer header while thinking streams, sealed after', () => {
+    let state = emptyTranscript()
+    state = applyEvent(state, { type: 'turn.started', turnId: 't1' }, 0)
+    state = applyEvent(state, { type: 'thinking.delta', text: 'Planning the edit.' }, 10)
+    const live = render(state, { verbose: 'standard', focus: false })
+    expect(live).toContain('vc-thinking__dots')
+    expect(live).toContain('Thinking')
+    expect(live).not.toContain('Thought for')
+    state = applyEvent(
+      state,
+      {
+        type: 'message.assistant',
+        id: 'a1',
+        content: 'Hi!',
+        reasoningContent: 'Planning the edit.',
+        toolCalls: [],
+        timestamp: '2026-12-30T10:00:01Z',
+        thinkingDurationSeconds: 0.4
+      },
+      20
+    )
+    const sealedHtml = render(state, { verbose: 'standard', focus: false })
+    expect(sealedHtml).toContain('Thought for')
+    expect(sealedHtml).not.toContain('vc-thinking__dots')
+  })
+
   it('builds a tool card from lifecycle + result events and measures its duration', () => {
     const state = replayFixture('tool-turn')
     const tools = state.blocks.filter((block): block is ToolBlock => block.kind === 'tool')
@@ -308,12 +334,12 @@ describe('markdown, highlighting, diffs', () => {
 describe('transcript renderer (SSR)', () => {
   const state = replayFixture('tool-turn')
 
-  it('Standard shows the tool card collapsed and hides usage rows', () => {
+  it('Standard hides settled tool cards (Claude-clean) and usage rows', () => {
     const html = render(state, { verbose: 'standard', focus: false })
     expect(html).toContain('data-verbosity="standard"')
-    expect(html).toContain('vc-tool vc-tool--ok')
-    expect(html).toContain('List directory…')
-    expect(html).not.toContain('vc-tool__body')
+    // Settled turn: the work machinery vanishes; only prose + footer remain.
+    expect(html).not.toContain('vc-tool vc-tool--ok')
+    expect(html).not.toContain('List directory…')
     expect(html).not.toContain('data-tone="usage"')
     expect(html).toContain('class="vc-turn"')
     expect(html).toContain('data-reason="stop"')
@@ -574,7 +600,10 @@ describe('computer activity grouping', () => {
         tool('c3', 'cua_driver__computer', 'ok', 60, 120, '{"view":2,"actions":[{"key":"enter"}]}')
       ]
     } as TranscriptState
-    const html = render(done, { verbose: 'standard', focus: false })
+    // Settled Standard hides the run entirely (Claude-clean); Verbose keeps it.
+    const settledHtml = render(done, { verbose: 'standard', focus: false })
+    expect(settledHtml).not.toContain('data-testid="computer-activity"')
+    const html = render(done, { verbose: 'verbose', focus: false })
     expect(html).toContain('data-testid="computer-activity"')
     expect(html).toContain('Used computer')
     expect(html).toContain('3 actions')
@@ -585,6 +614,7 @@ describe('computer activity grouping', () => {
 
     const active = {
       ...emptyTranscript(),
+      running: true,
       blocks: [tool('c4', 'cua_driver__computer', 'running', 0, 0, '{"view":1,"actions":[{"type":{"value":"19*23"}}]}')]
     } as TranscriptState
     const live = render(active, { verbose: 'standard', focus: false })

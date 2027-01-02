@@ -134,6 +134,8 @@ export function buildChatView(state: TranscriptState, view: ViewOptions): ChatVi
   }
 
   const turns: ChatTurn[] = []
+  // The live turn is the last one while a run is active; all others are settled.
+  const lastTurnId = visible.at(-1)?.turnId
   for (let index = 0; index < entries.length; index += 1) {
     const turnId = entries[index]!.turnId
     const start = index
@@ -142,6 +144,7 @@ export function buildChatView(state: TranscriptState, view: ViewOptions): ChatVi
       index += 1
       group.push(entries[index]!)
     }
+    const liveTurn = state.running && turnId === lastTurnId
     const assistant = state.blocks.find(
       (block): block is AssistantBlock =>
         block.kind === 'assistant' && block.turnId === turnId && typeof block.timestamp === 'string'
@@ -169,10 +172,21 @@ export function buildChatView(state: TranscriptState, view: ViewOptions): ChatVi
         members: [...existing.members, ...item.members]
       }
     }
+    // Claude-style settle policy (Standard): a finished turn's thinking and tool
+    // machinery vanishes — only prose, file-change cards and footers remain. The
+    // live turn keeps everything; Verbose always shows the full trail.
+    const settledBody =
+      verbosity === 'standard' && !liveTurn
+        ? body.filter(
+            (item) =>
+              !(item.kind === 'tool-run' || item.kind === 'computer-run') &&
+              !(item.kind === 'block' && item.block.kind === 'thinking')
+          )
+        : body
     turns.push({
       id: turnId,
       key: `turn-${turnId}-${start}`,
-      items: body,
+      items: settledBody,
       fileChanges: fileChangesByTurn.get(turnId) ?? [],
       footers: group.filter((entry) => entry.footer).map((entry) => entry.item.kind === 'block' ? entry.item.block : null).filter((block): block is TranscriptBlock => block !== null),
       copyText: turnCopyText(state.blocks, turnId) || undefined,

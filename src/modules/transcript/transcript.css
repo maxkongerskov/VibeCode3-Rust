@@ -428,6 +428,20 @@
   color: var(--vc-think);
 }
 
+/* Claude-style live shimmer: three dots breathing in sequence while the model thinks. */
+.vc-thinking__dots {
+  display: inline-flex;
+  gap: 3px;
+  color: var(--vc-think);
+  font-family: var(--vc-font-mono);
+  font-size: 13px;
+  letter-spacing: 2px;
+}
+
+.vc-thinking--live .vc-thinking__dots {
+  animation: vc-think-breathe 1.4s ease-in-out infinite;
+}
+
 .vc-thinking__meta {
   font-family: var(--vc-font-mono);
   font-size: 11px;
