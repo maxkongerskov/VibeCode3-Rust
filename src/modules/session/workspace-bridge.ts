@@ -77,6 +77,8 @@ export interface WorkspaceSettings {
   fontScale: WorkspaceFontScale
   /** Context window the user vouches for, per model id. Never guessed. */
   modelContext: Record<string, number>
+  /** $/Mtok the user vouches for, per model id — cost shows only when priced. */
+  modelPricing?: Record<string, { input: number; output: number }>
   /** Compatibility overrides per model id; absent means auto defaults. */
   modelCompatibility?: Record<string, ProviderCompatibility>
   /** Seatbelt sandbox for the engine sidecar (default on). */

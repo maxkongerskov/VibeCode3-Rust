@@ -326,6 +326,8 @@ export function sanitizeSettings(raw: unknown): AppSettings | null {
   if (modelContext === null) return null
   const modelCompatibility = sanitizeModelCompatibility(raw.modelCompatibility)
   if (modelCompatibility === null) return null
+  const modelPricing = sanitizeModelPricing(raw.modelPricing)
+  if (modelPricing === null) return null
   if (raw.sandbox !== undefined && typeof raw.sandbox !== 'boolean') return null
   if (raw.allowCloudProviders !== undefined && typeof raw.allowCloudProviders !== 'boolean') return null
   if (raw.experience !== undefined && raw.experience !== 'assistant' && raw.experience !== 'developer') return null
@@ -340,6 +342,9 @@ export function sanitizeSettings(raw: unknown): AppSettings | null {
   if (modelCompatibility && Object.keys(modelCompatibility).length > 0) {
     settings.modelCompatibility = modelCompatibility
   }
+  if (modelPricing && Object.keys(modelPricing).length > 0) {
+    settings.modelPricing = modelPricing
+  }
   if (raw.experience === 'developer') settings.experience = 'developer'
   return settings
 }
@@ -353,6 +358,22 @@ export function sanitizeModelContext(raw: unknown): Record<string, number> | nul
     if (!key || key.length > 300) return null
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 1024 || value > 100_000_000) return null
     out[key] = value
+  }
+  return out
+}
+
+/** Model id → $/Mtok the user vouches for. Absent means "cost is not shown". */
+export function sanitizeModelPricing(raw: unknown): Record<string, { input: number; output: number }> | null {
+  if (raw === undefined) return {}
+  if (!isRecord(raw) || Object.keys(raw).length > 200) return null
+  const out: Record<string, { input: number; output: number }> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (!key || key.length > 300) return null
+    if (!isRecord(value)) return null
+    const { input, output } = value as { input?: unknown; output?: unknown }
+    if (typeof input !== 'number' || !Number.isFinite(input) || input < 0 || input > 10_000) return null
+    if (typeof output !== 'number' || !Number.isFinite(output) || output < 0 || output > 10_000) return null
+    out[key] = { input, output }
   }
   return out
 }

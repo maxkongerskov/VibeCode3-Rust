@@ -75,6 +75,7 @@ interface DeskHostProps {
   /** This project's engine settings, pushed to the sidecar on change (Phase 8). */
   engine: EngineSettings
   modelContext: Record<string, number>
+  modelPricing?: WorkspaceSettings['modelPricing']
   modelCompatibility: WorkspaceSettings['modelCompatibility']
   sandbox: boolean
   onSandboxChange(enabled: boolean): void
@@ -109,6 +110,7 @@ function DeskHost({
   onRulesChange,
   engine,
   modelContext,
+  modelPricing,
   modelCompatibility,
   sandbox,
   onSandboxChange,
@@ -184,6 +186,7 @@ function DeskHost({
       onRulesChange={onRulesChange}
       engine={engine}
       modelContext={modelContext}
+      modelPricing={modelPricing}
       modelCompatibility={modelCompatibility}
       onSwitchProviderModel={onSwitchProviderModel}
       sandbox={sandbox}
@@ -1318,6 +1321,7 @@ export function WorkspaceShell() {
             rules={projectRules}
             engine={engineSettingsFrom(engineSettings)}
             modelContext={ws.settings.modelContext}
+            modelPricing={ws.settings.modelPricing}
             modelCompatibility={ws.settings.modelCompatibility}
             sandbox={ws.settings.sandbox !== false}
             onSandboxChange={(enabled) => void controller.setSandbox(enabled)}
@@ -1436,6 +1440,7 @@ export function WorkspaceShell() {
         onAutomationsChange={changeAutomations}
         onRunAutomation={runAutomationNow}
         onModelContext={(modelId, tokens) => void controller.setModelContext(modelId, tokens)}
+        onModelPricing={(modelId, pricing) => void controller.setModelPricing(modelId, pricing)}
         onModelCompatibility={(modelId, compatibility) => void controller.setModelCompatibility(modelId, compatibility)}
         onOpenPermissions={() => {
           setSettingsOpen(false)

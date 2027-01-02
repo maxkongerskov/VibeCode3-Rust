@@ -542,6 +542,26 @@ export class WorkspaceController {
     await this.putSettings({ ...this.state.settings, modelContext })
   }
 
+  /**
+   * $/Mtok the user states for one model (cloud pricing). The HUD shows a cost segment only
+   * when the active model is priced, so local models stay unpriced — `null` removes it.
+   */
+  async setModelPricing(modelId: string, pricing: { input: number; output: number } | null): Promise<void> {
+    const modelPricing = { ...(this.state.settings.modelPricing ?? {}) }
+    if (
+      pricing === null ||
+      !Number.isFinite(pricing.input) ||
+      pricing.input < 0 ||
+      !Number.isFinite(pricing.output) ||
+      pricing.output < 0
+    ) {
+      delete modelPricing[modelId]
+    } else {
+      modelPricing[modelId] = { input: pricing.input, output: pricing.output }
+    }
+    await this.putSettings({ ...this.state.settings, modelPricing })
+  }
+
   /** Switch the desktop between the default assistant surface and advanced developer controls. */
   async setExperience(experience: 'assistant' | 'developer'): Promise<void> {
     const current = this.state.settings

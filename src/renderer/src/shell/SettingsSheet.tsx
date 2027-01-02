@@ -86,6 +86,8 @@ export interface SettingsSheetProps {
   onAutomationsChange?(tasks: import('@modules/session').Automation[]): void
   onRunAutomation?(task: import('@modules/session').Automation): void
   onModelContext(modelId: string, tokens: number | null): void
+  /** Save or clear $/Mtok pricing for one model (the HUD cost segment shows only when priced). */
+  onModelPricing(modelId: string, pricing: { input: number; output: number } | null): void
   /** Save or clear compatibility overrides for one model. */
   onModelCompatibility?(modelId: string, compatibility: ProviderCompatibility | null): void
   onOpenPermissions(): void
@@ -197,6 +199,7 @@ export function SettingsSheet({
   onAutomationsChange,
   onRunAutomation,
   onModelContext,
+  onModelPricing,
   onModelCompatibility,
   onOpenPermissions,
   onClearBrowse
@@ -207,7 +210,33 @@ export function SettingsSheet({
   const [probing, setProbing] = useState(false)
   const settings = state.settings
   const backend = settings.backend
+  // Drafts for the per-model $/Mtok pair: commits to settings only when both parse,
+  // so typing the first field does not flicker a half-priced entry.
+  const [pricingDrafts, setPricingDrafts] = useState<Record<string, { input: string; output: string }>>({})
   const baseURL = backendBaseURL(backend)
+
+  /** The pricing field as shown: the draft while typing, else the saved number, else ''. */
+  const pricingRaw = (modelId: string, field: 'input' | 'output'): string => {
+    const draft = pricingDrafts[modelId]
+    if (draft) return draft[field] ?? ''
+    const saved = settings.modelPricing?.[modelId]?.[field]
+    return typeof saved === 'number' ? String(saved) : ''
+  }
+
+  /** Update one pricing field; commit the pair only when both sides parse, else clear it. */
+  const pricingEdit = (modelId: string, field: 'input' | 'output', raw: string) => {
+    const otherField = field === 'input' ? ('output' as const) : ('input' as const)
+    const other = pricingRaw(modelId, otherField)
+    setPricingDrafts((drafts) => ({
+      ...drafts,
+      [modelId]: field === 'input' ? { input: raw, output: other } : { input: other, output: raw }
+    }))
+    const first = field === 'input' ? raw : other
+    const second = field === 'input' ? other : raw
+    const input = first === '' || Number.isNaN(Number(first)) ? null : Number(first)
+    const output = second === '' || Number.isNaN(Number(second)) ? null : Number(second)
+    onModelPricing(modelId, input !== null && output !== null ? { input, output } : null)
+  }
   const [urlDraft, setUrlDraft] = useState(baseURL)
   // The key itself never comes back from main: this end only knows which kinds have one.
   const [keyKinds, setKeyKinds] = useState<BackendKind[]>([])
@@ -637,6 +666,22 @@ export function SettingsSheet({
                             raw.length === 0 ? null : Number(raw)
                           )
                         }}
+                      />
+                      <input
+                        className="vc-engine__number"
+                        inputMode="decimal"
+                        aria-label={`Input $/Mtok for ${model.label}`}
+                        placeholder="$ in / Mtok"
+                        value={pricingRaw(model.id, 'input')}
+                        onChange={(event) => pricingEdit(model.id, 'input', event.target.value.replace(/[^0-9.]/g, ''))}
+                      />
+                      <input
+                        className="vc-engine__number"
+                        inputMode="decimal"
+                        aria-label={`Output $/Mtok for ${model.label}`}
+                        placeholder="$ out / Mtok"
+                        value={pricingRaw(model.id, 'output')}
+                        onChange={(event) => pricingEdit(model.id, 'output', event.target.value.replace(/[^0-9.]/g, ''))}
                       />
                     </div>
                     <details className="vc-settings__compat" data-testid="model-compatibility">

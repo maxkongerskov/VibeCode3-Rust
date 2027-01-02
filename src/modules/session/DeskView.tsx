@@ -77,6 +77,8 @@ export interface DeskViewProps {
   engine?: EngineSettings
   /** User-stated context windows per model id (override catalog metadata). */
   modelContext?: Record<string, number>
+  /** User-stated $/Mtok per model id; the HUD cost segment shows only when priced. */
+  modelPricing?: Record<string, { input: number; output: number }>
   /** User compatibility overrides per model id. */
   modelCompatibility?: Record<string, ProviderCompatibility>
   /** Switch this chat to a model discovered on another local provider (shell wires reconnect). */
@@ -136,6 +138,7 @@ export function DeskView({
   rules,
   engine,
   modelContext,
+  modelPricing,
   modelCompatibility,
   onSwitchProviderModel,
   sandbox = true,
@@ -819,7 +822,14 @@ export function DeskView({
             <span>Problems{diagnostics ? ` ${diagnostics.diagnostics.length}` : ''}</span>
           </button>
         ) : null}
-        {ready ? <HudPill state={state.instrument} nowMs={nowMs} compact={state.modes.focus} /> : null}
+        {ready ? (
+          <HudPill
+            state={state.instrument}
+            nowMs={nowMs}
+            compact={state.modes.focus}
+            pricing={modelPricing?.[state.activeModelId ?? ''] ?? null}
+          />
+        ) : null}
         <button
           ref={activityButtonRef}
           type="button"

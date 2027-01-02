@@ -149,23 +149,42 @@ export interface HudPillProps {
   nowMs?: number
   /** Focus collapses the pill to a single figure (Σ total). */
   compact?: boolean
+  /** The session model's $/Mtok, when the user vouches for one. Absent → no cost shown. */
+  pricing?: { input: number; output: number } | null
   className?: string
 }
 
+/** Session cost at the model's stated $/Mtok, or null when unpriced — never invented. */
+export function sessionCost(
+  promptTokens: number,
+  completionTokens: number,
+  pricing: { input: number; output: number }
+): number {
+  return (promptTokens / 1e6) * pricing.input + (completionTokens / 1e6) * pricing.output
+}
+
+/** Two decimals once it matters; sub-cent sessions read as `<$0.01` rather than `$0.00`. */
+function formatCost(cost: number): string {
+  if (cost > 0 && cost < 0.005) return '<$0.01'
+  return `$${cost.toFixed(2)}`
+}
+
 /**
- * Title-bar HUD pill: `Σ 12.4k ↑ 3.1k ↓ · 41 tok/s · ctx 38%` — tabular, live while
- * streaming. Tokens are session totals; ctx is the latest call's prompt over the model
- * window (hidden when the window is unknown — never invented).
+ * Title-bar HUD pill: `Σ 12.4k ↑ 3.1k ↓ · 41 tok/s · ctx 38% · $0.42` — tabular, live while
+ * streaming. Tokens are session totals; ctx is the latest call's prompt over the model window
+ * (hidden when unknown); cost appears only when the model carries stated pricing.
  */
-export const HudPill = memo(function HudPill({ state, nowMs, compact = false, className }: HudPillProps) {
+export const HudPill = memo(function HudPill({ state, nowMs, compact = false, pricing, className }: HudPillProps) {
   const now = nowMs ?? Date.now()
   const totals = hudTotals(state)
   const rate = tokensPerSecond(state, now)
   const context = formatContextPercent(state)
+  const cost = pricing ? sessionCost(totals.prompt, totals.completion, pricing) : null
+  const costText = cost === null ? null : formatCost(cost)
   const rateText = rate === null ? '— tok/s' : `${Math.round(rate)} tok/s`
   const aria = compact
     ? `Total tokens ${totals.total.toLocaleString('en-US')}`
-    : `Total ${totals.total.toLocaleString('en-US')} tokens, ${totals.prompt.toLocaleString('en-US')} in, ${totals.completion.toLocaleString('en-US')} out, ${rateText}${context ? `, context ${context}` : ''}`
+    : `Total ${totals.total.toLocaleString('en-US')} tokens, ${totals.prompt.toLocaleString('en-US')} in, ${totals.completion.toLocaleString('en-US')} out, ${rateText}${context ? `, context ${context}` : ''}${costText ? `, cost ${costText}` : ''}`
   return (
     <div
       className={cx('vc-hud', compact && 'vc-hud--compact', className)}
@@ -207,6 +226,16 @@ export const HudPill = memo(function HudPill({ state, nowMs, compact = false, cl
               </span>
               <span className="vc-hud__seg vc-hud__ctx" data-testid="hud-context">
                 ctx {context}
+              </span>
+            </>
+          ) : null}
+          {costText !== null ? (
+            <>
+              <span className="vc-hud__rule" aria-hidden="true">
+                ·
+              </span>
+              <span className="vc-hud__seg vc-hud__cost" data-testid="hud-cost" title="Stated $/Mtok pricing · session tokens">
+                {costText}
               </span>
             </>
           ) : null}

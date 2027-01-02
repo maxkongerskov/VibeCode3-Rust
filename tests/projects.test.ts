@@ -137,6 +137,24 @@ describe('projects validation', () => {
       sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'dark', modelContext: { 'glm-4.7': 200_000 } })
     ).toMatchObject({ modelContext: { 'glm-4.7': 200_000 } })
     expect(sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'dark', modelContext: { 'glm-4.7': 7 } })).toBeNull()
+    // Per-model pricing ($/Mtok) is kept for the cost chip; absent stays absent, garbage is not.
+    expect(
+      sanitizeSettings({
+        backend: { kind: 'ollama' },
+        theme: 'dark',
+        modelPricing: { 'glm-4.7': { input: 0.6, output: 2.2 } }
+      })
+    ).toMatchObject({ modelPricing: { 'glm-4.7': { input: 0.6, output: 2.2 } } })
+    expect(sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'dark' })?.modelPricing).toBeUndefined()
+    expect(
+      sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'dark', modelPricing: { 'glm-4.7': { input: -1, output: 2 } } })
+    ).toBeNull()
+    expect(
+      sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'dark', modelPricing: { 'glm-4.7': { input: 1 } } })
+    ).toBeNull()
+    expect(
+      sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'dark', modelPricing: { 'glm-4.7': { input: 0, output: 2 } } })
+    ).toMatchObject({ modelPricing: { 'glm-4.7': { input: 0, output: 2 } } })
     expect(sanitizeSettings({ backend: { kind: 'cloud' }, theme: 'dark' })).toBeNull()
     expect(sanitizeSettings({ backend: { kind: 'ollama' }, theme: 'sepia' })).toBeNull()
     expect(sanitizeExportPath(undefined)).toBeUndefined()

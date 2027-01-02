@@ -310,6 +310,29 @@ describe('instrument surfaces (SSR)', () => {
     expect(compact).not.toContain('tok/s')
   })
 
+  it('shows $ cost only when the session model is priced', () => {
+    const snapshot = fullSnapshot(toolTurn)
+    // Unpriced (local default): no cost segment, never invented.
+    const unpriced = renderToStaticMarkup(createElement(HudPill, { state: snapshot.instrument }))
+    expect(unpriced).not.toContain('hud-cost')
+    // Σ157 = ↑140 in + ↓17 out; (140×3 + 17×15)/1M = $0.000675 → under a cent.
+    const cheap = renderToStaticMarkup(
+      createElement(HudPill, { state: snapshot.instrument, pricing: { input: 3, output: 15 } })
+    )
+    expect(cheap).toContain('data-testid="hud-cost"')
+    expect(cheap.replace(/<[^>]+>/g, '').replace('&lt;', '<')).toContain('<$0.01')
+    // (140×300 + 17×1500)/1M = $0.0675 → two decimals.
+    const pricey = renderToStaticMarkup(
+      createElement(HudPill, { state: snapshot.instrument, pricing: { input: 300, output: 1500 } })
+    )
+    expect(pricey.replace(/<[^>]+>/g, '')).toContain('$0.07')
+    // Focus mode keeps the pill to Σ alone; cost stays hidden there too.
+    const compact = renderToStaticMarkup(
+      createElement(HudPill, { state: snapshot.instrument, pricing: { input: 300, output: 1500 }, compact: true })
+    )
+    expect(compact).not.toContain('hud-cost')
+  })
+
   it('shows ≈ while tokens are provisional and — tok/s before any stream', () => {
     let state = createInstrument()
     state = applyInstrumentEvent(state, { type: 'turn.started', turnId: 't' }, 0)
